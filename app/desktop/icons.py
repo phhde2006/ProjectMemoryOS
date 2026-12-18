@@ -1,0 +1,56 @@
+"""桌面端 SVG 图标与品牌图形加载工具（支持高 DPI 清晰渲染与缓存）。"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+
+RESOURCES_DIR = Path(__file__).resolve().parent / "resources"
+ICONS_DIR = RESOURCES_DIR / "icons"
+
+
+def icon_path_for_qss(filename: str) -> str:
+    """返回可直接写入 QSS url(...) 的正斜杠绝对路径。"""
+    return (ICONS_DIR / filename).resolve().as_posix()
+
+
+@lru_cache(maxsize=128)
+def render_svg_pixmap(svg_path: str, size: int, dpr_x100: int = 100, color: str | None = None) -> QPixmap:
+    """按目标逻辑尺寸与设备像素比渲染 SVG 为 QPixmap。"""
+    path = Path(svg_path)
+    if not path.is_file():
+        return QPixmap()
+
+    dpr = max(1.0, dpr_x100 / 100.0)
+    raw = path.read_text(encoding="utf-8")
+    if color:
+        raw = raw.replace("currentColor", color)
+
+    renderer = QSvgRenderer(QByteArray(raw.encode("utf-8")))
+    if not renderer.isValid():
+        return QPixmap()
+
+    px = max(1, int(round(size * dpr)))
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(painter)
+    painter.end()
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
+def load_brand_pixmap(size: int = 28, dpr: float = 1.0) -> QPixmap:
+    """加载 D1「瓷白四色流光星盘」品牌图标。"""
+    return render_svg_pixmap(str(RESOURCES_DIR / "pmos.svg"), size, int(round(dpr * 100)))
+
+
+def load_icon(name: str, color: str, size: int = 16, dpr: float = 1.0) -> QIcon:
+    """加载 resources/icons/<name>.svg 并着色为 QIcon。"""
+    pm = render_svg_pixmap(str(ICONS_DIR / f"{name}.svg"), size, int(round(dpr * 100)), color=color)
+    return QIcon(pm)

@@ -1,0 +1,51 @@
+{
+	"schemaVersion": "0.1.0",
+	"name": "PMOS 2.0 收件箱剪藏 (00-Inbox)",
+	"behavior": "create",
+	"noteNameFormat": "{{date}}-{{title}}",
+	"path": "00-Inbox",
+	"noteContentFormat": "# {{title}}\n\n> 原文链接：{{url}}\n\n{{content}}",
+	"properties": [
+		{
+			"name": "title",
+			"value": "{{title}}",
+			"type": "text"
+		},
+		{
+			"name": "source_url",
+			"value": "{{url}}",
+			"type": "text"
+		},
+		{
+			"name": "author",
+			"value": "{{author|split:\", \"|wikilink|join}}",
+			"type": "multitext"
+		},
+		{
+			"name": "published",
+			"value": "{{published}}",
+			"type": "date"
+		},
+		{
+			"name": "captured_at",
+			"value": "{{date}}",
+			"type": "date"
+		},
+		{
+			"name": "source_type",
+			"value": "web_clip",
+			"type": "text"
+		},
+		{
+			"name": "status",
+			"value": "inbox",
+			"type": "text"
+		},
+		{
+			"name": "tags",
+			"value": "clippings, inbox",
+			"type": "multitext"
+		}
+	],
+	"triggers": []
+}

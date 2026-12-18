@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "project-memory-os": {
+      "command": "C:\\path\\to\\ProjectMemoryOS\\.venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\path\\to\\ProjectMemoryOS\\scripts\\run_mcp.py",
+        "--transport",
+        "stdio",
+        "--client-name",
+        "antigravity",
+        "--permission-level",
+        "admin"
+      ],
+      "env": {
+        "PMOS_PROJECT_ROOT": "C:\\path\\to\\ProjectMemoryOS",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

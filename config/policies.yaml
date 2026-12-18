@@ -1,0 +1,19 @@
+# Project Memory OS 资产准入、版本与安全策略配置
+
+admission:
+  auto_archive_verified_high_value: true
+  min_reusability_score_for_auto_archive: 70.0
+  allow_archiving_unverified_as_marked: true
+  exclude_low_value_temporary_files: true
+  block_sensitive_from_ai: true
+  block_sensitive_from_cloud_sync: true
+
+versioning:
+  immutable_versions: true
+  reset_validation_on_new_version: true
+  suppress_identical_hash_versions: true
+
+destructive_operations:
+  require_explicit_user_authorization: true
+  never_modify_original_project_files: true
+  never_auto_execute_external_code: true

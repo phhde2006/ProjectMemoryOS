@@ -1,0 +1,1365 @@
+"""Project Memory OS MCP 核心工具服务层（规范第 12 节全部 19 个工具）。
+
+职责划分：
+- 所有工具均经由 MCPPermissionPolicy 显式权限校验。
+- 所有写操作均执行严格输入校验、敏感内容筛查与审计记录。
+- 所有长耗时操作（目录扫描、Notion 同步）均异步提交后台任务并立即返回 `job_id`。
+- 绝不暴露无限制删除或破坏性操作；绝不直接修改用户原始项目文件。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from app.classification.validation_manager import (
+    ValidationEvidenceType,
+    ValidationOutcome,
+)
+from app.core.container import MemoryOSRuntime
+from app.core.exceptions import EntityNotFoundError, SecurityPolicyError, ValidationError
+from app.core.job_manager import JobType
+from app.core.models import (
+    AssetType,
+    ImportMode,
+    ProjectOrigin,
+    ProjectStatus,
+    SearchQuery,
+    SecurityClassification,
+    SourceType,
+    ValidationStatus,
+)
+from app.mcp.permissions import MCPPermissionLevel, MCPPermissionPolicy, parse_permission_level
+from app.memory.models import (
+    MemoryCategory,
+    MemoryExpirationStatus,
+    MemoryVerificationStatus,
+)
+
+
+def _parse_enum(enum_cls: type[Any], value: str | None, field_name: str) -> Any:
+    if value is None or value == "":
+        return None
+    try:
+        return enum_cls(value.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(m.value for m in enum_cls)
+        raise ValidationError(f"字段 {field_name} 值 {value!r} 无效，允许值: {valid}") from exc
+
+
+class PMOSMCPTools:
+    """绑定单一 MemoryOSRuntime 与权限策略的 19 项 MCP 工具实现。"""
+
+    def __init__(
+        self,
+        runtime: MemoryOSRuntime,
+        *,
+        permission_level: MCPPermissionLevel | str = MCPPermissionLevel.METADATA_UPDATE,
+        client_name: str = "mcp_client",
+    ) -> None:
+        self._runtime = runtime
+        self._policy = MCPPermissionPolicy(
+            parse_permission_level(permission_level),
+            client_name=client_name,
+            audit=runtime.audit,
+        )
+
+    @property
+    def permission_level(self) -> MCPPermissionLevel:
+        return self._policy.level
+
+    @property
+    def client_name(self) -> str:
+        return self._policy.client_name
+
+    @property
+    def actor(self) -> str:
+        return self._policy.actor
+
+    # =========================================================================
+    # Group 1: Search and Read (7 tools)
+    # =========================================================================
+
+    def search_assets(
+        self,
+        *,
+        query: str | None = None,
+        exact_id: str | None = None,
+        content_hash: str | None = None,
+        exact_name: str | None = None,
+        filename: str | None = None,
+        project_id: str | None = None,
+        project_name: str | None = None,
+        tags: list[str] | None = None,
+        asset_type: str | None = None,
+        validation_status: str | None = None,
+        min_reusability_score: float | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        self._policy.enforce("search_assets")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+
+        sq = SearchQuery(
+            text=query,
+            exact_id=exact_id,
+            content_hash=content_hash,
+            exact_name=exact_name,
+            filename=filename,
+            project_id=project_id,
+            project_name=project_name,
+            tags=list(tags or []),
+            asset_type=_parse_enum(AssetType, asset_type, "asset_type"),
+            validation_status=_parse_enum(ValidationStatus, validation_status, "validation_status"),
+            min_reusability_score=min_reusability_score,
+            limit=limit,
+        )
+        resp = self._runtime.search.search(sq)
+        return resp.model_dump()
+
+    def get_asset(self, *, asset_id: str) -> dict[str, Any]:
+        self._policy.enforce("get_asset")
+        asset = self._runtime.assets.get_asset(asset_id)
+        if asset is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        versions = self._runtime.versions.list_versions(asset_id)
+        latest = versions[-1] if versions else None
+        validations = (
+            self._runtime.validations.list_for_version(latest.id)
+            if latest is not None
+            else []
+        )
+        related = self._runtime.assets.get_related_assets(asset_id)
+        return {
+            "asset": asset.model_dump(),
+            "versions": [v.model_dump() for v in versions],
+            "latest_version_validations": [r.model_dump() for r in validations],
+            "related_assets": [rel.model_dump() for rel in related],
+        }
+
+    def search_projects(
+        self,
+        *,
+        query: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        self._policy.enforce("search_projects")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+        if query and query.strip():
+            projects = self._runtime.projects.search_projects(query.strip(), limit=limit)
+            parsed_status = _parse_enum(ProjectStatus, status, "status")
+            if parsed_status is not None:
+                projects = [p for p in projects if p.status == parsed_status]
+        else:
+            parsed_status = _parse_enum(ProjectStatus, status, "status")
+            projects = self._runtime.projects.list_projects(status=parsed_status, limit=limit)
+        return {
+            "total_count": len(projects),
+            "items": [p.model_dump() for p in projects],
+        }
+
+    def get_project_context(self, *, project_id: str, max_assets: int = 30) -> dict[str, Any]:
+        self._policy.enforce("get_project_context")
+        project = self._runtime.projects.get_project(project_id)
+        if project is None:
+            raise EntityNotFoundError(f"项目不存在: {project_id}")
+        assets = self._runtime.assets.list_assets(project_id=project_id, limit=max_assets)
+        verified_assets = [a for a in assets if a.validation_status == ValidationStatus.VERIFIED]
+        knowledge_items = self._runtime.knowledge.list_knowledge(
+            source_project_id=project_id, limit=30
+        )
+        sessions = self._list_recent_sessions(project_id=project_id, limit=10)
+        return {
+            "project": project.model_dump(),
+            "asset_count": len(assets),
+            "verified_asset_count": len(verified_assets),
+            "assets": [a.model_dump() for a in assets],
+            "knowledge": [k.model_dump() for k in knowledge_items],
+            "recent_agent_sessions": sessions,
+        }
+
+    def get_related_assets(self, *, asset_id: str) -> dict[str, Any]:
+        self._policy.enforce("get_related_assets")
+        if self._runtime.assets.get_asset(asset_id) is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        related = self._runtime.assets.get_related_assets(asset_id)
+        return {
+            "asset_id": asset_id,
+            "total_count": len(related),
+            "items": [r.model_dump() for r in related],
+        }
+
+    def search_knowledge(
+        self,
+        *,
+        query: str = "",
+        source_project_id: str | None = None,
+        validation_status: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        self._policy.enforce("search_knowledge")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+        parsed_status = _parse_enum(ValidationStatus, validation_status, "validation_status")
+        if query and query.strip():
+            records = self._runtime.knowledge.search_knowledge(query.strip(), limit=limit)
+            if source_project_id:
+                records = [r for r in records if r.source_project_id == source_project_id]
+            if parsed_status is not None:
+                records = [r for r in records if r.validation_status == parsed_status]
+        else:
+            records = self._runtime.knowledge.list_knowledge(
+                source_project_id=source_project_id,
+                validation_status=parsed_status,
+                limit=limit,
+            )
+        return {
+            "total_count": len(records),
+            "items": [r.model_dump() for r in records],
+        }
+
+    def list_recent_assets(
+        self,
+        *,
+        limit: int = 20,
+        project_id: str | None = None,
+        asset_type: str | None = None,
+    ) -> dict[str, Any]:
+        self._policy.enforce("list_recent_assets")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+        parsed_type = _parse_enum(AssetType, asset_type, "asset_type")
+        items = self._runtime.assets.list_assets(
+            project_id=project_id,
+            asset_type=parsed_type,
+            limit=limit,
+        )
+        return {
+            "total_count": len(items),
+            "items": [a.model_dump() for a in items],
+        }
+
+    # =========================================================================
+    # Group 2: Submission (4 tools)
+    # =========================================================================
+
+    def register_asset(
+        self,
+        *,
+        name: str | None = None,
+        asset_type: str = "other",
+        description: str = "",
+        project_id: str | None = None,
+        file_path: str | None = None,
+        content: str | None = None,
+        source_location: str = "",
+        usage_instructions: str = "",
+        tags: list[str] | None = None,
+        reusability_score: float = 0.0,
+        mark_as_candidate: bool = True,
+        import_mode: str = "managed_copy",
+    ) -> dict[str, Any]:
+        """由 Agent 提交候选资产（严格敏感筛查，绝不绕过证据自封 verified）。"""
+        self._policy.enforce("register_asset")
+        has_file = bool(file_path and file_path.strip())
+        has_content = content is not None
+        if not has_file and not has_content:
+            raise ValidationError("register_asset 必须提供 file_path 或 content 之一")
+        if has_file and has_content:
+            raise ValidationError("register_asset 不能同时提供 file_path 与 content")
+        if not (0.0 <= reusability_score <= 100.0):
+            raise ValidationError("reusability_score 必须在 0.0 到 100.0 之间")
+
+        parsed_type: AssetType = _parse_enum(AssetType, asset_type, "asset_type") or AssetType.OTHER
+        parsed_mode: ImportMode = (
+            _parse_enum(ImportMode, import_mode, "import_mode") or ImportMode.MANAGED_COPY
+        )
+        # 安全红线：Agent 提交未附带独立验证证据时，只能标记为 candidate 或 unverified
+        initial_status = (
+            ValidationStatus.CANDIDATE if mark_as_candidate else ValidationStatus.UNVERIFIED
+        )
+
+        if has_file:
+            assert file_path is not None
+            target = Path(file_path).expanduser()
+            screen = self._runtime.screener.screen_file(target)
+            if screen.is_blocked:
+                self._runtime.audit.record(
+                    actor=self.actor,
+                    action="mcp.register_asset.blocked_sensitive",
+                    target_type="path",
+                    target_id=str(target),
+                    details={"findings": screen.findings},
+                )
+                raise SecurityPolicyError(
+                    f"检测到敏感文件或凭据，已阻止录入: {', '.join(screen.findings)}"
+                )
+            sec_cls = (
+                screen.classification
+                if screen.classification == SecurityClassification.RESTRICTED
+                else SecurityClassification.INTERNAL
+            )
+            result = self._runtime.assets.import_file(
+                target,
+                name=name,
+                project_id=project_id,
+                asset_type=parsed_type,
+                description=description,
+                source_type=SourceType.AGENT_SUBMISSION,
+                import_mode=parsed_mode,
+                validation_status=initial_status,
+                reusability_score=reusability_score,
+                security_classification=sec_cls,
+                usage_instructions=usage_instructions,
+                tags=tags,
+                change_description=f"MCP Agent ({self.client_name}) 提交资产",
+                actor=self.actor,
+            )
+        else:
+            assert content is not None
+            cleaned_name = (name or "").strip()
+            if not cleaned_name:
+                raise ValidationError("使用 content 提交资产时必须提供非空 name")
+            screen = self._runtime.screener.screen_text(content)
+            if screen.is_blocked:
+                self._runtime.audit.record(
+                    actor=self.actor,
+                    action="mcp.register_asset.blocked_sensitive",
+                    target_type="inline_content",
+                    target_id=cleaned_name,
+                    details={"findings": screen.findings},
+                )
+                raise SecurityPolicyError(
+                    f"检测到敏感凭据或密钥内容，已阻止录入: {', '.join(screen.findings)}"
+                )
+            sec_cls = (
+                screen.classification
+                if screen.classification == SecurityClassification.RESTRICTED
+                else SecurityClassification.INTERNAL
+            )
+            result = self._runtime.assets.import_bytes(
+                content.encode("utf-8"),
+                name=cleaned_name,
+                project_id=project_id,
+                asset_type=parsed_type,
+                description=description,
+                source_type=SourceType.AGENT_SUBMISSION,
+                source_location=source_location,
+                validation_status=initial_status,
+                reusability_score=reusability_score,
+                security_classification=sec_cls,
+                usage_instructions=usage_instructions,
+                tags=tags,
+                change_description=f"MCP Agent ({self.client_name}) 提交内联资产",
+                actor=self.actor,
+            )
+
+        return result.model_dump()
+
+    def record_validation(
+        self,
+        *,
+        asset_id: str,
+        validation_type: str,
+        result: str,
+        asset_version_id: str | None = None,
+        evidence_uri: str = "",
+        environment: str = "",
+        details: str = "",
+    ) -> dict[str, Any]:
+        self._policy.enforce("record_validation")
+        if self._runtime.assets.get_asset(asset_id) is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+
+        parsed_vtype: ValidationEvidenceType = _parse_enum(
+            ValidationEvidenceType, validation_type, "validation_type"
+        )
+        parsed_outcome: ValidationOutcome = _parse_enum(ValidationOutcome, result, "result")
+        if parsed_vtype is None or parsed_outcome is None:
+            raise ValidationError("validation_type 与 result 均为必填项")
+
+        if asset_version_id:
+            ver = self._runtime.versions.get_version_by_id(asset_version_id)
+            if ver is None or ver.asset_id != asset_id:
+                raise EntityNotFoundError(f"资产 {asset_id} 不存在指定版本: {asset_version_id}")
+            target_version_id = ver.id
+        else:
+            latest = self._runtime.versions.get_latest_version(asset_id)
+            if latest is None:
+                raise EntityNotFoundError(f"资产 {asset_id} 缺少版本记录")
+            target_version_id = latest.id
+
+        record, computed = self._runtime.validations.record_validation(
+            asset_version_id=target_version_id,
+            validation_type=parsed_vtype,
+            result=parsed_outcome,
+            evidence_uri=evidence_uri,
+            environment=environment,
+            details=details,
+            actor=self.actor,
+        )
+        return {
+            "asset_id": asset_id,
+            "asset_version_id": target_version_id,
+            "computed_status": computed.value,
+            "record": record.model_dump(),
+        }
+
+    def register_knowledge(
+        self,
+        *,
+        title: str,
+        content: str,
+        source_project_id: str | None = None,
+        source_asset_ids: list[str] | None = None,
+        confidence: float = 0.6,
+        applicable_conditions: str = "",
+        limitations: str = "",
+    ) -> dict[str, Any]:
+        """提交可复用技术知识（遵循规范第 7.5 节：Agent 提交的知识绝不自动标为 verified）。"""
+        self._policy.enforce("register_knowledge")
+        screen = self._runtime.screener.screen_text(f"{title}\n{content}")
+        if screen.is_blocked:
+            self._runtime.audit.record(
+                actor=self.actor,
+                action="mcp.register_knowledge.blocked_sensitive",
+                target_type="knowledge",
+                target_id=title[:80],
+                details={"findings": screen.findings},
+            )
+            raise SecurityPolicyError(
+                f"知识内容包含敏感凭据或密钥特征，已拒绝录入: {', '.join(screen.findings)}"
+            )
+
+        rec = self._runtime.knowledge.create_knowledge(
+            title=title,
+            content=content,
+            source_project_id=source_project_id,
+            source_asset_ids=source_asset_ids,
+            confidence=confidence,
+            validation_status=ValidationStatus.UNVERIFIED,
+            applicable_conditions=applicable_conditions,
+            limitations=limitations,
+            ai_generated=True,
+            actor=self.actor,
+        )
+        return rec.model_dump()
+
+    def update_asset_metadata(
+        self,
+        *,
+        asset_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        project_id: str | None = None,
+        asset_type: str | None = None,
+        reusability_score: float | None = None,
+        usage_instructions: str | None = None,
+        add_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """更新资产描述性元数据与标签（禁止篡改不可变版本，禁止绕过证据伪造 verified）。"""
+        self._policy.enforce("update_asset_metadata")
+        parsed_type = _parse_enum(AssetType, asset_type, "asset_type")
+        updated = self._runtime.assets.update_metadata(
+            asset_id,
+            name=name,
+            description=description,
+            project_id=project_id,
+            asset_type=parsed_type,
+            reusability_score=reusability_score,
+            usage_instructions=usage_instructions,
+            actor=self.actor,
+        )
+        if add_tags:
+            self._runtime.assets.add_tags(asset_id, add_tags, actor=self.actor)
+            refreshed = self._runtime.assets.get_asset(asset_id)
+            assert refreshed is not None
+            updated = refreshed
+        return updated.model_dump()
+
+    # =========================================================================
+    # Group 3: Automation (4 tools)
+    # =========================================================================
+
+    def scan_source(
+        self,
+        *,
+        source_id: str | None = None,
+        incremental: bool = True,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """异步触发已注册本地目录扫描，立即返回 job_id（绝不阻塞）。"""
+        self._policy.enforce("scan_source")
+        if source_id is not None:
+            src = self._runtime.sources.get_source(source_id)
+            if src is None:
+                raise EntityNotFoundError(f"未找到已注册数据源，拒绝扫描: {source_id}")
+            if not src.enabled:
+                raise ValidationError(f"数据源已暂停，无法扫描: {src.source_location}")
+
+        job_type = (
+            JobType.INCREMENTAL_SCAN if incremental else JobType.INITIAL_DIRECTORY_SCAN
+        )
+        job = self._runtime.jobs.submit_job(
+            job_type,
+            payload={"source_id": source_id, "actor": self.actor},
+            idempotency_key=idempotency_key,
+            actor=self.actor,
+        )
+        return {
+            "job_id": job.id,
+            "job_type": job.job_type.value,
+            "status": job.status.value,
+            "message": "扫描任务已提交至持久化后台队列，请使用 get_job_status 查询进度",
+        }
+
+    def get_job_status(self, *, job_id: str) -> dict[str, Any]:
+        self._policy.enforce("get_job_status")
+        job = self._runtime.jobs.get_job(job_id)
+        if job is None:
+            raise EntityNotFoundError(f"后台任务不存在: {job_id}")
+        return job.model_dump()
+
+    def sync_notion(
+        self,
+        *,
+        full_sync: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """异步提交 Notion 云端镜像同步任务，立即返回 job_id。"""
+        self._policy.enforce("sync_notion")
+        job = self._runtime.jobs.submit_job(
+            JobType.NOTION_SYNC,
+            payload={"full_sync": full_sync, "actor": self.actor},
+            idempotency_key=idempotency_key,
+            actor=self.actor,
+        )
+        return {
+            "job_id": job.id,
+            "job_type": job.job_type.value,
+            "status": job.status.value,
+            "message": "Notion 同步任务已提交至后台队列，请使用 get_job_status 查询执行结果",
+        }
+
+    def list_registered_sources(self, *, enabled_only: bool = False) -> dict[str, Any]:
+        self._policy.enforce("list_registered_sources")
+        sources = self._runtime.sources.list_sources(enabled_only=enabled_only)
+        return {
+            "total_count": len(sources),
+            "items": [s.model_dump() for s in sources],
+        }
+
+    # =========================================================================
+    # Group 4: Reuse (4 tools)
+    # =========================================================================
+
+    def find_reusable_components(
+        self,
+        *,
+        query: str | None = None,
+        asset_type: str | None = None,
+        min_reusability_score: float = 50.0,
+        verified_only: bool = False,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        self._policy.enforce("find_reusable_components")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+        sq = SearchQuery(
+            text=query,
+            asset_type=_parse_enum(AssetType, asset_type, "asset_type"),
+            validation_status=ValidationStatus.VERIFIED if verified_only else None,
+            min_reusability_score=min_reusability_score,
+            limit=limit,
+        )
+        resp = self._runtime.search.search(sq)
+        # 优先排序：已验证 > 部分验证 > 其他，其次按复用评分降序
+        priority = {
+            ValidationStatus.VERIFIED: 3,
+            ValidationStatus.PARTIALLY_VERIFIED: 2,
+            ValidationStatus.UNVERIFIED: 1,
+            ValidationStatus.CANDIDATE: 0,
+        }
+        sorted_items = sorted(
+            resp.items,
+            key=lambda it: (
+                priority.get(it.validation_status, -1),
+                it.reusability_info.score,
+                it.rank_score,
+            ),
+            reverse=True,
+        )
+        return {
+            "total_count": len(sorted_items),
+            "verified_only": verified_only,
+            "min_reusability_score": min_reusability_score,
+            "items": [it.model_dump() for it in sorted_items],
+        }
+
+    def get_asset_usage_guide(self, *, asset_id: str) -> dict[str, Any]:
+        self._policy.enforce("get_asset_usage_guide")
+        asset = self._runtime.assets.get_asset(asset_id)
+        if asset is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        latest = self._runtime.versions.get_latest_version(asset_id)
+        validations = (
+            self._runtime.validations.list_for_version(latest.id)
+            if latest is not None
+            else []
+        )
+        related = self._runtime.assets.get_related_assets(asset_id)
+        linked_knowledge = self._find_knowledge_by_asset(asset_id)
+        project = (
+            self._runtime.projects.get_project(asset.project_id)
+            if asset.project_id is not None
+            else None
+        )
+        return {
+            "asset_id": asset.id,
+            "asset_name": asset.name,
+            "description": asset.description,
+            "asset_type": asset.asset_type.value,
+            "project": project.model_dump() if project else None,
+            "validation_status": asset.validation_status.value,
+            "reusability_score": asset.reusability_score,
+            "source_location": asset.source_location,
+            "storage_location": asset.storage_location,
+            "usage_instructions": asset.usage_instructions,
+            "tags": [t.tag for t in asset.tags],
+            "latest_version": latest.model_dump() if latest else None,
+            "validation_evidences": [v.model_dump() for v in validations],
+            "related_assets": [r.model_dump() for r in related],
+            "linked_knowledge": linked_knowledge,
+        }
+
+    def get_knowledge_context(
+        self,
+        *,
+        topic: str = "",
+        project_id: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        self._policy.enforce("get_knowledge_context")
+        if topic.strip():
+            records = self._runtime.knowledge.search_knowledge(topic.strip(), limit=limit)
+            if project_id:
+                records = [r for r in records if r.source_project_id == project_id]
+        else:
+            records = self._runtime.knowledge.list_knowledge(
+                source_project_id=project_id, limit=limit
+            )
+
+        referenced_assets: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            for aid in rec.source_asset_ids:
+                if aid not in referenced_assets:
+                    asset = self._runtime.assets.get_asset(aid)
+                    if asset is not None:
+                        referenced_assets[aid] = {
+                            "asset_id": asset.id,
+                            "name": asset.name,
+                            "asset_type": asset.asset_type.value,
+                            "validation_status": asset.validation_status.value,
+                            "source_location": asset.source_location,
+                        }
+
+        return {
+            "topic": topic,
+            "project_id": project_id,
+            "total_count": len(records),
+            "knowledge_items": [r.model_dump() for r in records],
+            "referenced_assets": list(referenced_assets.values()),
+        }
+
+    def create_project_context(
+        self,
+        *,
+        project_name: str,
+        description: str = "",
+        project_type: str = "general",
+        tech_stack: list[str] | None = None,
+        session_metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """创建或复用项目并记录 Agent 会话，同时返回可复用资产推荐上下文。"""
+        self._policy.enforce("create_project_context")
+        cleaned_name = project_name.strip()
+        if not cleaned_name:
+            raise ValidationError("project_name 不能为空")
+
+        existing = self._runtime.projects.get_project_by_name(cleaned_name)
+        created_new = False
+        if existing is not None:
+            project = existing
+        else:
+            project = self._runtime.projects.create_project(
+                name=cleaned_name,
+                description=description,
+                project_type=project_type,
+                tech_stack=list(tech_stack or []),
+                status=ProjectStatus.ACTIVE,
+                origin=ProjectOrigin.AGENT,
+                actor=self.actor,
+            )
+            created_new = True
+
+        session_id = self._record_agent_session(
+            project_id=project.id,
+            metadata=session_metadata or {},
+        )
+        project_assets = self._runtime.assets.list_assets(project_id=project.id, limit=30)
+        knowledge_items = self._runtime.knowledge.list_knowledge(
+            source_project_id=project.id, limit=20
+        )
+        # 基于技术栈关键词推荐跨项目高复用组件
+        recommendations: list[dict[str, Any]] = []
+        search_terms = " ".join(tech_stack or []) or project_type
+        if search_terms.strip():
+            rec_resp = self._runtime.search.search(
+                SearchQuery(text=search_terms, min_reusability_score=50.0, limit=10)
+            )
+            recommendations = [it.model_dump() for it in rec_resp.items]
+
+        return {
+            "session_id": session_id,
+            "agent_name": self.client_name,
+            "created_new_project": created_new,
+            "project": project.model_dump(),
+            "project_assets": [a.model_dump() for a in project_assets],
+            "project_knowledge": [k.model_dump() for k in knowledge_items],
+            "recommended_reusable_assets": recommendations,
+        }
+
+    # =========================================================================
+    # Internal helpers
+    # =========================================================================
+
+    def _record_agent_session(self, *, project_id: str, metadata: dict[str, Any]) -> str:
+        session_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        meta_json = json.dumps(metadata, ensure_ascii=False, default=str)
+
+        def _insert(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO agent_sessions (id, agent_name, project_id, session_metadata, started_at, ended_at)
+                VALUES (?, ?, ?, ?, ?, NULL)
+                """,
+                (session_id, self.client_name, project_id, meta_json, now),
+            )
+            self._runtime.audit.record_in_tx(
+                conn,
+                actor=self.actor,
+                action="agent_session.create",
+                target_type="project",
+                target_id=project_id,
+                details={"session_id": session_id, "agent_name": self.client_name},
+            )
+
+        self._runtime.db.write_transaction(_insert)
+        return session_id
+
+    def _list_recent_sessions(self, *, project_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self._runtime.db.query_all(
+            """
+            SELECT id, agent_name, project_id, session_metadata, started_at, ended_at
+            FROM agent_sessions
+            WHERE project_id = ?
+            ORDER BY started_at DESC
+            LIMIT ?
+            """,
+            (project_id, limit),
+        )
+        return [
+            {
+                "id": r["id"],
+                "agent_name": r["agent_name"],
+                "project_id": r["project_id"],
+                "session_metadata": json.loads(r["session_metadata"] or "{}"),
+                "started_at": r["started_at"],
+                "ended_at": r["ended_at"],
+            }
+            for r in rows
+        ]
+
+    def _find_knowledge_by_asset(self, asset_id: str) -> list[dict[str, Any]]:
+        rows = self._runtime.db.query_all(
+            """
+            SELECT k.id, k.title, k.validation_status, k.confidence, k.applicable_conditions
+            FROM knowledge k
+            JOIN knowledge_assets ka ON ka.knowledge_id = k.id
+            WHERE ka.asset_id = ?
+            ORDER BY k.updated_at DESC
+            LIMIT 20
+            """,
+            (asset_id,),
+        )
+        return [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "validation_status": r["validation_status"],
+                "confidence": float(r["confidence"]),
+                "applicable_conditions": r["applicable_conditions"],
+            }
+            for r in rows
+        ]
+
+    # =========================================================================
+    # Group 5: Personal Memory OS 2.0 Tools (15 tools)
+    # =========================================================================
+
+    def memory_search(
+        self,
+        *,
+        query: str = "",
+        category: str | None = None,
+        verification_status: str | None = None,
+        expiration_status: str | None = None,
+        min_confidence: float | None = None,
+        include_inactive: bool = False,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        self._policy.enforce("memory_search")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+        parsed_cat = _parse_enum(MemoryCategory, category, "category")
+        parsed_ver = _parse_enum(MemoryVerificationStatus, verification_status, "verification_status")
+        parsed_exp = _parse_enum(MemoryExpirationStatus, expiration_status, "expiration_status")
+        items = self._runtime.memories.search_memories(
+            query=query,
+            category=parsed_cat,
+            verification_status=parsed_ver,
+            expiration_status=parsed_exp,
+            min_confidence=min_confidence,
+            include_inactive=include_inactive,
+            limit=limit,
+        )
+        return {
+            "total_count": len(items),
+            "items": [{**m.model_dump(), "verification_grade": m.verification_grade} for m in items],
+        }
+
+    def memory_read(
+        self,
+        *,
+        memory_id: str,
+        include_revisions: bool = True,
+    ) -> dict[str, Any]:
+        self._policy.enforce("memory_read")
+        bundle = self._runtime.memories.trace_provenance(memory_id)
+        data = bundle.model_dump()
+        data["memory"]["verification_grade"] = bundle.memory.verification_grade
+        if not include_revisions:
+            data["revisions"] = []
+        return data
+
+    def memory_create(
+        self,
+        *,
+        content: str,
+        category: str,
+        title: str = "",
+        source_id: str = "",
+        confidence: float = 0.65,
+        verification_status: str = "ai_inferred",
+        related_memory_ids: list[str] | None = None,
+        tags: list[str] | None = None,
+        user_authorized: bool = False,
+    ) -> dict[str, Any]:
+        self._policy.enforce("memory_create")
+        parsed_cat = _parse_enum(MemoryCategory, category, "category")
+        if parsed_cat is None:
+            raise ValidationError("category 不能为空，允许值: identity, goals, preferences, experiences, decisions")
+        parsed_ver = (
+            _parse_enum(MemoryVerificationStatus, verification_status, "verification_status")
+            or MemoryVerificationStatus.AI_INFERRED
+        )
+        rec = self._runtime.memories.create_memory(
+            title=title,
+            content=content,
+            category=parsed_cat,
+            source_id=source_id,
+            confidence=confidence,
+            verification_status=parsed_ver,
+            related_memory_ids=related_memory_ids,
+            tags=tags,
+            is_ai_inferred=(parsed_ver == MemoryVerificationStatus.AI_INFERRED),
+            explicit_user_confirmation=user_authorized,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            self._runtime.vault.write_memory_note(rec)
+            self._runtime.vault.refresh_homepage()
+        return {
+            **rec.model_dump(),
+            "verification_grade": rec.verification_grade,
+            "undo_hint": f"可通过 memory_rollback(memory_id='{rec.memory_id}', target_revision=1) 或归档操作恢复",
+        }
+
+    def memory_update(
+        self,
+        *,
+        memory_id: str,
+        title: str | None = None,
+        content: str | None = None,
+        category: str | None = None,
+        confidence: float | None = None,
+        expiration_status: str | None = None,
+        related_memory_ids: list[str] | None = None,
+        tags: list[str] | None = None,
+        reason: str = "MCP Agent 更新记忆",
+        user_authorized: bool = False,
+    ) -> dict[str, Any]:
+        self._policy.enforce("memory_update")
+        parsed_cat = _parse_enum(MemoryCategory, category, "category")
+        parsed_exp = _parse_enum(MemoryExpirationStatus, expiration_status, "expiration_status")
+        res = self._runtime.memories.update_memory(
+            memory_id,
+            title=title,
+            content=content,
+            category=parsed_cat,
+            confidence=confidence,
+            expiration_status=parsed_exp,
+            related_memory_ids=related_memory_ids,
+            tags=tags,
+            change_reason=reason,
+            explicit_user_confirmation=user_authorized,
+            queue_approval_if_protected=True,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            self._runtime.vault.write_memory_note(res.memory)
+            self._runtime.vault.refresh_homepage()
+        return res.model_dump()
+
+    def memory_archive(
+        self,
+        *,
+        memory_id: str,
+        mode: str = "archived",
+        reason: str = "MCP Agent 归档记忆",
+        user_authorized: bool = False,
+    ) -> dict[str, Any]:
+        self._policy.enforce("memory_archive")
+        parsed_mode = _parse_enum(MemoryExpirationStatus, mode, "mode") or MemoryExpirationStatus.ARCHIVED
+        res = self._runtime.memories.archive_memory(
+            memory_id,
+            mode=parsed_mode,
+            reason=reason,
+            explicit_user_confirmation=user_authorized,
+            queue_approval_if_protected=True,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            self._runtime.vault.write_memory_note(res.memory)
+            self._runtime.vault.refresh_homepage()
+        return res.model_dump()
+
+    def memory_rollback(
+        self,
+        *,
+        memory_id: str,
+        target_revision: int,
+    ) -> dict[str, Any]:
+        """将指定个人记忆撤销/回滚至历史修订版本。"""
+        self._policy.enforce("memory_rollback")
+        if target_revision < 1:
+            raise ValidationError("target_revision 必须 >= 1")
+        res = self._runtime.memories.rollback_memory(
+            memory_id, target_revision, actor=self.actor
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            self._runtime.vault.write_memory_note(res.memory)
+        return res.model_dump()
+
+    def knowledge_search(
+        self,
+        *,
+        query: str = "",
+        source_project_id: str | None = None,
+        knowledge_type: str | None = None,
+        validation_status: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        self._policy.enforce("knowledge_search")
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit 必须在 1 到 200 之间")
+        parsed_status = _parse_enum(ValidationStatus, validation_status, "validation_status")
+        if query and query.strip():
+            records = self._runtime.knowledge.search_knowledge(query.strip(), limit=limit)
+            if source_project_id:
+                records = [r for r in records if r.source_project_id == source_project_id]
+            if knowledge_type:
+                records = [r for r in records if r.knowledge_type == knowledge_type.strip()]
+            if parsed_status is not None:
+                records = [r for r in records if r.validation_status == parsed_status]
+        else:
+            records = self._runtime.knowledge.list_knowledge(
+                source_project_id=source_project_id,
+                knowledge_type=knowledge_type,
+                validation_status=parsed_status,
+                limit=limit,
+            )
+        return {"total_count": len(records), "items": [r.model_dump() for r in records]}
+
+    def knowledge_read(
+        self,
+        *,
+        knowledge_id: str,
+        include_relations: bool = True,
+        include_revisions: bool = True,
+    ) -> dict[str, Any]:
+        self._policy.enforce("knowledge_read")
+        rec = self._runtime.knowledge.get_knowledge(knowledge_id)
+        if rec is None:
+            raise EntityNotFoundError(f"知识条目不存在: {knowledge_id}")
+        rels = self._runtime.knowledge.list_relations(knowledge_id=knowledge_id) if include_relations else []
+        revs = self._runtime.knowledge.list_revisions(knowledge_id) if include_revisions else []
+        conflicts = [
+            c.model_dump()
+            for c in self._runtime.knowledge.list_conflicts(limit=50)
+            if knowledge_id in (c.entity_a_id, c.entity_b_id)
+        ]
+        return {
+            "knowledge": rec.model_dump(),
+            "relations": [r.model_dump() for r in rels],
+            "revisions": [rv.model_dump() for rv in revs],
+            "conflicts": conflicts,
+        }
+
+    def knowledge_create(
+        self,
+        *,
+        title: str,
+        content: str,
+        knowledge_type: str = "concept",
+        source_project_id: str | None = None,
+        source_asset_ids: list[str] | None = None,
+        source_citations: list[str] | None = None,
+        core_concepts: list[str] | None = None,
+        applicable_conditions: str = "",
+        limitations: str = "",
+        confidence: float = 0.65,
+    ) -> dict[str, Any]:
+        self._policy.enforce("knowledge_create")
+        screen = self._runtime.screener.screen_text(f"{title}\n{content}")
+        if screen.is_blocked:
+            raise SecurityPolicyError(f"知识内容含敏感密钥特征，已拒绝写入: {', '.join(screen.findings)}")
+        citations = list(source_citations or [])
+        if not citations:
+            citations = [f"agent_submission:{self.actor}"]
+        rec = self._runtime.knowledge.create_knowledge(
+            title=title,
+            content=content,
+            knowledge_type=knowledge_type,
+            source_project_id=source_project_id,
+            source_asset_ids=source_asset_ids,
+            source_citations=citations,
+            core_concepts=core_concepts,
+            confidence=confidence,
+            validation_status=ValidationStatus.UNVERIFIED,
+            applicable_conditions=applicable_conditions,
+            limitations=limitations,
+            extraction_mode="mcp_agent",
+            ai_generated=True,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            self._runtime.vault.write_knowledge_note(rec)
+            self._runtime.vault.refresh_knowledge_map()
+            self._runtime.vault.refresh_homepage()
+        return rec.model_dump()
+
+    def knowledge_link(
+        self,
+        *,
+        source_knowledge_id: str,
+        target_knowledge_id: str,
+        relation_type: str,
+        evidence: str,
+        confidence: float = 0.75,
+    ) -> dict[str, Any]:
+        self._policy.enforce("knowledge_link")
+        rel = self._runtime.knowledge.link_knowledge(
+            source_knowledge_id=source_knowledge_id,
+            target_knowledge_id=target_knowledge_id,
+            relation_type=relation_type,
+            evidence=evidence,
+            confidence=confidence,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            src_k = self._runtime.knowledge.get_knowledge(source_knowledge_id)
+            if src_k is not None:
+                self._runtime.vault.write_knowledge_note(src_k)
+            self._runtime.vault.refresh_knowledge_map()
+        return rel.model_dump()
+
+    def project_search(
+        self,
+        *,
+        query: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        self._policy.enforce("project_search")
+        return self.search_projects(query=query, status=status, limit=limit)
+
+    def project_read(self, *, project_id: str, max_assets: int = 30) -> dict[str, Any]:
+        self._policy.enforce("project_read")
+        return self.get_project_context(project_id=project_id, max_assets=max_assets)
+
+    def project_update(
+        self,
+        *,
+        project_id: str,
+        status: str | None = None,
+        description: str | None = None,
+        goals: str | None = None,
+        plan_summary: str | None = None,
+        progress_summary: str | None = None,
+        technical_notes: str | None = None,
+        retrospective: str | None = None,
+        tech_stack: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self._policy.enforce("project_update")
+        parsed_status = _parse_enum(ProjectStatus, status, "status")
+        updated = self._runtime.projects.update_project(
+            project_id,
+            status=parsed_status,
+            description=description,
+            goals=goals,
+            plan_summary=plan_summary,
+            progress_summary=progress_summary,
+            technical_notes=technical_notes,
+            retrospective=retrospective,
+            tech_stack=tech_stack,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            self._runtime.vault.write_project_note(updated)
+            self._runtime.vault.refresh_homepage()
+        return updated.model_dump()
+
+    def daily_summary(
+        self,
+        *,
+        target_date: str | None = None,
+        save_to_vault: bool = True,
+    ) -> dict[str, Any]:
+        self._policy.enforce("daily_summary")
+        rep = self._runtime.reviews.generate_daily_summary(
+            target_date=target_date,
+            actor=self.actor,
+        )
+        vpath = ""
+        if save_to_vault:
+            vpath = self._runtime.vault.write_review_note(rep)
+        return {**rep.model_dump(), "vault_note_path": vpath or rep.vault_note_path}
+
+    def weekly_review(
+        self,
+        *,
+        end_date: str | None = None,
+        days: int = 7,
+        save_to_vault: bool = True,
+    ) -> dict[str, Any]:
+        self._policy.enforce("weekly_review")
+        if days < 1 or days > 90:
+            raise ValidationError("days 必须在 1 到 90 之间")
+        rep = self._runtime.reviews.generate_weekly_review(
+            end_date=end_date,
+            days=days,
+            actor=self.actor,
+        )
+        vpath = ""
+        if save_to_vault:
+            vpath = self._runtime.vault.write_review_note(rep)
+        return {**rep.model_dump(), "vault_note_path": vpath or rep.vault_note_path}
+
+    # =========================================================================
+    # Group: People CRM 人际关系表 (5 tools)
+    # =========================================================================
+
+    def people_search(
+        self,
+        *,
+        query: str = "",
+        relationship_type: str | None = None,
+        min_closeness: int | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        self._policy.enforce("people_search")
+        items = self._runtime.people.search_people(
+            query,
+            relationship_type=relationship_type,
+            min_closeness=min_closeness,
+            include_archived=include_archived,
+            limit=limit,
+        )
+        return {
+            "total_count": len(items),
+            "items": [p.model_dump() for p in items],
+        }
+
+    def people_read(self, *, person_id: str, include_interactions: bool = True) -> dict[str, Any]:
+        self._policy.enforce("people_read")
+        person = self._runtime.people.get_person(person_id)
+        if person is None:
+            raise EntityNotFoundError(f"未找到人物记录: {person_id}")
+        payload = person.model_dump()
+        if include_interactions:
+            interactions = self._runtime.people.list_interactions(person_id, limit=50)
+            payload["interactions"] = [it.model_dump() for it in interactions]
+        return payload
+
+    def people_create(
+        self,
+        *,
+        name: str,
+        nickname: str = "",
+        organization: str = "",
+        role: str = "",
+        relationship: str = "",
+        relationship_type: str = "other",
+        closeness: int = 3,
+        how_met: str = "",
+        first_met_date: str = "",
+        last_contact_date: str = "",
+        birthday: str = "",
+        contact_info: str = "",
+        likes: str = "",
+        dislikes: str = "",
+        traits: str = "",
+        work_preferences: str = "",
+        communication_style: str = "",
+        notes: str = "",
+        tags: list[str] | None = None,
+        related_project_ids: list[str] | None = None,
+        related_memory_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self._policy.enforce("people_create")
+        created = self._runtime.people.create_person(
+            name=name,
+            nickname=nickname,
+            organization=organization,
+            role=role,
+            relationship=relationship,
+            relationship_type=relationship_type,
+            closeness=closeness,
+            how_met=how_met,
+            first_met_date=first_met_date,
+            last_contact_date=last_contact_date,
+            birthday=birthday,
+            contact_info=contact_info,
+            likes=likes,
+            dislikes=dislikes,
+            traits=traits,
+            work_preferences=work_preferences,
+            communication_style=communication_style,
+            notes=notes,
+            tags=tags,
+            related_project_ids=related_project_ids,
+            related_memory_ids=related_memory_ids,
+            actor=self.actor,
+        )
+        vpath = ""
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            vpath = self._runtime.vault.write_person_note(created)
+            self._runtime.vault.refresh_knowledge_map()
+            self._runtime.vault.refresh_homepage()
+        return {**created.model_dump(), "vault_note_path": vpath or created.vault_note_path}
+
+    def people_update(
+        self,
+        *,
+        person_id: str,
+        name: str | None = None,
+        nickname: str | None = None,
+        organization: str | None = None,
+        role: str | None = None,
+        relationship: str | None = None,
+        relationship_type: str | None = None,
+        closeness: int | None = None,
+        status: str | None = None,
+        how_met: str | None = None,
+        first_met_date: str | None = None,
+        last_contact_date: str | None = None,
+        birthday: str | None = None,
+        contact_info: str | None = None,
+        likes: str | None = None,
+        dislikes: str | None = None,
+        traits: str | None = None,
+        work_preferences: str | None = None,
+        communication_style: str | None = None,
+        notes: str | None = None,
+        tags: list[str] | None = None,
+        related_project_ids: list[str] | None = None,
+        related_memory_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self._policy.enforce("people_update")
+        updated = self._runtime.people.update_person(
+            person_id,
+            name=name,
+            nickname=nickname,
+            organization=organization,
+            role=role,
+            relationship=relationship,
+            relationship_type=relationship_type,
+            closeness=closeness,
+            status=status,
+            how_met=how_met,
+            first_met_date=first_met_date,
+            last_contact_date=last_contact_date,
+            birthday=birthday,
+            contact_info=contact_info,
+            likes=likes,
+            dislikes=dislikes,
+            traits=traits,
+            work_preferences=work_preferences,
+            communication_style=communication_style,
+            notes=notes,
+            tags=tags,
+            related_project_ids=related_project_ids,
+            related_memory_ids=related_memory_ids,
+            actor=self.actor,
+        )
+        vpath = ""
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            vpath = self._runtime.vault.write_person_note(updated)
+            self._runtime.vault.refresh_knowledge_map()
+            self._runtime.vault.refresh_homepage()
+        return {**updated.model_dump(), "vault_note_path": vpath or updated.vault_note_path}
+
+    def people_add_interaction(
+        self,
+        *,
+        person_id: str,
+        summary: str,
+        interaction_date: str | None = None,
+        channel: str = "线下见面",
+        follow_up: str = "",
+        mood: str = "",
+    ) -> dict[str, Any]:
+        self._policy.enforce("people_add_interaction")
+        rec = self._runtime.people.add_interaction(
+            person_id=person_id,
+            summary=summary,
+            interaction_date=interaction_date,
+            channel=channel,
+            follow_up=follow_up,
+            mood=mood,
+            actor=self.actor,
+        )
+        if self._runtime.config.settings.obsidian.auto_sync_on_write:
+            person = self._runtime.people.get_person(person_id)
+            if person is not None:
+                self._runtime.vault.write_person_note(person)
+        return rec.model_dump()

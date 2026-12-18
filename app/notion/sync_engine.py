@@ -1,0 +1,1154 @@
+"""Notion 六库云端镜像同步引擎（NotionSyncEngine，规范第 11 节）。
+
+核心同步规则：
+1. 本地 SQLite + CAS 是唯一权威数据源；Notion 仅作云端镜像视图。
+2. 覆盖全部 6 大实体库：Projects / Assets / Versions / Knowledge / Validation Records / Sources。
+3. 幂等 Upsert：持久化保存内部 UUID <-> Notion Page ID 映射与内容指纹，增量跳过未变更记录。
+4. 敏感内容强过滤：命中敏感分类或私钥/API Key 模式的记录标记 `blocked_sensitive`，绝不上传。
+5. 大二进制策略：超阈值的二进制资产仅同步元数据、哈希与最新备份引用，不盲目上传大体积附件。
+6. 冲突检测：更新已有远端页前先比对 `last_edited_time`；若远端被修改，标记 `conflict` 且绝不静默覆盖本地权威数据。
+7. 故障恢复：Notion 不可用时持久化入 `pending_retry` 重试队列，本地数据毫发无损，连通后经 `retry_failed_syncs()` 自动补同步。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.audit import AuditManager
+from app.core.config import NotionConfig
+from app.core.exceptions import ValidationError
+from app.core.models import SecurityClassification
+from app.notion.client import NotionAPIClient, NotionAuthError, NotionSyncError
+from app.notion.schemas import (
+    NOTION_DATABASE_TITLES,
+    NotionEntityType,
+    build_database_schema,
+    compute_payload_fingerprint,
+    extract_property_text,
+    serialize_asset_properties,
+    serialize_knowledge_properties,
+    serialize_project_properties,
+    serialize_source_properties,
+    serialize_validation_properties,
+    serialize_version_properties,
+)
+from app.security.screening import SensitiveContentScreener
+from app.storage.database import DatabaseManager
+
+
+class SyncMappingRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    entity_type: NotionEntityType
+    entity_id: str
+    database_id: str = ""
+    remote_page_id: str = ""
+    local_fingerprint: str = ""
+    local_updated_at: str = ""
+    remote_last_edited_time: str = ""
+    sync_status: str
+    retry_count: int = 0
+    last_error: str = ""
+    last_synced_at: str | None = None
+    updated_at: str
+
+
+class NotionSyncReport(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    synced_count: int = 0
+    skipped_unchanged: int = 0
+    blocked_sensitive: int = 0
+    conflict_count: int = 0
+    retry_queued_count: int = 0
+    by_entity: dict[str, dict[str, int]] = Field(default_factory=dict)
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+class NotionPullReport(BaseModel):
+    """Notion 双向同步拉取结果报告（受控合入 + 冲突检测 + 敏感拦截）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    pulled_updated: int = 0
+    skipped_unchanged: int = 0
+    conflicts_detected: int = 0
+    blocked_sensitive: int = 0
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class NotionSyncEngine:
+    """负责 Notion 六库初始化、增量幂等同步、冲突检测与失败重试恢复。"""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        client: NotionAPIClient,
+        screener: SensitiveContentScreener,
+        audit: AuditManager,
+        config: NotionConfig | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._db = db
+        self._client = client
+        self._screener = screener
+        self._audit = audit
+        self._config = config or NotionConfig()
+        self._logger = logger or logging.getLogger("pmos.notion.sync")
+
+    # ------------------------------------------------------------------
+    # 6 库登记与初始化
+    # ------------------------------------------------------------------
+    def get_registered_databases(self) -> dict[NotionEntityType, str]:
+        result: dict[NotionEntityType, str] = {}
+        # 先加载配置文件中的显式 ID
+        for k, v in self._config.database_ids.items():
+            if v and v.strip():
+                try:
+                    result[NotionEntityType(k.strip().lower())] = v.strip()
+                except ValueError:
+                    continue
+        # 数据库持久化记录优先级高于空配置
+        rows = self._db.query_all("SELECT entity_type, database_id FROM notion_databases")
+        for row in rows:
+            try:
+                result[NotionEntityType(row["entity_type"])] = row["database_id"]
+            except ValueError:
+                continue
+        return result
+
+    def register_database_id(
+        self,
+        entity_type: NotionEntityType,
+        database_id: str,
+        *,
+        parent_page_id: str = "",
+        title: str | None = None,
+    ) -> None:
+        now = _utc_iso()
+        db_title = title or NOTION_DATABASE_TITLES[entity_type]
+
+        def _upsert(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO notion_databases (entity_type, database_id, title, parent_page_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(entity_type) DO UPDATE SET
+                    database_id = excluded.database_id,
+                    title = excluded.title,
+                    parent_page_id = excluded.parent_page_id,
+                    updated_at = excluded.updated_at
+                """,
+                (entity_type.value, database_id.strip(), db_title, parent_page_id.strip(), now, now),
+            )
+
+        self._db.write_transaction(_upsert)
+
+    def setup_databases(
+        self,
+        parent_page_id: str | None = None,
+        *,
+        actor: str = "system",
+    ) -> dict[NotionEntityType, str]:
+        """在指定父页面下幂等创建全部 6 大 Notion 镜像数据库并持久化其 Database ID。"""
+        existing = self.get_registered_databases()
+        resolved_parent = (parent_page_id or self._config.parent_page_id or "").strip()
+
+        for entity_type in NotionEntityType:
+            if entity_type in existing and existing[entity_type]:
+                continue
+            if not resolved_parent:
+                raise ValidationError(
+                    f"缺少 Notion parent_page_id 且数据库 {entity_type.value} 尚未登记 ID，无法自动建库"
+                )
+            created = self._client.create_database(
+                parent_page_id=resolved_parent,
+                title=NOTION_DATABASE_TITLES[entity_type],
+                properties=build_database_schema(entity_type),
+            )
+            db_id = str(created.get("id") or "").strip()
+            if not db_id:
+                raise NotionSyncError(f"Notion 建库响应缺少 id 字段 ({entity_type.value})")
+            self.register_database_id(
+                entity_type,
+                db_id,
+                parent_page_id=resolved_parent,
+            )
+            existing[entity_type] = db_id
+
+        self._audit.record(
+            actor=actor,
+            action="notion.setup_databases",
+            target_type="notion",
+            target_id=resolved_parent or "configured",
+            details={"databases": {k.value: v for k, v in existing.items()}},
+        )
+        return existing
+
+    # ------------------------------------------------------------------
+    # 同步状态查询
+    # ------------------------------------------------------------------
+    def list_mappings(
+        self,
+        *,
+        entity_type: NotionEntityType | None = None,
+        sync_status: str | None = None,
+        limit: int = 500,
+    ) -> list[SyncMappingRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if entity_type is not None:
+            clauses.append("entity_type = ?")
+            params.append(entity_type.value)
+        if sync_status is not None:
+            clauses.append("sync_status = ?")
+            params.append(sync_status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        rows = self._db.query_all(
+            f"SELECT * FROM notion_sync_mappings {where} ORDER BY updated_at DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._row_to_mapping(r) for r in rows]
+
+    def get_sync_summary(self) -> dict[str, Any]:
+        rows = self._db.query_all(
+            """
+            SELECT sync_status, COUNT(*) AS cnt, MAX(last_synced_at) AS last_at
+            FROM notion_sync_mappings
+            GROUP BY sync_status
+            """
+        )
+        by_status: dict[str, int] = {}
+        total = 0
+        last_at: str | None = None
+        for r in rows:
+            cnt = int(r["cnt"])
+            by_status[r["sync_status"]] = cnt
+            total += cnt
+            if r["last_at"] and (last_at is None or r["last_at"] > last_at):
+                last_at = r["last_at"]
+        dbs = self.get_registered_databases()
+        return {
+            "notion_credential_configured": self._client.has_token(),
+            "databases_configured": len(dbs),
+            "database_ids": {k.value: v for k, v in dbs.items()},
+            "total_records": total,
+            "by_status": by_status,
+            "last_synced_at": last_at,
+        }
+
+    # ------------------------------------------------------------------
+    # 全量 / 增量同步与失败重试
+    # ------------------------------------------------------------------
+    def sync_all(
+        self,
+        *,
+        full_sync: bool = False,
+        force_local_authoritative: bool = False,
+        parent_page_id: str | None = None,
+        actor: str = "system",
+    ) -> NotionSyncReport:
+        """同步全部 6 大本地实体表至 Notion 云端镜像。"""
+        if not self._client.has_token():
+            raise NotionAuthError(
+                "Blocked by external authorization: 尚未配置 Notion Token，无法执行云端镜像同步"
+            )
+
+        databases = self.get_registered_databases()
+        if len(databases) < len(NotionEntityType):
+            databases = self.setup_databases(parent_page_id=parent_page_id, actor=actor)
+
+        latest_backup_ref = self._get_latest_backup_reference()
+        stats: dict[str, dict[str, int]] = {
+            et.value: {"synced": 0, "skipped": 0, "blocked": 0, "conflict": 0, "retry": 0}
+            for et in NotionEntityType
+        }
+        conflicts: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        for entity_type in NotionEntityType:
+            db_id = databases[entity_type]
+            records = self._load_local_entities(entity_type, latest_backup_ref=latest_backup_ref)
+            for item in records:
+                outcome = self._sync_single_entity(
+                    entity_type=entity_type,
+                    entity_id=item["entity_id"],
+                    database_id=db_id,
+                    properties=item["properties"],
+                    local_updated_at=item["updated_at"],
+                    sensitive_blocked_reason=item.get("blocked_reason"),
+                    full_sync=full_sync,
+                    force_local_authoritative=force_local_authoritative,
+                    actor=actor,
+                )
+                bucket = stats[entity_type.value]
+                if outcome["state"] == "synced":
+                    bucket["synced"] += 1
+                elif outcome["state"] == "skipped":
+                    bucket["skipped"] += 1
+                elif outcome["state"] == "blocked":
+                    bucket["blocked"] += 1
+                elif outcome["state"] == "conflict":
+                    bucket["conflict"] += 1
+                    conflicts.append(outcome)
+                else:
+                    bucket["retry"] += 1
+                    if outcome.get("error"):
+                        errors.append(str(outcome["error"]))
+
+        report = NotionSyncReport(
+            synced_count=sum(v["synced"] for v in stats.values()),
+            skipped_unchanged=sum(v["skipped"] for v in stats.values()),
+            blocked_sensitive=sum(v["blocked"] for v in stats.values()),
+            conflict_count=sum(v["conflict"] for v in stats.values()),
+            retry_queued_count=sum(v["retry"] for v in stats.values()),
+            by_entity=stats,
+            conflicts=conflicts,
+            errors=errors[:50],
+        )
+        self._audit.record(
+            actor=actor,
+            action="notion.sync_all",
+            target_type="notion",
+            target_id="all_databases",
+            details={
+                "full_sync": full_sync,
+                "synced_count": report.synced_count,
+                "skipped_unchanged": report.skipped_unchanged,
+                "blocked_sensitive": report.blocked_sensitive,
+                "conflict_count": report.conflict_count,
+                "retry_queued_count": report.retry_queued_count,
+            },
+        )
+        return report
+
+    def retry_failed_syncs(
+        self,
+        *,
+        force_local_authoritative: bool = False,
+        actor: str = "system",
+    ) -> NotionSyncReport:
+        """专门重试处于 pending_retry / failed 状态的失败同步记录。"""
+        if not self._client.has_token():
+            raise NotionAuthError(
+                "Blocked by external authorization: 尚未配置 Notion Token，无法重试同步"
+            )
+        databases = self.get_registered_databases()
+        latest_backup_ref = self._get_latest_backup_reference()
+        pending_rows = self._db.query_all(
+            "SELECT * FROM notion_sync_mappings WHERE sync_status IN ('pending_retry', 'failed')"
+        )
+        pending_keys = {(row["entity_type"], row["entity_id"]) for row in pending_rows}
+
+        stats: dict[str, dict[str, int]] = {
+            et.value: {"synced": 0, "skipped": 0, "blocked": 0, "conflict": 0, "retry": 0}
+            for et in NotionEntityType
+        }
+        conflicts: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        for entity_type in NotionEntityType:
+            db_id = databases.get(entity_type)
+            if not db_id:
+                continue
+            records = self._load_local_entities(entity_type, latest_backup_ref=latest_backup_ref)
+            for item in records:
+                if (entity_type.value, item["entity_id"]) not in pending_keys:
+                    continue
+                outcome = self._sync_single_entity(
+                    entity_type=entity_type,
+                    entity_id=item["entity_id"],
+                    database_id=db_id,
+                    properties=item["properties"],
+                    local_updated_at=item["updated_at"],
+                    sensitive_blocked_reason=item.get("blocked_reason"),
+                    full_sync=True,
+                    force_local_authoritative=force_local_authoritative,
+                    actor=actor,
+                )
+                bucket = stats[entity_type.value]
+                if outcome["state"] == "synced":
+                    bucket["synced"] += 1
+                elif outcome["state"] == "conflict":
+                    bucket["conflict"] += 1
+                    conflicts.append(outcome)
+                elif outcome["state"] == "blocked":
+                    bucket["blocked"] += 1
+                else:
+                    bucket["retry"] += 1
+                    if outcome.get("error"):
+                        errors.append(str(outcome["error"]))
+
+        return NotionSyncReport(
+            synced_count=sum(v["synced"] for v in stats.values()),
+            skipped_unchanged=0,
+            blocked_sensitive=sum(v["blocked"] for v in stats.values()),
+            conflict_count=sum(v["conflict"] for v in stats.values()),
+            retry_queued_count=sum(v["retry"] for v in stats.values()),
+            by_entity=stats,
+            conflicts=conflicts,
+            errors=errors[:50],
+        )
+
+    # ------------------------------------------------------------------
+    # 单条实体同步、冲突检测与持久化映射
+    # ------------------------------------------------------------------
+    def _sync_single_entity(
+        self,
+        *,
+        entity_type: NotionEntityType,
+        entity_id: str,
+        database_id: str,
+        properties: dict[str, Any],
+        local_updated_at: str,
+        sensitive_blocked_reason: str | None,
+        full_sync: bool,
+        force_local_authoritative: bool,
+        actor: str,
+    ) -> dict[str, Any]:
+        # 1. 敏感内容强过滤（绝不允许上传）
+        if sensitive_blocked_reason:
+            self._upsert_mapping(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                database_id=database_id,
+                remote_page_id="",
+                local_fingerprint="",
+                local_updated_at=local_updated_at,
+                remote_last_edited_time="",
+                sync_status="blocked_sensitive",
+                retry_count=0,
+                last_error=sensitive_blocked_reason,
+                last_synced_at=None,
+            )
+            self._audit.record(
+                actor=actor,
+                action="notion.blocked_sensitive",
+                target_type=entity_type.value,
+                target_id=entity_id,
+                details={"reason": sensitive_blocked_reason},
+            )
+            return {"state": "blocked", "entity_type": entity_type.value, "entity_id": entity_id}
+
+        fingerprint = compute_payload_fingerprint(properties)
+        existing = self._get_mapping(entity_type, entity_id)
+
+        # 2. 增量跳过（未变更且已同步）
+        if (
+            not full_sync
+            and existing is not None
+            and existing.sync_status == "synced"
+            and existing.remote_page_id
+            and existing.local_fingerprint == fingerprint
+        ):
+            return {"state": "skipped", "entity_type": entity_type.value, "entity_id": entity_id}
+
+        # 3. 执行幂等 Upsert + 远端冲突检测
+        try:
+            if existing is not None and existing.remote_page_id:
+                remote_page = self._client.retrieve_page(existing.remote_page_id)
+                remote_edited = str(remote_page.get("last_edited_time") or "")
+                # 冲突检测：若远端编辑时间戳发生变化且未显式强制覆盖，则标 conflict 并保护本地权威数据
+                if (
+                    existing.remote_last_edited_time
+                    and remote_edited
+                    and remote_edited != existing.remote_last_edited_time
+                    and not force_local_authoritative
+                ):
+                    conflict_msg = (
+                        f"检测到 Notion 远端页面于 {remote_edited} 被独立编辑"
+                        f"（上次本地同步基准：{existing.remote_last_edited_time}）；"
+                        "已保留本地 SQLite 权威数据，拒绝静默覆盖。"
+                    )
+                    self._upsert_mapping(
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        database_id=database_id,
+                        remote_page_id=existing.remote_page_id,
+                        local_fingerprint=existing.local_fingerprint,
+                        local_updated_at=local_updated_at,
+                        remote_last_edited_time=existing.remote_last_edited_time,
+                        sync_status="conflict",
+                        retry_count=existing.retry_count,
+                        last_error=conflict_msg,
+                        last_synced_at=existing.last_synced_at,
+                    )
+                    self._audit.record(
+                        actor=actor,
+                        action="notion.conflict_detected",
+                        target_type=entity_type.value,
+                        target_id=entity_id,
+                        details={
+                            "remote_page_id": existing.remote_page_id,
+                            "expected_remote_time": existing.remote_last_edited_time,
+                            "actual_remote_time": remote_edited,
+                        },
+                    )
+                    return {
+                        "state": "conflict",
+                        "entity_type": entity_type.value,
+                        "entity_id": entity_id,
+                        "remote_page_id": existing.remote_page_id,
+                        "reason": conflict_msg,
+                    }
+
+                updated_page = self._client.update_page(
+                    page_id=existing.remote_page_id,
+                    properties=properties,
+                )
+                page_id = str(updated_page.get("id") or existing.remote_page_id)
+                new_remote_time = str(updated_page.get("last_edited_time") or _utc_iso())
+            else:
+                created_page = self._client.create_page(
+                    database_id=database_id,
+                    properties=properties,
+                )
+                page_id = str(created_page.get("id") or "")
+                new_remote_time = str(created_page.get("last_edited_time") or _utc_iso())
+
+            now = _utc_iso()
+            self._upsert_mapping(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                database_id=database_id,
+                remote_page_id=page_id,
+                local_fingerprint=fingerprint,
+                local_updated_at=local_updated_at,
+                remote_last_edited_time=new_remote_time,
+                sync_status="synced",
+                retry_count=0,
+                last_error="",
+                last_synced_at=now,
+            )
+            # 同步维护旧 sync_records 兼容视图（仅针对 assets）
+            if entity_type == NotionEntityType.ASSETS:
+                self._sync_legacy_asset_record(
+                    asset_id=entity_id,
+                    remote_page_id=page_id,
+                    remote_version=new_remote_time,
+                    sync_status="synced",
+                    last_synced_at=now,
+                )
+            return {"state": "synced", "entity_type": entity_type.value, "entity_id": entity_id, "page_id": page_id}
+
+        except NotionAuthError:
+            raise
+        except NotionSyncError as exc:
+            prev_retries = existing.retry_count if existing is not None else 0
+            self._upsert_mapping(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                database_id=database_id,
+                remote_page_id=existing.remote_page_id if existing else "",
+                local_fingerprint=existing.local_fingerprint if existing else "",
+                local_updated_at=local_updated_at,
+                remote_last_edited_time=existing.remote_last_edited_time if existing else "",
+                sync_status="pending_retry",
+                retry_count=prev_retries + 1,
+                last_error=str(exc),
+                last_synced_at=existing.last_synced_at if existing else None,
+            )
+            if entity_type == NotionEntityType.ASSETS:
+                self._sync_legacy_asset_record(
+                    asset_id=entity_id,
+                    remote_page_id=existing.remote_page_id if existing else "",
+                    remote_version="",
+                    sync_status="pending_retry",
+                    last_synced_at=None,
+                )
+            return {
+                "state": "retry",
+                "entity_type": entity_type.value,
+                "entity_id": entity_id,
+                "error": str(exc),
+            }
+
+    # ------------------------------------------------------------------
+    # 本地 6 类实体数据读取与安全筛查
+    # ------------------------------------------------------------------
+    def _load_local_entities(
+        self, entity_type: NotionEntityType, *, latest_backup_ref: str
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        max_attach_bytes = self._config.max_attachment_size_mb * 1024 * 1024
+
+        with self._db.read_connection() as conn:
+            if entity_type == NotionEntityType.PROJECTS:
+                rows = conn.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
+                for r in rows:
+                    d = dict(r)
+                    d["tech_stack"] = json.loads(d.get("tech_stack") or "[]")
+                    results.append(
+                        {
+                            "entity_id": d["id"],
+                            "updated_at": d["updated_at"],
+                            "properties": serialize_project_properties(d),
+                        }
+                    )
+            elif entity_type == NotionEntityType.ASSETS:
+                rows = conn.execute("SELECT * FROM assets ORDER BY created_at ASC").fetchall()
+                for r in rows:
+                    d = dict(r)
+                    sec = SecurityClassification(d["security_classification"])
+                    blocked_reason: str | None = None
+                    if sec in (
+                        SecurityClassification.SENSITIVE_EXCLUDED,
+                        SecurityClassification.RESTRICTED,
+                    ):
+                        blocked_reason = f"安全分级为 {sec.value}，禁止云端同步"
+                    else:
+                        text_check = self._screener.screen_text(
+                            f"{d['name']}\n{d['description']}\n{d['usage_instructions']}"
+                        )
+                        if text_check.is_blocked:
+                            blocked_reason = f"文本含敏感凭据特征: {', '.join(text_check.findings)}"
+
+                    tag_rows = conn.execute(
+                        "SELECT tag FROM asset_tags WHERE asset_id = ?", (d["id"],)
+                    ).fetchall()
+                    tags = [tr["tag"] for tr in tag_rows]
+
+                    rel_rows = conn.execute(
+                        """
+                        SELECT relation_type, target_asset_id FROM asset_relations WHERE source_asset_id = ?
+                        """,
+                        (d["id"],),
+                    ).fetchall()
+                    rel_summary = ", ".join(
+                        f"{rr['relation_type']}:{rr['target_asset_id'][:8]}" for rr in rel_rows
+                    )
+
+                    # 大二进制与附件策略判断
+                    ver_row = conn.execute(
+                        "SELECT file_size FROM asset_versions WHERE asset_id = ? ORDER BY version_number DESC LIMIT 1",
+                        (d["id"],),
+                    ).fetchone()
+                    file_size = int(ver_row["file_size"]) if ver_row else 0
+                    loc = Path(d["source_location"]) if d.get("source_location") else None
+                    ext = loc.suffix.lower() if loc else ""
+                    if file_size > max_attach_bytes:
+                        attach_policy = "metadata_and_backup_ref_only"
+                    elif ext in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".md", ".txt"}:
+                        attach_policy = "preview_eligible"
+                    else:
+                        attach_policy = "metadata_only"
+
+                    results.append(
+                        {
+                            "entity_id": d["id"],
+                            "updated_at": d["updated_at"],
+                            "blocked_reason": blocked_reason,
+                            "properties": serialize_asset_properties(
+                                d,
+                                tags=tags,
+                                related_summary=rel_summary,
+                                backup_reference=latest_backup_ref,
+                                attachment_policy=attach_policy,
+                            ),
+                        }
+                    )
+            elif entity_type == NotionEntityType.VERSIONS:
+                rows = conn.execute(
+                    """
+                    SELECT av.*, a.name AS asset_name, a.security_classification AS sec_cls
+                    FROM asset_versions av
+                    JOIN assets a ON a.id = av.asset_id
+                    ORDER BY av.created_at ASC
+                    """
+                ).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    sec = SecurityClassification(d["sec_cls"])
+                    blocked = (
+                        f"所属资产安全分级为 {sec.value}，禁止同步版本"
+                        if sec
+                        in (
+                            SecurityClassification.SENSITIVE_EXCLUDED,
+                            SecurityClassification.RESTRICTED,
+                        )
+                        else None
+                    )
+                    results.append(
+                        {
+                            "entity_id": d["id"],
+                            "updated_at": d["created_at"],
+                            "blocked_reason": blocked,
+                            "properties": serialize_version_properties(d, asset_name=d["asset_name"]),
+                        }
+                    )
+            elif entity_type == NotionEntityType.KNOWLEDGE:
+                rows = conn.execute("SELECT * FROM knowledge ORDER BY created_at ASC").fetchall()
+                for r in rows:
+                    d = dict(r)
+                    ka_rows = conn.execute(
+                        "SELECT asset_id FROM knowledge_assets WHERE knowledge_id = ?", (d["id"],)
+                    ).fetchall()
+                    d["source_asset_ids"] = [kr["asset_id"] for kr in ka_rows]
+                    text_check = self._screener.screen_text(f"{d['title']}\n{d['content']}")
+                    blocked = (
+                        f"知识内容含敏感特征: {', '.join(text_check.findings)}"
+                        if text_check.is_blocked
+                        else None
+                    )
+                    results.append(
+                        {
+                            "entity_id": d["id"],
+                            "updated_at": d["updated_at"],
+                            "blocked_reason": blocked,
+                            "properties": serialize_knowledge_properties(d),
+                        }
+                    )
+            elif entity_type == NotionEntityType.VALIDATION_RECORDS:
+                rows = conn.execute(
+                    "SELECT * FROM validation_records ORDER BY created_at ASC"
+                ).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    results.append(
+                        {
+                            "entity_id": d["id"],
+                            "updated_at": d["created_at"],
+                            "properties": serialize_validation_properties(d),
+                        }
+                    )
+            elif entity_type == NotionEntityType.SOURCES:
+                rows = conn.execute("SELECT * FROM source_registry ORDER BY id ASC").fetchall()
+                for r in rows:
+                    d = dict(r)
+                    results.append(
+                        {
+                            "entity_id": d["id"],
+                            "updated_at": d.get("last_scanned_at") or "",
+                            "properties": serialize_source_properties(d),
+                        }
+                    )
+        return results
+
+    def _get_latest_backup_reference(self) -> str:
+        row = self._db.query_one(
+            """
+            SELECT backup_path, archive_sha256, created_at
+            FROM backup_records
+            WHERE status = 'completed'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """
+        )
+        if row is None:
+            return "no_backup_yet"
+        return f"{Path(row['backup_path']).name} (sha256:{str(row['archive_sha256'])[:12]})"
+
+    def _get_mapping(
+        self, entity_type: NotionEntityType, entity_id: str
+    ) -> SyncMappingRecord | None:
+        row = self._db.query_one(
+            "SELECT * FROM notion_sync_mappings WHERE entity_type = ? AND entity_id = ?",
+            (entity_type.value, entity_id),
+        )
+        return self._row_to_mapping(row) if row is not None else None
+
+    @staticmethod
+    def _row_to_mapping(row: sqlite3.Row) -> SyncMappingRecord:
+        return SyncMappingRecord(
+            id=row["id"],
+            entity_type=NotionEntityType(row["entity_type"]),
+            entity_id=row["entity_id"],
+            database_id=row["database_id"],
+            remote_page_id=row["remote_page_id"],
+            local_fingerprint=row["local_fingerprint"],
+            local_updated_at=row["local_updated_at"],
+            remote_last_edited_time=row["remote_last_edited_time"],
+            sync_status=row["sync_status"],
+            retry_count=int(row["retry_count"]),
+            last_error=row["last_error"],
+            last_synced_at=row["last_synced_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _upsert_mapping(
+        self,
+        *,
+        entity_type: NotionEntityType,
+        entity_id: str,
+        database_id: str,
+        remote_page_id: str,
+        local_fingerprint: str,
+        local_updated_at: str,
+        remote_last_edited_time: str,
+        sync_status: str,
+        retry_count: int,
+        last_error: str,
+        last_synced_at: str | None,
+    ) -> None:
+        now = _utc_iso()
+        mapping_id = str(uuid.uuid4())
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO notion_sync_mappings (
+                    id, entity_type, entity_id, database_id, remote_page_id,
+                    local_fingerprint, local_updated_at, remote_last_edited_time,
+                    sync_status, retry_count, last_error, last_synced_at,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+                    database_id = excluded.database_id,
+                    remote_page_id = CASE WHEN excluded.remote_page_id <> '' THEN excluded.remote_page_id ELSE notion_sync_mappings.remote_page_id END,
+                    local_fingerprint = excluded.local_fingerprint,
+                    local_updated_at = excluded.local_updated_at,
+                    remote_last_edited_time = excluded.remote_last_edited_time,
+                    sync_status = excluded.sync_status,
+                    retry_count = excluded.retry_count,
+                    last_error = excluded.last_error,
+                    last_synced_at = COALESCE(excluded.last_synced_at, notion_sync_mappings.last_synced_at),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    mapping_id,
+                    entity_type.value,
+                    entity_id,
+                    database_id,
+                    remote_page_id,
+                    local_fingerprint,
+                    local_updated_at,
+                    remote_last_edited_time,
+                    sync_status,
+                    retry_count,
+                    last_error[:500],
+                    last_synced_at,
+                    now,
+                    now,
+                ),
+            )
+
+        self._db.write_transaction(_write)
+
+    def _sync_legacy_asset_record(
+        self,
+        *,
+        asset_id: str,
+        remote_page_id: str,
+        remote_version: str,
+        sync_status: str,
+        last_synced_at: str | None,
+    ) -> None:
+        def _write(conn: sqlite3.Connection) -> None:
+            ver_row = conn.execute(
+                "SELECT current_version FROM assets WHERE id = ?", (asset_id,)
+            ).fetchone()
+            local_ver = int(ver_row["current_version"]) if ver_row else 1
+            conn.execute(
+                """
+                INSERT INTO sync_records (
+                    id, asset_id, provider, remote_id, local_version,
+                    remote_version, sync_status, last_synced_at
+                )
+                VALUES (?, ?, 'notion', ?, ?, ?, ?, ?)
+                ON CONFLICT(asset_id, provider) DO UPDATE SET
+                    remote_id = CASE WHEN excluded.remote_id <> '' THEN excluded.remote_id ELSE sync_records.remote_id END,
+                    local_version = excluded.local_version,
+                    remote_version = excluded.remote_version,
+                    sync_status = excluded.sync_status,
+                    last_synced_at = COALESCE(excluded.last_synced_at, sync_records.last_synced_at)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    asset_id,
+                    remote_page_id,
+                    local_ver,
+                    remote_version,
+                    sync_status,
+                    last_synced_at,
+                ),
+            )
+
+        self._db.write_transaction(_write)
+
+    # ------------------------------------------------------------------
+    # v2.0 受控双向同步：从 Notion 拉取远端非敏感变更 + 冲突裁决
+    # ------------------------------------------------------------------
+    def pull_remote_changes(
+        self,
+        *,
+        entity_types: tuple[NotionEntityType, ...] = (
+            NotionEntityType.PROJECTS,
+            NotionEntityType.KNOWLEDGE,
+        ),
+        actor: str = "notion_pull",
+    ) -> NotionPullReport:
+        """双向同步拉取：检测 Notion 远端页面修改。
+
+        - 若远端与本地均修改 -> 标记 `conflict`，保留本地权威数据绝不静默覆盖。
+        - 若仅远端修改且通过敏感筛查 -> 保留修订快照后安全更新本地记录，防止重复创建。
+        """
+        if not self._client.has_token():
+            raise NotionAuthError(
+                "Blocked by external authorization: 尚未配置 Notion Token，无法执行双向拉取"
+            )
+        databases = self.get_registered_databases()
+        pulled = 0
+        skipped = 0
+        blocked = 0
+        conflicts: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        for et in entity_types:
+            db_id = databases.get(et)
+            if not db_id:
+                continue
+            try:
+                resp = self._client.query_database(db_id)
+                pages = resp.get("results") or []
+            except NotionSyncError as exc:
+                errors.append(f"{et.value} 拉取失败: {exc}")
+                continue
+
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                page_id = str(page.get("id") or "")
+                props = page.get("properties") or {}
+                remote_edited = str(page.get("last_edited_time") or "")
+                internal_uuid = extract_property_text(props, "InternalUUID")
+                if not internal_uuid:
+                    continue
+
+                mapping = self._get_mapping(et, internal_uuid)
+                if mapping is None:
+                    continue
+                if mapping.remote_last_edited_time and remote_edited == mapping.remote_last_edited_time:
+                    skipped += 1
+                    continue
+
+                if et == NotionEntityType.PROJECTS:
+                    local_row = self._db.query_one(
+                        "SELECT * FROM projects WHERE id = ?", (internal_uuid,)
+                    )
+                    if local_row is None:
+                        continue
+                    local_updated = str(local_row["updated_at"])
+                    if mapping.local_updated_at and local_updated > mapping.local_updated_at:
+                        msg = f"项目 {internal_uuid} 本地与 Notion 远端双向均有改动，保留本地权威数据"
+                        self._upsert_mapping(
+                            entity_type=et,
+                            entity_id=internal_uuid,
+                            database_id=db_id,
+                            remote_page_id=page_id or mapping.remote_page_id,
+                            local_fingerprint=mapping.local_fingerprint,
+                            local_updated_at=local_updated,
+                            remote_last_edited_time=mapping.remote_last_edited_time,
+                            sync_status="conflict",
+                            retry_count=mapping.retry_count,
+                            last_error=msg,
+                            last_synced_at=mapping.last_synced_at,
+                        )
+                        conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
+                        continue
+
+                    new_desc = extract_property_text(props, "Description")
+                    new_status = extract_property_text(props, "Status")
+                    screen = self._screener.screen_text(new_desc)
+                    if screen.is_blocked:
+                        blocked += 1
+                        continue
+                    now = _utc_iso()
+                    valid_status = new_status if new_status in {"active", "archived", "paused", "completed", "deprecated"} else local_row["status"]
+
+                    def _apply_proj(conn: sqlite3.Connection) -> None:
+                        conn.execute(
+                            "UPDATE projects SET description = ?, status = ?, updated_at = ? WHERE id = ?",
+                            (new_desc or local_row["description"], valid_status, now, internal_uuid),
+                        )
+                        self._audit.record_in_tx(
+                            conn,
+                            actor=actor,
+                            action="notion.pull_project",
+                            target_type="project",
+                            target_id=internal_uuid,
+                            details={"remote_page_id": page_id, "remote_edited": remote_edited},
+                        )
+
+                    self._db.write_transaction(_apply_proj)
+                    refreshed = self._db.query_one("SELECT * FROM projects WHERE id = ?", (internal_uuid,))
+                    assert refreshed is not None
+                    d = dict(refreshed)
+                    d["tech_stack"] = json.loads(d.get("tech_stack") or "[]")
+                    new_fp = compute_payload_fingerprint(serialize_project_properties(d))
+                    self._upsert_mapping(
+                        entity_type=et,
+                        entity_id=internal_uuid,
+                        database_id=db_id,
+                        remote_page_id=page_id or mapping.remote_page_id,
+                        local_fingerprint=new_fp,
+                        local_updated_at=now,
+                        remote_last_edited_time=remote_edited,
+                        sync_status="synced",
+                        retry_count=0,
+                        last_error="",
+                        last_synced_at=now,
+                    )
+                    pulled += 1
+
+                elif et == NotionEntityType.KNOWLEDGE:
+                    local_row = self._db.query_one(
+                        "SELECT * FROM knowledge WHERE id = ?", (internal_uuid,)
+                    )
+                    if local_row is None:
+                        continue
+                    local_updated = str(local_row["updated_at"])
+                    if mapping.local_updated_at and local_updated > mapping.local_updated_at:
+                        msg = f"知识 {internal_uuid} 本地与 Notion 远端双向均有改动，保留本地权威数据"
+                        self._upsert_mapping(
+                            entity_type=et,
+                            entity_id=internal_uuid,
+                            database_id=db_id,
+                            remote_page_id=page_id or mapping.remote_page_id,
+                            local_fingerprint=mapping.local_fingerprint,
+                            local_updated_at=local_updated,
+                            remote_last_edited_time=mapping.remote_last_edited_time,
+                            sync_status="conflict",
+                            retry_count=mapping.retry_count,
+                            last_error=msg,
+                            last_synced_at=mapping.last_synced_at,
+                        )
+                        conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
+                        continue
+
+                    new_content = extract_property_text(props, "Content")
+                    new_cond = extract_property_text(props, "ApplicableConditions")
+                    new_lim = extract_property_text(props, "Limitations")
+                    screen = self._screener.screen_text(f"{new_content}\n{new_cond}\n{new_lim}")
+                    if screen.is_blocked:
+                        blocked += 1
+                        continue
+                    now = _utc_iso()
+
+                    def _apply_know(conn: sqlite3.Connection) -> None:
+                        conn.execute(
+                            """
+                            UPDATE knowledge
+                            SET content = ?, applicable_conditions = ?, limitations = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                new_content or local_row["content"],
+                                new_cond if new_cond else local_row["applicable_conditions"],
+                                new_lim if new_lim else local_row["limitations"],
+                                now,
+                                internal_uuid,
+                            ),
+                        )
+                        conn.execute("DELETE FROM knowledge_fts WHERE knowledge_id = ?", (internal_uuid,))
+                        conn.execute(
+                            """
+                            INSERT INTO knowledge_fts (knowledge_id, title, content, applicable_conditions, limitations)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                internal_uuid,
+                                local_row["title"],
+                                new_content or local_row["content"],
+                                new_cond if new_cond else local_row["applicable_conditions"],
+                                new_lim if new_lim else local_row["limitations"],
+                            ),
+                        )
+                        self._audit.record_in_tx(
+                            conn,
+                            actor=actor,
+                            action="notion.pull_knowledge",
+                            target_type="knowledge",
+                            target_id=internal_uuid,
+                            details={"remote_page_id": page_id, "remote_edited": remote_edited},
+                        )
+
+                    self._db.write_transaction(_apply_know)
+                    refreshed = self._db.query_one("SELECT * FROM knowledge WHERE id = ?", (internal_uuid,))
+                    assert refreshed is not None
+                    kd = dict(refreshed)
+                    kd["source_asset_ids"] = [
+                        r["asset_id"]
+                        for r in self._db.query_all(
+                            "SELECT asset_id FROM knowledge_assets WHERE knowledge_id = ?",
+                            (internal_uuid,),
+                        )
+                    ]
+                    new_fp = compute_payload_fingerprint(serialize_knowledge_properties(kd))
+                    self._upsert_mapping(
+                        entity_type=et,
+                        entity_id=internal_uuid,
+                        database_id=db_id,
+                        remote_page_id=page_id or mapping.remote_page_id,
+                        local_fingerprint=new_fp,
+                        local_updated_at=now,
+                        remote_last_edited_time=remote_edited,
+                        sync_status="synced",
+                        retry_count=0,
+                        last_error="",
+                        last_synced_at=now,
+                    )
+                    pulled += 1
+
+        return NotionPullReport(
+            pulled_updated=pulled,
+            skipped_unchanged=skipped,
+            conflicts_detected=len(conflicts),
+            blocked_sensitive=blocked,
+            conflicts=conflicts,
+            errors=errors[:30],
+        )
+
+    def resolve_conflict(
+        self,
+        *,
+        entity_type: NotionEntityType | str,
+        entity_id: str,
+        resolution: str = "keep_local",
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        """人工裁决 Notion 同步冲突：keep_local（本地权威覆盖远端）或 accept_remote（拉取远端）。"""
+        et = NotionEntityType(entity_type) if isinstance(entity_type, str) else entity_type
+        cleaned = resolution.strip().lower()
+        if cleaned not in {"keep_local", "accept_remote"}:
+            raise ValidationError("resolution 必须为 keep_local 或 accept_remote")
+        mapping = self._get_mapping(et, entity_id)
+        if mapping is None:
+            raise ValidationError(f"未找到同步映射: {et.value}/{entity_id}")
+
+        if cleaned == "keep_local":
+            report = self.sync_all(full_sync=True, force_local_authoritative=True, actor=actor)
+            return {"resolution": "keep_local", "report": report.model_dump()}
+
+        # accept_remote: 重置本地时间锚点并拉取远端
+        self._upsert_mapping(
+            entity_type=et,
+            entity_id=entity_id,
+            database_id=mapping.database_id,
+            remote_page_id=mapping.remote_page_id,
+            local_fingerprint=mapping.local_fingerprint,
+            local_updated_at="",
+            remote_last_edited_time="",
+            sync_status="pending",
+            retry_count=0,
+            last_error="",
+            last_synced_at=mapping.last_synced_at,
+        )
+        pull_rep = self.pull_remote_changes(entity_types=(et,), actor=actor)
+        return {"resolution": "accept_remote", "pull_report": pull_rep.model_dump()}

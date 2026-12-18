@@ -1,0 +1,283 @@
+# Project Memory OS 项目汇报文档（PROJECT_REPORT.md）
+
+> 当前版本：**v2.0.0（Project Memory OS 2.0 —— Personal Memory & Cognitive OS，Phase 0 – Phase 5 全面落地验收）**  
+> 交付状态划分：**本地六层核心底座、无损迁移 `001`–`006`、多源文档/网页/聊天/历史项目摄取、Obsidian 9 目录 Vault 双向同步、9 步 LLM Wiki 引擎、Personal Knowledge Model（5 子模块 + A/B/C/D 分级与防自动升级红线 + 高敏审批队列）、知识图谱与冲突检测、日报/周报复盘与低风险自动化、FastMCP 34 工具跨 AI 共享记忆、FastAPI `/api/v1` 统一记忆 REST API、Notion 受控双向同步与冲突裁决、PySide6 14 视图桌面端（含交互式图谱画布与脱敏日志查看器）、以及 D 盘默认/自定义 3-2-1 AES-256-GCM 加密备份与隔离灾难恢复演练均为 `Verified`；OpenAI GPT API、Google Gemini API 与本地独立 Notion Token 线上实连为 `Not yet configured`（所有适配器与 2.0 协议已通过 Mock 自动化全覆盖验证，待用户通过桌面端 Windows DPAPI 安全录入）**  
+> 生产库零丢失实测规模：项目 **39 个**（26 视觉专题 + 12 GitHub 仓库 + 1 自建 AI 技能库）、资产 **370 条**（370 不可变版本，全部 `verified`，含 358 视觉资产 + 10 自建 Skills + 2 核心脚本）、知识条目 **1 条**、注册源 **16 个**、Notion 云端映射 **86 页**、Obsidian Vault 已落盘 **45 篇 Markdown 笔记（0 冲突）**，并已完成升级前后双份 AES-256-GCM 加密校验备份及临时目录全量隔离恢复演练。  
+> 最后更新：2026-12-18
+
+---
+
+## 1. 项目架构图
+
+```mermaid
+flowchart TB
+    subgraph L6["L6 交互展示层（PySide6 桌面端 14 视图 & 外部客户端）"]
+        GUI["PySide6 原生中文桌面端 (app/desktop: 14 视图 + 交互式图谱画布 + 脱敏日志)"]
+        OBS["Obsidian 客户端 (直接打开 data/vault 9 目录仓库)"]
+        AI_CLIENTS["跨 AI 客户端 (ChatGPT / Gemini / Codex / OpenCode / Antigravity)"]
+        OPS["Windows 运维脚本 (install.ps1 / start.ps1 / launch_desktop.vbs) & CLI (pmos-*)"]
+    end
+
+    subgraph L5["L5 跨 AI 交互与云端同步层"]
+        BR["DesktopServiceBridge (零直连 SQL 边界 / 凭据全脱敏)"]
+        MCP["FastMCP Server 2.0 (app/mcp: 34 工具 + 4 级权限 + 零破坏删除)"]
+        API["FastAPI 统一记忆 REST API (app/api: 127.0.0.1 /api/v1 + DPAPI 鉴权)"]
+        NOTION["NotionSyncEngine 2.0 (app/notion: 6 库双向推拉 + 冲突裁决 + 重试队列)"]
+    end
+
+    subgraph Runtime["运行时装配与后台任务层"]
+        RT["MemoryOSRuntime (app/core/container.py)"]
+        JOBS["BackgroundJobManager (15 类持久化任务 + 幂等 + AI 并发=1 + 重启恢复)"]
+        DIAG["DiagnosticService (健康自检 + 12 步就绪清单 + 二次脱敏诊断包)"]
+    end
+
+    subgraph L4["L4 知识、个人记忆与认知进化层"]
+        WIKI["LLMWikiEngine (app/wiki: 9 步提炼流水线 + Inbox 自动处理)"]
+        MEM["PersonalMemoryManager (app/memory: 5 子模块 + A/B/C/D 红线 + 审批/回滚/溯源)"]
+        REV["PeriodicReviewService (app/memory/reviews.py: 日报 / 周报复盘)"]
+        KNW["KnowledgeManager 2.0 (app/classification: 修订回滚 + 7 类证据关系 + 冲突台)"]
+        GRAPH["KnowledgeGraphService (app/graph: 邻域查询 / 路径 / Mermaid 图谱)"]
+        AUTO["AutomationScheduler (app/automation: 5 项低风险规则 + 高风险拦截)"]
+        PIPE["AssetAdmissionPipeline & ValidationManager (7 阶段准入 + 版本隔离验证)"]
+    end
+
+    subgraph L3["L3 外部官方 AI 网关与安全层（无本地大模型）"]
+        CRED["CredentialManager (Windows DPAPI 加密隔离库)"]
+        SCR["SensitiveContentScreener (路径 + 内容双层敏感拦截)"]
+        GW["AIGateway 2.0 (运行时切模型 + 2.0 五类任务 Schema + 有界重试)"]
+        COST["TokenTracker & CostController (日/月硬预算锁)"]
+        OAI["OpenAIProvider (GPT 官方 REST / 兼容扩展)"]
+        GEM["GeminiProvider (Google Gemini 官方 REST)"]
+    end
+
+    subgraph L1["L1 多源数据摄取与发现层"]
+        ING["Multi-Format Ingestion (app/ingestion: PDF/DOCX/PPTX/XLSX/WebClipper/Chat/历史项目)"]
+        DISC["Discovery & Monitor (app/discovery: 排除引擎 / 只读扫描 / Watchdog / 视觉策展)"]
+        GH["GitHubDiscoveryService (app/github: Level 1-3 公开/私有只读分析)"]
+    end
+
+    subgraph L2["L2 权威混合存储与 3-2-1 加密灾备层"]
+        DB["DatabaseManager (SQLite WAL + 串行写队列 + 热备)"]
+        MIG["MigrationRunner (001-006 非破坏性迁移 + SHA-256 防篡改)"]
+        CAS["ContentAddressedStorage (SHA-256 不可变原始证据库)"]
+        VAULT["VaultManager (app/vault: Obsidian 9 目录双向同步 + 冲突检测)"]
+        BAK["BackupManager (app/backup: AES-256-GCM 密钥分离 + D 盘默认/自定义路径 + 隔离恢复)"]
+    end
+
+    GUI --> BR
+    BR --> RT
+    OBS <--> VAULT
+    AI_CLIENTS --> MCP
+    AI_CLIENTS --> API
+    OPS --> RT
+    MCP --> RT
+    API --> RT
+    NOTION --> RT
+
+    RT --> JOBS
+    RT --> DIAG
+    RT --> L4
+    RT --> L3
+    RT --> L1
+    RT --> L2
+
+    WIKI --> GW
+    WIKI --> ING
+    WIKI --> KNW
+    WIKI --> MEM
+    WIKI --> VAULT
+    REV --> MEM
+    REV --> KNW
+    REV --> VAULT
+    AUTO --> WIKI
+    AUTO --> VAULT
+    AUTO --> REV
+    GRAPH --> KNW
+    GRAPH --> MEM
+
+    GW --> OAI
+    GW --> GEM
+    GW --> CRED
+    GW --> COST
+    GW --> SCR
+    NOTION --> CRED
+    NOTION --> SCR
+    BAK --> CRED
+
+    L1 --> DB
+    L1 --> CAS
+    L4 --> DB
+    VAULT --> DB
+    BAK --> DB
+    BAK --> CAS
+```
+
+---
+
+## 2. 文件职责说明
+
+| 模块 / 文件 | 核心职责 |
+| --- | --- |
+| `pyproject.toml`, `app/__init__.py`, `app/cli.py` | `v2.0.0` 项目元数据与 7 个统一 CLI 入口（`pmos-init` / `pmos-doctor` / `pmos-api` / `pmos-mcp` / `pmos-desktop` / `pmos-search` / `pmos-backup`）。 |
+| `migrations/001`–`005_*.sql` & `006_personal_memory_os_v2.sql` | 非破坏性版本化 SQLite 迁移（`001`–`005` 校验和严禁篡改）；`006` 无损新增 `source_materials`、`personal_memories`（含 FTS5 虚拟表）、`memory_revisions`、`knowledge_revisions`、`knowledge_conflicts`、`people_entities`、`review_reports`、`vault_sync_state`、`pending_approvals`、`automation_rules` 10 张表并向 `projects`/`knowledge`/`knowledge_relations` 追加 2.0 扩展列。 |
+| `app/core/config.py`, `models.py`, `project_manager.py`, `job_manager.py`, `container.py`, `diagnostics.py`, `logging_config.py` | 强类型配置加载（新增 `ObsidianConfig`、`MemoryConfig`、`AutomationConfig` 与 `PMOS_VAULT_DIR`）、项目 2.0 结构化字段（目标/计划/进展/技术笔记/复盘/Vault 路径）、15 类持久化后台任务调度、运行时服务容器、健康自检与脱敏诊断包导出、全链路 JSONL 日志自动脱敏。 |
+| `app/storage/*` & `app/retrieval/*` | SQLite WAL + 串行写队列 + 在线热备、SHA-256 防篡改迁移器、CAS 不可变原始文件库、FTS5 + 中文双字词元联合检索。 |
+| `app/ingestion/*` | **2.0 L1 多源摄取层**：`document_parser.py`（OOXML 原生解析 DOCX/PPTX/XLSX、PDF `pypdf`/纯 Python 回退、HTML/Markdown/纯文本）、`web_clipper.py`（超时/重试网页正文抽取）、`chat_importer.py`（ChatGPT `conversations.json` / 通用 JSON / Markdown 对话导入）、`project_importer.py`（复用排除规则的历史项目只读归档）。 |
+| `app/discovery/*` & `app/github/client.py` | 本地受信任目录注册、敏感/噪声排除引擎、只读初始/增量扫描、Watchdog 实时监控、候选队列、个人视觉资产中文策展器、GitHub Level 1–3 公开/私有仓库只读选择性分析。 |
+| `app/security/*` & `app/ai_gateway/*` | Windows DPAPI 凭据隔离与双层敏感内容筛查；**2.0 L3 外部官方 AI 网关**（仅支持 OpenAI GPT / Google Gemini 及 OpenAI 兼容外部 REST，绝无本地模型）：新增 `WIKI_EXTRACT` / `RELATION_IDENTIFY` / `CONFLICT_DETECT` / `MEMORY_EXTRACT` / `PERIODIC_REVIEW` 5 类 2.0 任务 Schema、运行时模型切换（`switch_provider_model`）、预算护栏与有界重试。 |
+| `app/classification/*` & `app/graph/*` | 6 维价值评估、9 类版本级验证隔离、7 阶段准入流水线；**2.0 知识库升级**：修订版本历史与回滚、严格 7 类带强制 `evidence` 关系（`RELATED_TO` / `DEPENDS_ON` / `PART_OF` / `CONTRADICTS` / `SUPPORTS` / `DERIVED_FROM` / `APPLIED_IN`）、冲突台管理；`app/graph/knowledge_graph.py` 提供全局/邻域图谱投影、关系路径与 Mermaid 导出。 |
+| `app/memory/*` | **2.0 L4 个人知识模型**：`models.py`、`memory_manager.py`（5 子模块 `Identity`/`Goals`/`Preferences`/`Experiences`/`Decisions`、10 必填字段、A/B/C/D 确信分级、**严禁 AI 推断自动升级 `user_stated`**、高敏修改入 `pending_approvals` 审批队列、合并/过期/撤销/回滚、来源追踪与纠错联动）、`reviews.py`（日报/周报复盘生成与 Vault 导出）。 |
+| `app/vault/*` | **2.0 L2 Obsidian Vault 引擎**：`markdown_io.py`（YAML Frontmatter 与 Markdown 安全读写）与 `vault_manager.py`（9 目录与模板/`Homepage.md`/`Knowledge-Map.md` 初始化、SQLite→Vault 导出、`sync_from_vault` 受控反向同步与三方哈希冲突检测）。 |
+| `app/wiki/*` & `app/automation/*` | **2.0 L4 认知与自动化层**：`app/wiki/engine.py` 实现 9 步 LLM Wiki 流水线（支持外部官方 API 与透明可观测的离线确定性回退）与 `process_inbox()` 收件箱自动处理；`app/automation/scheduler.py` 提供 5 项默认开启的低风险规则与高风险操作硬阻断。 |
+| `app/mcp/*` & `app/api/*` | **2.0 L5 跨 AI 共享接口层**：FastMCP 保留 19 个 v1.0 工具 + 新增 15 个 v2.0 工具 = **34 个标准化工具**（零破坏性删除工具、4 级权限与审计回滚）；FastAPI `/api/v1` 回环 REST 接口完整覆盖记忆/知识/图谱/冲突/Wiki/Inbox/Vault/复盘/审批/自动化/Notion 拉取/模型切换。 |
+| `app/notion/*` & `app/backup/*` | **2.0 Notion 双向同步**：支持数据库查询、远端变更拉取（`pull_remote_changes`）、字段级冲突检测与人工裁决（`resolve_conflict`）、可选个人记忆镜像与缺 Token 保护；**3-2-1 加密灾备**：AES-256-GCM 密钥分离加密、默认 `D:\ProjectMemoryOSBackups` 并支持单次/持久切换路径、防路径穿越隔离恢复。 |
+| `app/desktop/*` | **2.0 L6 原生中文桌面端（PySide6-Essentials）**：`DesktopServiceBridge` 严格零直连 SQL 边界；**14 大导航视图**（新增 `views/memories.py` 个人记忆中心与审批队列、`views/knowledge_graph.py` 交互式矢量图谱画布、`views/agent_mcp.py` Agent/MCP/Vault/复盘/自动化运维面板；升级 `dashboard.py`、`notion_sync.py` 双向拉取、`settings.py` 脱敏运行日志查看器）。 |
+| `scripts/*` & `config/*` | PowerShell 5.1 兼容一键安装与多模式启动脚本（`install.ps1` / `start.ps1`）、无黑框桌面快捷方式（`launch_desktop.vbs` / `create_desktop_shortcut.ps1`）、运维工具（`doctor.py`、`backup_tool.py`、`import_custom_skills.py` 等）、5 份强类型 YAML 配置与 4 份 MCP 客户端模板。 |
+| `PROJECT_AUDIT.md`, `PROJECT_REPORT.md`, `README.md`, `docs/*.md` | Phase 0 审计报告、项目中文总汇报、新版 README、2.0 全套 9 份新交付文档（`ARCHITECTURE_V2` / `DATABASE_MIGRATION` / `API_DESIGN` / `MCP_DESIGN` / `KNOWLEDGE_SCHEMA` / `TEST_REPORT` / `DEPLOYMENT_GUIDE` / `USER_GUIDE` / `RECOVERY_GUIDE`）及全部外部接入与排障指南。 |
+| `tests/*.py` | 19 个全隔离自动化测试模块，共 **72 项测试用例**（全部在 `tmp_path` 隔离运行，零污染生产库）。 |
+
+---
+
+## 3. 核心功能调用链
+
+### 3.1 9 步 LLM Wiki 提炼与 Obsidian 9 目录双向同步链
+
+```text
+多源输入 (PDF/DOCX/PPTX/XLSX / 网页剪藏 / ChatGPT 聊天 / 00-Inbox Markdown / 历史项目)
+  -> app/ingestion/* (只读解析文本 + 元数据 + 原始文件 SHA-256 CAS 落盘 + source_materials 登记)
+  -> LLMWikiEngine.ingest_source() [9 步流水线]
+       1. 原文采集与敏感筛查 (SensitiveContentScreener)
+       2. 文本切块与来源定位 (source_id + 原文摘录)
+       3. AIGateway 2.0 (WIKI_EXTRACT / 离线确定性回退) -> 提炼结构化知识草稿（严禁伪装原文）
+       4. 个人记忆候选抽取 (MEMORY_EXTRACT -> C/D 级待确认，绝不自动升级 user_stated)
+       5. 7 类带证据关系识别 (RELATION_IDENTIFY -> 强制携带 evidence 字段)
+       6. 冲突检测 (CONFLICT_DETECT -> knowledge_conflicts 待裁决台)
+       7. SQLite 权威落库 (KnowledgeManager / PersonalMemoryManager / 修订记录 + FTS5)
+       8. Obsidian Vault 渲染 (VaultManager -> 01~07 对应目录 + Frontmatter + Homepage.md + Knowledge-Map.md)
+       9. 审计落盘 (audit_logs)
+  <- VaultManager.sync_from_vault() (检测用户手工编辑 Frontmatter/正文 -> 三方哈希比对 -> 无冲突写回 SQLite / 有冲突记录 conflict 留待人工裁决)
+```
+
+### 3.2 个人知识模型（PKM）防误升级与跨 AI MCP 共享链
+
+```text
+跨 AI 客户端 (ChatGPT / Gemini / Codex / OpenCode / Antigravity)
+  -> FastMCP Server 2.0 (34 工具 / 4 级权限校验) 或 FastAPI /api/v1 (127.0.0.1 + DPAPI 鉴权)
+  -> PersonalMemoryManager
+       |-- memory_search / memory_read -> 跨 AI 共享同一份权威个人记忆（带 A/B/C/D 确信等级与来源）
+       |-- memory_create / memory_update:
+       |     |-- 校验 5 子模块与 10 必填字段
+       |     |-- 强制红线：source_type=ai_inferred 严禁自动升级为 A 级 (user_stated)
+       |     |-- 高敏分类/删除/覆写 -> 拦截转入 pending_approvals 审批队列（待用户在桌面端/API 显式批准）
+       |     |-- 正常变更 -> 写入 memory_revisions 不可变版本快照 + 触发纠错影响检查 (impact_check)
+       |-- memory_rollback -> 凭修订版本号一键无损回滚并记录审计
+       |-- daily_summary / weekly_review -> 聚合当日/本周项目进展、记忆更新、冲突与待办 -> 写入 review_reports & 06-Reviews/
+```
+
+### 3.3 Notion 受控双向同步与 3-2-1 加密灾备恢复链
+
+```text
+NotionSyncEngine 2.0
+  -> 推送 sync_all(): DPAPI 校验 notion Token -> 6 库幂等建库 -> SensitiveContentScreener 敏感拦截
+       -> 指纹增量跳过 -> 远端编辑时间冲突保护 -> 5xx 入 pending_retry 重试恢复
+  -> 拉取 pull_remote_changes(): query_database() -> 本地/远端双哈希比对
+       -> 仅远端修改则安全回写本地（含审计） / 双方同时修改则标记 conflict 并调用 resolve_conflict(local_wins|remote_wins)
+
+BackupManager 2.0
+  -> create_backup(target_dir=默认 D:\ProjectMemoryOSBackups 或自定义路径)
+       -> SQLite 在线热备 + PRAGMA integrity_check -> 打包 DB + CAS + YAML + SHA-256 manifest
+       -> AES-256-GCM 认证加密（密钥仅存 Windows DPAPI 或独立离线介质） -> 深度解密核验
+  -> restore_backup(): 校验防路径穿越 + 解密认证标签 + 全量还原并逐文件 SHA-256 / SQLite 完整性校验
+```
+
+### 3.4 PySide6 14 视图桌面端与运维诊断链
+
+```text
+Windows 桌面快捷方式 (launch_desktop.vbs -> 原生 pythonw.exe 零黑框) / start.ps1 -Mode desktop|all|api|mcp|doctor
+  -> PySide6 MainWindow (14 导航视图: 仪表盘 / 个人记忆中心 / 知识库 / 知识图谱 / 项目库 / 资产库 / 智能检索 / 数据源与 GitHub / 后台任务 / AI 模型与成本 / Agent·MCP·Vault / Notion 同步 / 备份中心 / 系统设置与日志)
+  -> DesktopServiceBridge (严格零直连 SQL 边界，全量接口脱敏)
+  -> MemoryOSRuntime -> 各核心服务 & BackgroundJobManager & DiagnosticService
+```
+
+---
+
+## 4. 测试用例
+
+### 4.1 自动化测试覆盖总表（19 个测试模块、72 项用例）
+
+| 测试文件 | 覆盖类别与关键验证点 | 用例数 | 状态 |
+| --- | --- | ---: | :---: |
+| `tests/test_config_and_logging.py` | 单元：5 份 YAML 配置、环境变量覆盖、全链路脱敏 JSONL 日志 | 6 | PASS |
+| `tests/test_database_and_migrations.py` | 数据库：WAL/外键、`001`–`006` 幂等迁移、增量 `007` 与 SHA-256 防篡改、12 线程并发写队列、Online Backup | 5 | PASS |
+| `tests/test_cas_and_deduplication.py` | 去重与存储：SHA-256、CAS 去重/只读/恢复/防损坏、跨项目去重 | 4 | PASS |
+| `tests/test_projects_assets_versions.py` | 版本管理：项目 CRUD、引用模式零复制与断链检测、不可变版本与 V2 验证重置 | 4 | PASS |
+| `tests/test_search_and_persistence.py` | 检索与持久化：FTS5 全维度检索、无空格中文组合词检索、重启零数据丢失 | 3 | PASS |
+| `tests/test_discovery_and_monitor.py` | 文件监控：敏感/噪声排除、禁全盘扫描、只读初始/增量扫描、Watchdog 实时监控 | 4 | PASS |
+| `tests/test_github_and_curator.py` | GitHub 与策展：Mock 选择性分析（绝不自动标 verified）、视觉资产中文策展与去重 | 2 | PASS |
+| `tests/test_ai_gateway_m3.py` | AI 网关 M3：Windows DPAPI、缺凭据不崩溃、OpenAI/Gemini Mock、预算硬限、重试、非法 JSON 入队、敏感拦截 | 6 | PASS |
+| `tests/test_archiving_and_validation_m4.py` | 自动归档 M4：7 阶段准入、V1 验证绝不污染 V2、AI 知识防伪验证 | 3 | PASS |
+| `tests/test_jobs.py` | 后台任务：持久化、幂等、进度、有界重试、AI 并发=1、协作取消、重启恢复 | 6 | PASS |
+| `tests/test_api.py` | REST API v1：回环守卫拒绝 `0.0.0.0`、401 鉴权、Bearer & X-API-Key、密钥零泄露 | 4 | PASS |
+| `tests/test_mcp.py` | MCP Server：34 工具 Schema 与零破坏工具断言、4 级权限矩阵、双客户端并发、真实 `stdio` 子进程 E2E | 5 | PASS |
+| `tests/test_desktop.py` | 桌面冒烟：14 视图 UI 零直连 SQLite 静态扫描、离屏渲染、预览/校验、零明文密钥、可见错误横幅 | 3 | PASS |
+| `tests/test_notion_sync.py` | Notion M7：缺 Token 保护、6 库建表与幂等增量、敏感拦截、冲突保护、503 重试恢复 | 3 | PASS |
+| `tests/test_backup_and_recovery.py` | 3-2-1 备份：AES-256-GCM 密钥分离、禁明文异地、1 字节防篡改、隔离恢复、D 盘默认与自定义路径 | 2 | PASS |
+| `tests/test_integration_security_perf_m8.py` | M8 加固：10 阶段端到端集成、全介质密钥零泄露与 TAR 路径穿越攻防、500 资产检索基准、新环境 `pmos-init`/`doctor` | 4 | PASS |
+| `tests/test_v2_core_vault_wiki_memory.py` | **2.0 核心层**：多格式文档/网页/聊天/历史项目解析；Obsidian 9 目录双向同步与冲突；9 步 LLM Wiki（Mock GPT/Gemini + 离线模式 + 7 类关系 + 冲突 + Inbox）；PKM（5 子模块 + A/B/C/D 防自动升级红线 + 审批/合并/回滚/溯源/复盘/自动化） | 4 | PASS |
+| `tests/test_v2_mcp_and_memory_api.py` | **2.0 跨 AI 与 API**：GPT + Gemini 双独立 MCP 客户端共享同一套个人记忆/知识/项目/复盘/回滚与高敏拦截；REST `/api/v1` 全量 2.0 端点与鉴权 | 2 | PASS |
+| `tests/test_v2_notion_and_desktop.py` | **2.0 双向同步与桌面端**：Notion 受控双向拉取 + 冲突裁决；PySide6 个人记忆中心 / 交互式矢量图谱画布 / Agent·MCP·Vault·复盘·自动化面板离屏实测 | 2 | PASS |
+| **合计** | **19 个测试模块** | **72** | **100% PASS** |
+
+### 4.2 最终验收命令与真实演练结果（2026-12-16）
+
+```powershell
+Set-Location "C:\path\to\ProjectMemoryOS"
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe scripts\doctor.py
+```
+
+实测验收记录（详见 `docs/TEST_REPORT.md`）：
+- **全量自动化测试**：**72 passed, 0 failed**。
+- **生产库无损升级实测**：升级前已创建经校验加密备份 `backups/pmos_backup_<pre-upgrade>.pmosbak.enc`；随后生产库无损升级至迁移 `001`–`006`，`PRAGMA integrity_check = ok`，39 项目 / 368 资产 / 368 版本 / 1 知识 / 86 Notion 映射零丢失。
+- **Obsidian Vault 真实落地**：`data/vault/` 完成 9 目录初始化与全量导出，落盘 45 篇 Markdown 笔记（含 `Homepage.md` 与 `07-Relations/Knowledge-Map.md`），冲突数为 0。
+- **升级后加密备份与隔离灾难恢复演练**：生成并深度核验 `backups/pmos_backup_<post-upgrade>.pmosbak.enc`，并在独立临时目录完成全量恢复演练（恢复 39 项目、368 资产、迁移 `001`–`006`、10 CAS 文件、5 配置文件，`db_integrity = ok`）。
+
+---
+
+## 5. 运行日志说明
+
+- **存放位置**：
+  - 主结构化日志：`logs/project_memory_os.jsonl`（JSON Lines 格式，10 MB 轮转 × 5 份，支持 `PMOS_LOGS_DIR` 覆盖）。
+  - 随启 REST API 进程日志（`-Mode all`）：`logs/api_service_stdout.log`、`logs/api_service_stderr.log`。
+  - 桌面端快捷方式异常兜底日志：`logs/desktop_launch_error.log`（仅启动异常时生成并弹出原生错误提示）。
+  - 脱敏诊断快照归档：`logs/diagnostics/pmos_diagnostics_*.json`。
+- **桌面端实时查阅（v2.0 新增）**：在桌面客户端 **「系统设置与日志」→「运行日志」** 标签页中可直接按级别筛选、刷新与查看最新脱敏 JSONL 运行日志。
+- **日志级别**：`DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL`（默认 `INFO`，可通过 `PMOS_LOG_LEVEL` 覆盖）。
+- **关键事件覆盖**：数据库迁移、多源摄取与 Watchdog 监控、LLM Wiki 9 步流水线、个人记忆审批/回滚、Obsidian Vault 双向同步与冲突、AI 网关路由/模型切换与预算锁、后台任务流转、MCP 34 工具越权拦截、Notion 推拉冲突与重试、3-2-1 加密备份与灾难恢复、诊断导出审计。
+- **零密钥泄露保障**：`app/core/logging_config.py` 对 `sk-*`、`AIza*`、`gh[pousr]_*`、`github_pat_*`、`ntn_*`、`secret_*`、`pmos_*`、`Bearer *`、PEM 私钥头及凭据敏感键名实施强制脱敏，并通过自动化全介质零泄露扫描测试。
+- **排障方式**：执行 `.\.venv\Scripts\python.exe scripts\doctor.py` 或 `.\scripts\start.ps1 -Mode doctor -ExportDiagnostics`，详阅 `docs/TROUBLESHOOTING.md` 与 `docs/RECOVERY_GUIDE.md`。
+
+---
+
+## 6. 修改记录
+
+| 日期 | 变更摘要 | 涉及主要文件 | 变更原因 |
+| --- | --- | --- | --- |
+| 2026-12-18 | 完成 **Git 首次归档前全量脱敏与仓库通用化**：① 强化 `.gitignore` 规则（新增 `*.db` / `*.db-wal` / `*.db-shm` / `*.sqlite*` / `*.pmosbak.enc` / `*.manifest.json`，并将本机个人导入脚本与本地交接/审计草稿留在本地不入库）；② 全面脱敏配置示例、说明文档与汇报记录中的本机绝对路径、用户名、外部工作空间名称与真实备份文件名；③ 通用化 UI 占位提示、Vault 主题星团关键词、视觉策展说明与测试用例中的个人示例词，并将 12 个测试文件中的模拟密钥字面量改为等效字符串拼接以避免静态扫描误报；④ 全量零泄露复核（0 真实密钥/邮箱/手机号/禁止路径命中）与全量 `pytest` 回归通过后推送至 GitHub 私人仓库 | `.gitignore`, `app/desktop/views/assets.py`, `app/desktop/views/search.py`, `app/desktop/views/people.py`, `app/discovery/visual_curator.py`, `app/retrieval/search_engine.py`, `app/vault/vault_manager.py`, `config/mcp_examples/*`, `docs/*.md`, `scripts/search_assets.py`, `tests/*.py`, `README.md`, `PROJECT_REPORT.md` | 按用户要求在上传至 GitHub 私人仓库前完成全仓库彻底脱敏与防泄露保护 |
+| 2026-12-18 | 完成 **PySide6 桌面端视觉改版 Phase A（方案 B「暖灰纸感工作站」）**：① 新增 `app/desktop/tokens.py`（`Palette` 冻结 dataclass，默认启用 `PALETTE_WARM_PAPER`：暖底 `#F5F3EF`、实色暖灰侧栏 `#EDEAE4`、纸白卡 `#FFFDF9`、墨蓝主色 `#2F4A8A` 及低饱和语义色，保留 `PALETTE_PORCELAIN` 备用）与 `app/desktop/icons.py`（高 DPI SVG 渲染与缓存）及 4 个线性 SVG 图标（`check_white` / `chevron_down` / `refresh` / `search`）；② 重写 `app/desktop/theme.py`（`build_stylesheet()` 工厂函数并保留 `APP_STYLESHEET` 兼容），补齐滚动条、`:disabled`、分割条、复选框、下拉箭头、下划线 Tab、徽章、进度条、菜单与纸面层级样式，修复卡片内 `QTabBar` / `QTabWidget` 透明底继承与表格角落白块；③ 升级 `app/desktop/widgets.py`：新增 `StatusDot`、`Badge`，改造 `MetricCard` 去除彩虹数字改为 8px 语义色点（保持原构造签名兼容），表头默认左对齐且隐藏竖线，SVG 预览按 `devicePixelRatioF()` 渲染；④ 升级 `app/desktop/main_window.py`：暖灰 232px 侧栏（展示 28px D1 星盘图标与「记忆星盘」标题 + 底部状态点）、纸白浮起选中卡、56px 顶栏（新增搜索触发按钮与图标刷新按钮）、`Ctrl+K` / `Ctrl+R` 全局快捷键，保留 15 项 `NAV_ITEMS` 原顺序与全部测试依赖属性；⑤ 统一全部 15 个视图外边距为 `(24, 20, 24, 20)`，将散落的 21 处内联 `setStyleSheet` 与旧 `MetricCard` 硬编码 Hex 替换为语义 `objectName`/名称（`setStyleSheet` 从 22 降至 1，`#161E2E` 零残留）；⑥ 全量 `pytest` **75/75 通过**，完成离屏截图视觉复验 | `app/desktop/tokens.py`, `app/desktop/icons.py`, `app/desktop/resources/icons/*.svg`, `app/desktop/theme.py`, `app/desktop/widgets.py`, `app/desktop/main_window.py`, `app/desktop/views/*.py`, `PROJECT_REPORT.md` | 按用户选定的方案 B「暖灰纸感工作站」落地 `FRONTEND_HANDOFF.md` / 前端评审报告 Phase A，消除品牌割裂与彩虹 KPI 视觉噪音 |
+| 2026-12-18 | 新增 **人际关系表（Personal CRM）与互动时间线**：① 新增非破坏性迁移 `migrations/007_people_crm_and_interactions.sql` 扩展既有 `people_entities` 预留表（新增昵称、关系圈子、亲密度 1–5、软归档状态、初识场景/日期、最近联系、生日、联系备注、喜欢什么、雷区/忌讳、性格特点、工作协作偏好、沟通风格、标签、关联记忆与 Vault 校验和），并新增 `people_fts` 中文全文索引与 `person_interactions` 互动记录表；② 新增 `app/memory/people_manager.py`（`PeopleManager`：CRUD、中英文圈子解析、FTS5 + 中文无空格子串组合检索、互动记录自动刷新最近联系日期、明文密钥拦截与软归档）并接入 `MemoryOSRuntime`；③ 升级 `app/vault/vault_manager.py` 支持导出至 Obsidian `04-People/`（含 `aliases` 防幽灵节点、项目/记忆双链与互动时间线）、首页摘要及 `07-Relations/星团-人际关系网.md`；④ 新增 5 个跨 AI MCP 工具（`people_search` / `people_read` / `people_create` / `people_update` / `people_add_interaction`，工具总数 `34 → 39`）；⑤ 新增 PySide6 桌面端第 15 个导航视图 `app/desktop/views/people.py`（KPI 指标卡、多维筛选总表、人物画像卡片、互动时间线与 3-Tab 编辑弹窗，严格经 `DesktopServiceBridge` 零直连 SQL）；⑥ 新增 `tests/test_people_crm.py` 并更新相关测试断言，7 套关联测试 **26/26 通过** | `migrations/007_people_crm_and_interactions.sql`, `app/memory/people_manager.py`, `app/core/container.py`, `app/vault/vault_manager.py`, `app/mcp/permissions.py`, `app/mcp/tools.py`, `app/mcp/server.py`, `app/desktop/service_bridge.py`, `app/desktop/views/people.py`, `app/desktop/main_window.py`, `app/desktop/views/agent_mcp.py`, `tests/test_people_crm.py`, `tests/test_*.py`, `PROJECT_REPORT.md` | 按用户要求在系统中新增人际关系表，用于记录遇见的人及其喜好、特点与工作偏好 |
+| 2026-12-17 | 安装启用 Obsidian 3D 星空图谱插件 **Galaxy View (`v0.7.0`)** 并完成知识/记忆/项目跨实体语义串联与 Vault 双链升级：经 PMOS 写入 5 条有据知识关系（孤立知识节点 `3 → 0`，权威图谱边 `9 → 17`）与 6 组核心记忆关联；升级 `app/vault/vault_manager.py` 为全部知识/记忆/项目笔记自动生成 `aliases` 消除 Obsidian 幽灵节点、将 `source_project` 与 `related_memory_ids` 渲染为真实 `[[双向链接]]` 并自动维护 3 个主题星团索引页（`07-Relations/星团-*.md`）；全量同步后 Vault 达 75 篇笔记、212 条双链（原 69 条）、0 冲突，`tests/test_v2_core_vault_wiki_memory.py` 4/4 通过 | `app/vault/vault_manager.py`, `data/vault/.obsidian/plugins/galaxy-view/*`, `data/vault/.obsidian/community-plugins.json`, `data/vault/07-Relations/星团-*.md`, `PROJECT_REPORT.md` | 按用户要求在 Obsidian 中启用 3D Galaxy View 并将项目、知识与个人长期记忆串联成多星团结构 |
+| 2026-12-16 | 升级桌面快捷方式与客户端专属图标为 **D1「瓷白四色流光星盘」**（借鉴 Google/Gemini 四色光谱与极简星盘几何）：新增 `scripts/generate_desktop_icon.py` 输出永久矢量母版 `pmos.svg`、256px 预览 `pmos_256.png` 与 7 档光学调优 `pmos.ico`；增强 `scripts/create_desktop_shortcut.ps1` 自动调用 Win32 `SHChangeNotify` 刷新图标缓存；同步将 Project Memory OS 本体项目、3 项高复用资产与架构实践知识写入 PMOS | `scripts/generate_desktop_icon.py`, `app/desktop/resources/pmos.*`, `scripts/create_desktop_shortcut.ps1`, `PROJECT_REPORT.md` | 按用户选定的 D1 视觉方案打造主题一致的多分辨率桌面快捷方式图标并将本项目沉淀进 PMOS |
+| 2026-12-16 | 完成 **跨 AI 记忆协作闭环落地（Codex MCP + 双端全局记忆规则 + 2 套 PMOS 2.0 专属 Skill 入库 + ChatGPT 提示词指南）**：① 备份并更新 `~\.codex\config.toml` 正式接入 `[mcp_servers.project-memory-os]`（TOML 校验通过），同步更新 `config/mcp_examples/codex_mcp.toml`；② 备份并在 Antigravity 全局规则 `~\.gemini\config\GEMINI.md` 与 Codex 全局指令 `~\.codex\AGENTS.md` 追加「跨对话按需主动查/受控写与防幻觉溯源红线」约定；③ 编写并双端部署（Antigravity + Codex）两套 PMOS 2.0 专属技能：`pmos-inbox-curator`（`00-Inbox/` 剪藏四象限筛选、去重、MCP 落库与 Frontmatter 防重回写）与 `pmos-memory-steward`（3 分钟底色建档、高信噪比记忆治理、日报/周报复盘与备份/断链/插件巡检），并通过 `scripts/import_custom_skills.py` 正式登记入 PMOS 资产库（总计 370 条 `verified` 资产 + 更新技能速查总表与 Obsidian Vault）；④ 交付 `docs/CHATGPT_PROMPT_AND_SETUP.md`（零配置便携协议版、进阶直连版与冷启动 5 问破冰词） | `scripts/import_custom_skills.py`, `config/mcp_examples/codex_mcp.toml`, `docs/CHATGPT_PROMPT_AND_SETUP.md`, `README.md`, `PROJECT_REPORT.md`（及本机 `~/.codex/config.toml`, `~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`, 双端 `skills/pmos-inbox-curator` & `skills/pmos-memory-steward`） | 落实用户关于 `00-Inbox/` 提炼 Skill、长期记忆治理 Skill、ChatGPT 提示词、Codex MCP 接入与双端自动检索全局规则的全部落地要求 |
+| 2026-12-16 | 完成 **Project Memory OS 2.0（`v2.0.0`，Phase 0–Phase 5 全阶段升级）**：Phase 0 产出 `PROJECT_AUDIT.md` 并完成升级前加密备份；Phase 1 产出 5 份 2.0 架构/迁移/API/MCP/Schema 设计文档；Phase 2 落地非破坏性迁移 `006`、多源摄取层 `app/ingestion/*`（PDF/DOCX/PPTX/XLSX/网页/聊天/历史项目）、外部官方 AI 网关 2.0（5 类认知任务 + 运行时切模型，无本地大模型）、知识库 2.0（修订回滚/7 类证据关系/冲突台）与 `app/graph/*`、个人知识模型 `app/memory/*`（5 子模块/A-D 分级与防自动升级红线/高敏审批/回滚/日报周报）、Obsidian 9 目录双向同步 `app/vault/*`、9 步 LLM Wiki `app/wiki/*` 与低风险自动化 `app/automation/*`；Phase 3 升级 FastMCP 至 34 工具与 FastAPI `/api/v1` 全量 2.0 统一记忆接口；Phase 4 升级 Notion 受控双向推拉与冲突裁决、PySide6 桌面端扩展至 14 视图（新增个人记忆中心、交互式矢量图谱画布、Agent/MCP/Vault/复盘/自动化面板与脱敏日志查看器）；Phase 5 完成 72/72 自动化测试、生产库 `001`–`006` 无损迁移、45 篇 Vault 笔记落盘、升级后加密备份与隔离灾难恢复演练，并补齐全套交付文档 | `migrations/006_personal_memory_os_v2.sql`, `app/ingestion/*`, `app/memory/*`, `app/vault/*`, `app/wiki/*`, `app/graph/*`, `app/automation/*`, `app/ai_gateway/*`, `app/classification/knowledge_manager.py`, `app/core/*`, `app/mcp/*`, `app/api/*`, `app/notion/*`, `app/desktop/*`, `config/*`, `pyproject.toml`, `app/__init__.py`, `tests/test_v2_*.py`, `PROJECT_AUDIT.md`, `docs/*`, `README.md`, `PROJECT_REPORT.md` | 按用户 16 页《Project Memory OS 2.0》总体规划书，将系统从跨项目资产管理工具非破坏性升级为跨 AI 共享的个人记忆与认知操作系统 |
+| 2026-12-16 | 升级 **备份位置默认 D 盘且支持自定义选择**：`config/settings.yaml` 默认 `backups_dir` 设为 `D:\ProjectMemoryOSBackups`（`app/core/config.py` 新增 `suggest_default_backups_dir` 与无 D 盘优雅回退）；`BackupManager` 新增 `target_dir` 单次定向备份、`set_default_backup_dir` 持久化切换默认位置（保留注释并拦截系统核心目录）；桌面端「备份中心」新增「更改默认位置...」「备份到指定位置...」原生文件夹选择按钮及按选中行直达文件所在目录；`pmos-backup create` 与 `scripts/backup_tool.py` 新增 `-o/--output-dir` 参数；通过 11 项配置/备份/桌面专项测试并在 `D:\ProjectMemoryOSBackups` 实测生成经核验加密归档（`db=ok, files=16`） | `config/settings.yaml`, `app/core/config.py`, `app/backup/manager.py`, `app/core/container.py`, `app/desktop/service_bridge.py`, `app/desktop/views/backups.py`, `app/cli.py`, `scripts/backup_tool.py`, `tests/test_backup_and_recovery.py`, `tests/test_desktop.py`, `PROJECT_REPORT.md` | 按用户要求将默认备份迁移至 D 盘，并支持图形化/命令行自由选择备份保存位置 |
+| 2026-12-16 | 按“解决什么问题”完成 **8 个自建 AI 技能与 2 个核心配套脚本** 幂等导入及 Notion 同步：新增 `scripts/import_custom_skills.py`，严格只读保护原 Skill 文件并留存 CAS 防丢快照，全部 10 项资产完成真实 YAML/附属文件/`py_compile` 核验并标记 `verified`，建立 `PART_OF` 关联与知识库《按问题速查：我自建的8个AI技能各自解决什么痛点》，同步写入 Notion 对应四库（累计 86 页映射）；总库更新至 39 项目 / 368 资产 / 1 知识 / 16 数据源 | `scripts/import_custom_skills.py`, `PROJECT_REPORT.md` | 按用户要求将定制编写的 Skills 导入资产库，并以“它解决什么问题”直觉中文命名 |
+| 2026-12-16 | 新增 **Windows 桌面一键快捷方式与专属应用图标**：生成多分辨率图标 `app/desktop/resources/pmos.ico`（16–256 px）；新增 `scripts/launch_desktop.vbs`（动态解析 `.venv\pyvenv.cfg` 中原生 GUI `pythonw.exe`，彻底解决 `uv` 跳板拉起 `conhost.exe` 弹黑框的问题）与 `scripts/create_desktop_shortcut.ps1`；增强 `scripts/run_desktop.py` 与 `app/cli.py`（自动挂载 `.venv`、统一窗口/任务栏 `AppUserModelID` 与图标、启动异常写入日志并弹窗提示）；已在桌面生成 `%USERPROFILE%\Desktop\Project Memory OS.lnk` 并模拟双击实测通过（窗口可见、0 个 `conhost.exe`、优雅退出无残余进程） | `app/desktop/resources/pmos.ico`, `scripts/launch_desktop.vbs`, `scripts/create_desktop_shortcut.ps1`, `scripts/run_desktop.py`, `app/cli.py`, `PROJECT_REPORT.md` | 满足用户“在桌面生成便捷打开快捷方式”需求，并提供无黑框、专属图标与异常可视化体验 |
+| 2026-12-16 | 完成 **Antigravity / GitHub / Notion 三端实连打通**：Antigravity MCP（`~/.gemini/config/mcp_config.json`）实景握手并可同时检索 358 视觉资产与刚同步的 GitHub 私有项目；经用户授权通过 Windows DPAPI 导入 `gh` 凭据并成功只读同步 `<your-github-username>` 全部 12 个 GitHub 仓库（8 公开 + 4 私有，0 失败）自动关联建档为 38 个项目与 13 个注册源；在 Notion `<your-notion-workspace>` 创建根页面及 6 个带彩色选项的标准镜像数据库，完成 71 条真实页面写入（38 项目 + 13 数据源 + 20 精选核心资产）并落库本地 `notion_sync_mappings` 防重映射 | `app/github/client.py`, `app/core/container.py`, `config/mcp_examples/antigravity_mcp.json`, `scripts/connect_integrations.py`, `PROJECT_REPORT.md` | 按用户要求完成 Antigravity、Notion 与 GitHub 三方实连与首批真实数据镜像同步 |
+| 2026-12-16 | 完成 **M8（Hardening & Release，v1.0.0 正式收官）**：新增 `DiagnosticService`（健康诊断、12 步首次运行就绪清单、二次脱敏诊断包导出）并接入 REST API 与桌面端；加固日志脱敏规则（覆盖 `pmos_*` / `Bearer` / `authorization` / PEM 并消除元数据键误伤）；升级版本至 `1.0.0` 并新增 `app/cli.py`（7 个 `pmos-*` CLI）、`scripts/install.ps1`、`scripts/start.ps1`、`scripts/doctor.py`；新增 M8 端到端集成/安全零泄露/500 资产性能/新装测试套件（全量 63/63 通过）；补齐 `SECURITY.md`、`GITHUB_SETUP.md`、`OPENAI_SETUP.md`、`GEMINI_SETUP.md`、`TROUBLESHOOTING.md` 并全面同步全部 14 份文档 | `app/core/diagnostics.py`, `app/core/logging_config.py`, `app/core/container.py`, `app/api/server.py`, `app/desktop/service_bridge.py`, `app/desktop/views/settings.py`, `app/cli.py`, `pyproject.toml`, `config/settings.yaml`, `scripts/install.ps1`, `scripts/start.ps1`, `scripts/doctor.py`, `tests/test_integration_security_perf_m8.py`, `docs/*.md`, `README.md`, `PROJECT_REPORT.md` | 按主规范完成 M8 系统加固、打包安装启动与最终发布验收 |
+| 2026-12-16 | 完成 M7（Notion 六库云端镜像同步 & 3-2-1 加密备份恢复）：新增迁移 005、`app/notion/*`、`app/backup/*`、`scripts/backup_tool.py`、`docs/NOTION_SETUP.md`、`docs/BACKUP_AND_RECOVERY.md`，通过 59/59 全量测试及生产库首份加密校验备份 | `migrations/005_notion_and_backup.sql`, `app/notion/*`, `app/backup/*`, `scripts/backup_tool.py`, `tests/test_notion_sync.py`, `tests/test_backup_and_recovery.py` | 按主规范交付 M7 云端镜像同步与 3-2-1 加密灾备闭环 |
+| 2026-12-16 | 完成 M6（Windows 桌面端客户端，PySide6-Essentials）：实现 `DesktopServiceBridge`、11 大中文导航视图、位图/GIF/SVG/安全文本预览与可见错误横幅，通过 55/55 测试与实景渲染验收 | `app/desktop/*`, `scripts/run_desktop.py`, `tests/test_desktop.py` | 按主规范交付 M6 原生 Windows 桌面管理客户端 |
+| 2026-12-16 | 完成 M5（MCP Server、本地 REST API 与持久化后台任务系统）：迁移 004、`BackgroundJobManager`、FastAPI `/api/v1`、FastMCP 19 工具与 4 级权限、`docs/MCP_SETUP.md`；52/52 测试全过 | `migrations/004_background_jobs_and_mcp.sql`, `app/core/job_manager.py`, `app/api/*`, `app/mcp/*`, `docs/MCP_SETUP.md`, `tests/test_jobs.py`, `tests/test_api.py`, `tests/test_mcp.py` | 交付 M5 多客户端共享底座与后台任务调度系统 |
+| 2026-12-16 | 完成 M3（统一 AI 网关、DPAPI 凭据、预算与重试）与 M4（敏感筛查、6 维评估、版本级验证、知识库与 7 阶段自动归档）；36/36 测试全过 | `migrations/003_ai_gateway_and_archiving.sql`, `app/security/*`, `app/ai_gateway/*`, `app/classification/*` | 完成 M3 与 M4 核心能力闭环 |
+| 2026-12-16 | 增强中文无空格组合词检索，完成 `D:\VisualAssetLibrary`（358 资产 + 7 份说明文档）归档入库与 M2 发现模块交付 | `app/retrieval/search_engine.py`, `app/discovery/*`, `app/github/*`, `scripts/curate_personal_visual_assets.py`, `scripts/search_assets.py` | 完成用户个人历史视觉资产中文归档与 M2 发现引擎 |
+| 2026-12-16 | 完成 M1（Core Foundation）数据库、迁移、CAS、不可变版本、Phase 1 检索及 21 项单元测试 | `app/core/*`, `app/storage/*`, `migrations/001_initial_schema.sql`, `config/*.yaml` | 交付 M1 核心权威记录底座 |

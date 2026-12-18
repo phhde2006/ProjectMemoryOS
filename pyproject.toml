@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "project-memory-os"
+version = "2.0.0"
+description = "Personal Memory & Cognitive OS — cross-project AI asset, Obsidian LLM Wiki, and unified personal memory infrastructure (Windows 11 / Python)."
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "pydantic>=2.10,<3.0",
+    "PyYAML>=6.0,<7.0",
+    "watchdog>=4.0,<8.0",
+    "httpx>=0.27,<1.0",
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "mcp>=1.6,<2.0",
+    "PySide6-Essentials>=6.7,<7.0",
+    "cryptography>=42.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+pmos-init = "app.cli:init_main"
+pmos-doctor = "app.cli:doctor_main"
+pmos-api = "app.cli:api_main"
+pmos-mcp = "app.cli:mcp_main"
+pmos-desktop = "app.cli:desktop_main"
+pmos-search = "app.cli:search_main"
+pmos-backup = "app.cli:backup_main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v"

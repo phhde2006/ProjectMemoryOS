@@ -1,0 +1,95 @@
+# Project Memory OS 主配置文件
+# 说明：禁止在此文件或任何明文 YAML 中写入 API Key、Token 或密码。
+
+app_name: "Project Memory OS"
+version: "2.0.0"
+environment: "production"
+
+paths:
+  # 支持相对路径（相对于项目根目录）或绝对路径（默认将备份存放在 D 盘，避免占满 C 盘）
+  # 也可通过环境变量 PMOS_DATA_DIR / PMOS_LOGS_DIR / PMOS_BACKUPS_DIR 覆盖，或在桌面端「备份中心」随时更改
+  data_dir: "data"
+  logs_dir: "logs"
+  backups_dir: "D:\\ProjectMemoryOSBackups"
+  migrations_dir: "migrations"
+  # 首次运行向导推荐将大容量数据目录指向非系统盘（如可用）
+  prefer_non_system_drive_suggestion: true
+
+database:
+  filename: "project_memory_os.db"
+  wal_mode: true
+  foreign_keys: true
+  busy_timeout_ms: 5000
+  synchronous: "NORMAL"
+
+storage:
+  cas_subdir: "assets/objects"
+  # reference: 保留原文件不复制，仅索引元数据与 SHA-256
+  # managed_copy: 复制至内容寻址仓库（CAS）做不可变托管，原文件保持只读不动
+  default_import_mode: "reference"
+  large_file_threshold_mb: 50
+  hash_chunk_size_bytes: 1048576
+
+logging:
+  level: "INFO"
+  json_format: true
+  filename: "project_memory_os.jsonl"
+  max_bytes: 10485760
+  backup_count: 5
+  console_output: false
+
+api:
+  # 默认仅监听本机回环地址，绝不对公网暴露；鉴权 Token 保存在 DPAPI 凭据库中，严禁写入本文件
+  host: "127.0.0.1"
+  port: 8765
+  require_auth: true
+  allow_non_loopback: false
+  cors_origins:
+    - "http://127.0.0.1"
+    - "http://localhost"
+
+jobs:
+  max_concurrent_jobs: 3
+  # 严格控制同时执行的昂贵 AI 任务数，保护本机资源与 API 预算
+  max_concurrent_ai_jobs: 1
+  default_max_retries: 3
+  base_retry_delay_seconds: 2.0
+  poll_interval_seconds: 0.2
+
+notion:
+  # Notion 仅作为云端镜像视图，绝不可替代加密备份；Token 仅存 Windows DPAPI，严禁写入本文件
+  api_base_url: "https://api.notion.com/v1"
+  notion_version: "2022-06-28"
+  parent_page_id: ""
+  database_ids: {}
+  max_attachment_size_mb: 5
+  max_retries: 3
+
+backup:
+  # 3-2-1 备份策略：主副本在 backups_dir，可选配置第二块本地盘/外接盘目录与异地加密云盘目录
+  secondary_backup_dir: ""
+  offsite_encrypted_dir: ""
+  encrypt_backups: true
+  include_cas_assets: true
+  include_configs: true
+  retention_count: 20
+
+obsidian:
+  # 留空时默认映射至 <data_dir>/vault，也可设置为自定义 Obsidian Vault 路径或 PMOS_VAULT_DIR
+  vault_dir: ""
+  auto_sync_on_write: true
+  auto_update_homepage: true
+  inbox_watch_enabled: true
+
+memory:
+  require_confirmation_for_user_stated_edits: true
+  default_ai_inferred_confidence: 0.6
+  auto_check_knowledge_impact_on_correction: true
+
+automation:
+  enabled: true
+  auto_process_inbox: true
+  auto_notion_sync_interval_minutes: 180
+  auto_backup_interval_minutes: 1440
+  auto_daily_summary: true
+  protect_high_risk_operations: true

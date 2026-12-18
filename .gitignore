@@ -1,0 +1,72 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime data & local state (preserve directory placeholders only)
+data/database/*
+!data/database/.gitkeep
+data/assets/*
+!data/assets/.gitkeep
+data/projects/*
+!data/projects/.gitkeep
+data/knowledge/*
+!data/knowledge/.gitkeep
+data/indexes/*
+!data/indexes/.gitkeep
+data/staging/*
+!data/staging/.gitkeep
+data/vault/
+data/security/
+*.dpapi.json
+
+logs/*
+!logs/.gitkeep
+backups/*
+!backups/.gitkeep
+
+# Secrets & local overrides (NEVER commit credentials)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+config/local_override.yaml
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local third-party installers / unpacked extensions
+tools/obsidian/*.exe
+tools/obsidian/*.zip
+tools/obsidian/obsidian-web-clipper-chrome/
+
+# Additional DB / encrypted backup safeguards (prevent accidental staging anywhere)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pmosbak.enc
+*.manifest.json
+
+# Personal machine-specific import scripts & local handoff/audit drafts (keep locally, never push)
+scripts/curate_personal_visual_assets.py
+scripts/import_custom_skills.py
+HANDOFF.md
+PROJECT_CONTEXT.md
+TODO.md
+FRONTEND_HANDOFF.md
+PROJECT_AUDIT.md
+

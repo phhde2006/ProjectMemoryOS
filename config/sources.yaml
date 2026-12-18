@@ -1,0 +1,11 @@
+# Project Memory OS 数据源注册配置（M2 扫描与监控使用）
+# 系统绝不进行无限制全盘扫描，仅处理用户显式注册的目录与仓库。
+
+local_directories: []
+
+github_repositories: []
+
+scan_options:
+  initial_scan_read_only: true
+  large_file_metadata_only: true
+  follow_symlinks: false

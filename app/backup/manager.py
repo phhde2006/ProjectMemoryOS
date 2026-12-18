@@ -1,0 +1,789 @@
+"""3-2-1 加密备份、完整性校验与灾难恢复管理器（BackupManager，规范第 15 节）。
+
+严格遵守以下核心原则：
+1. SQLite 安全在线热备：始终通过 `DatabaseManager.backup_to()`（`sqlite3.Connection.backup()`）生成一致性快照，
+   绝不直接拷贝正在写入的活跃数据库文件。
+2. 完整恢复集：同步备份数据库快照、CAS 不可变对象库、无密钥 YAML 配置文件与逐文件 SHA-256 清单（manifest.json）。
+3. 3-2-1 策略：支持本地主备份（Primary）、第二本地/外接磁盘副本（Secondary）与异地加密副本（Off-site，强制加密）。
+4. 密钥分离：AES-256-GCM 加密密钥仅存于 Windows DPAPI 或用户独立介质，绝不随备份包存放。
+5. 可验证的端到端恢复：恢复前先执行完整加密校验、逐文件 SHA-256 核验与数据库 `PRAGMA integrity_check`。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import tarfile
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.backup.crypto import BackupCryptoManager
+from app.core.audit import AuditManager
+from app.core.config import AppConfig
+from app.core.exceptions import (
+    EntityNotFoundError,
+    IntegrityError,
+    SecurityPolicyError,
+    ValidationError,
+)
+from app.security.credentials import CredentialManager
+from app.storage.database import DatabaseManager
+from app.storage.hashing import compute_file_sha256
+
+
+class BackupRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    backup_type: str
+    backup_path: str
+    manifest_path: str = ""
+    secondary_path: str = ""
+    offsite_path: str = ""
+    encrypted: bool = True
+    key_fingerprint: str = ""
+    archive_sha256: str = ""
+    db_sha256: str = ""
+    file_count: int = 0
+    total_size_bytes: int = 0
+    verification_status: str = "pending"
+    verification_details: str = ""
+    status: str = "completed"
+    error_message: str = ""
+    created_at: str
+    verified_at: str | None = None
+
+
+class BackupVerificationReport(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    backup_path: str
+    valid: bool
+    encrypted: bool
+    key_fingerprint: str = ""
+    archive_sha256: str = ""
+    db_integrity: str = ""
+    files_verified: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+class RestoreReport(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    backup_path: str
+    target_data_dir: str
+    target_config_dir: str | None = None
+    restored_db_path: str
+    restored_cas_files: int = 0
+    restored_config_files: int = 0
+    db_integrity: str = ""
+    verification: BackupVerificationReport
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _check_sqlite_integrity(db_path: Path) -> str:
+    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        return str(row[0]) if row else "unknown"
+    finally:
+        conn.close()
+
+
+def _safe_extract_tar(tar: tarfile.TarFile, dest: Path) -> None:
+    """防止路径穿越攻击的安全解压。"""
+    resolved_dest = dest.resolve()
+    for member in tar.getmembers():
+        if member.isdev() or member.issym() or member.islnk():
+            raise IntegrityError(f"备份归档包含非法链接或设备节点: {member.name}")
+        target = (resolved_dest / member.name).resolve()
+        try:
+            target.relative_to(resolved_dest)
+        except ValueError as exc:
+            raise IntegrityError(f"备份归档检测到路径穿越尝试: {member.name}") from exc
+    tar.extractall(path=resolved_dest, filter="data")
+
+
+class BackupManager:
+    """负责创建、加密、校验、列举与全量恢复 Project Memory OS 备份归档。"""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: DatabaseManager,
+        credentials: CredentialManager,
+        audit: AuditManager,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._config = config
+        self._db = db
+        self._credentials = credentials
+        self._crypto = BackupCryptoManager(credentials)
+        self._audit = audit
+        self._logger = logger or logging.getLogger("pmos.backup")
+
+    @property
+    def crypto(self) -> BackupCryptoManager:
+        return self._crypto
+
+    @staticmethod
+    def _validate_and_prepare_backup_dir(directory: Path | str) -> Path:
+        raw = str(directory or "").strip()
+        if not raw:
+            raise ValidationError("备份目标目录不能为空")
+        resolved = Path(raw).expanduser().resolve()
+        if os.name == "nt":
+            forbidden = {
+                "windows",
+                "program files",
+                "program files (x86)",
+                "programdata",
+                "$recycle.bin",
+                "system volume information",
+            }
+            parts_low = [p.lower() for p in resolved.parts]
+            if len(parts_low) >= 2 and parts_low[1] in forbidden:
+                raise SecurityPolicyError(f"禁止将操作系统核心目录设为备份位置: {resolved}")
+        if resolved.exists() and not resolved.is_dir():
+            raise ValidationError(f"指定的备份路径不是目录: {resolved}")
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            probe = resolved / f".pmos_write_probe_{uuid.uuid4().hex[:8]}"
+            probe.write_bytes(b"ok")
+            probe.unlink()
+        except OSError as exc:
+            raise ValidationError(f"无法写入指定的备份目录 ({resolved}): {exc}") from exc
+        return resolved
+
+    def get_default_backup_dir(self) -> Path:
+        """返回当前生效的默认主备份目录（Windows 默认 D:\\ProjectMemoryOSBackups）。"""
+        return self._config.backups_dir
+
+    def set_default_backup_dir(
+        self,
+        directory: Path | str,
+        *,
+        persist_to_settings: bool = True,
+        actor: str = "system",
+    ) -> Path:
+        """修改默认主备份目录，可选持久化写回 settings.yaml（保留原有注释）。"""
+        resolved = self._validate_and_prepare_backup_dir(directory)
+        old_dir = str(self._config.backups_dir)
+        self._config.settings.paths.backups_dir = str(resolved)
+
+        persisted = False
+        settings_path = self._config.config_dir / "settings.yaml"
+        if persist_to_settings and settings_path.is_file():
+            raw_text = settings_path.read_text(encoding="utf-8")
+            escaped = str(resolved).replace("\\", "\\\\").replace('"', '\\"')
+            pattern = re.compile(r'(?m)^(\s*backups_dir:\s*).*$')
+            if pattern.search(raw_text):
+                new_text = pattern.sub(lambda m: f'{m.group(1)}"{escaped}"', raw_text, count=1)
+                settings_path.write_text(new_text, encoding="utf-8")
+            else:
+                data = yaml.safe_load(raw_text) or {}
+                if not isinstance(data, dict):
+                    data = {}
+                paths_section = data.setdefault("paths", {})
+                if isinstance(paths_section, dict):
+                    paths_section["backups_dir"] = str(resolved)
+                settings_path.write_text(
+                    yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8",
+                )
+            persisted = True
+
+        self._audit.record(
+            actor=actor,
+            action="backup.default_dir_updated",
+            target_type="config",
+            target_id="paths.backups_dir",
+            details={
+                "old_dir": old_dir,
+                "new_dir": str(resolved),
+                "persisted_to_settings": persisted,
+            },
+        )
+        return resolved
+
+    # ------------------------------------------------------------------
+    # 创建 3-2-1 备份归档
+    # ------------------------------------------------------------------
+    def create_backup(
+        self,
+        *,
+        target_dir: Path | str | None = None,
+        encrypt: bool | None = None,
+        include_cas: bool | None = None,
+        include_configs: bool | None = None,
+        secondary_dir: Path | str | None = None,
+        offsite_dir: Path | str | None = None,
+        key_bytes: bytes | None = None,
+        verify_after_create: bool = True,
+        actor: str = "system",
+    ) -> BackupRecord:
+        bcfg = self._config.settings.backup
+        use_encrypt = bcfg.encrypt_backups if encrypt is None else bool(encrypt)
+        do_cas = bcfg.include_cas_assets if include_cas is None else bool(include_cas)
+        do_cfg = bcfg.include_configs if include_configs is None else bool(include_configs)
+
+        primary_dir = (
+            self._validate_and_prepare_backup_dir(target_dir)
+            if target_dir is not None and str(target_dir).strip()
+            else self._validate_and_prepare_backup_dir(self._config.backups_dir)
+        )
+
+        resolved_secondary = (
+            Path(secondary_dir).expanduser().resolve()
+            if secondary_dir
+            else (Path(bcfg.secondary_backup_dir).expanduser().resolve() if bcfg.secondary_backup_dir else None)
+        )
+        resolved_offsite = (
+            Path(offsite_dir).expanduser().resolve()
+            if offsite_dir
+            else (Path(bcfg.offsite_encrypted_dir).expanduser().resolve() if bcfg.offsite_encrypted_dir else None)
+        )
+
+        # 规范第 15 节强约束：异地/外部云端备份必须加密，严禁未加密归档写往异地目录
+        if resolved_offsite is not None and not use_encrypt:
+            raise SecurityPolicyError("安全策略禁止将未加密的备份归档输出至异地备份目录，请启用 encrypt=True")
+
+        backup_id = str(uuid.uuid4())
+        now_dt = datetime.now(timezone.utc)
+        created_at = now_dt.isoformat()
+        stamp = now_dt.strftime("%Y%m%d_%H%M%S") + f"_{backup_id[:6]}"
+        primary_dir.mkdir(parents=True, exist_ok=True)
+
+        chunk_size = self._config.settings.storage.hash_chunk_size_bytes
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="pmos_bak_stage_") as tmp_dir_str:
+                stage_dir = Path(tmp_dir_str)
+                staged_db = stage_dir / "project_memory_os.db"
+
+                # 1. SQLite 一致性在线热备（通过写队列调用 sqlite3.Connection.backup）
+                self._db.backup_to(staged_db)
+                db_integrity = _check_sqlite_integrity(staged_db)
+                if db_integrity != "ok":
+                    raise IntegrityError(f"在线热备数据库完整性检查失败: {db_integrity}")
+                db_sha256, db_size = compute_file_sha256(staged_db, chunk_size=chunk_size)
+
+                # 2. 组装待打包文件清单与 SHA-256
+                manifest_files: list[dict[str, Any]] = [
+                    {
+                        "arcname": "database/project_memory_os.db",
+                        "sha256": db_sha256,
+                        "size_bytes": db_size,
+                        "source_path": str(staged_db),
+                    }
+                ]
+
+                if do_cas and self._config.cas_dir.is_dir():
+                    for cas_file in sorted(self._config.cas_dir.rglob("*")):
+                        if not cas_file.is_file():
+                            continue
+                        rel = cas_file.relative_to(self._config.cas_dir).as_posix()
+                        fhash, fsize = compute_file_sha256(cas_file, chunk_size=chunk_size)
+                        manifest_files.append(
+                            {
+                                "arcname": f"cas/objects/{rel}",
+                                "sha256": fhash,
+                                "size_bytes": fsize,
+                                "source_path": str(cas_file),
+                            }
+                        )
+
+                if do_cfg and self._config.config_dir.is_dir():
+                    for yaml_file in sorted(self._config.config_dir.glob("*.yaml")):
+                        if not yaml_file.is_file():
+                            continue
+                        fhash, fsize = compute_file_sha256(yaml_file, chunk_size=chunk_size)
+                        manifest_files.append(
+                            {
+                                "arcname": f"config/{yaml_file.name}",
+                                "sha256": fhash,
+                                "size_bytes": fsize,
+                                "source_path": str(yaml_file),
+                            }
+                        )
+
+                mig_rows = self._db.query_all(
+                    "SELECT version FROM schema_migrations ORDER BY version ASC"
+                )
+                manifest_obj = {
+                    "schema_version": "1.0",
+                    "backup_id": backup_id,
+                    "created_at": created_at,
+                    "app_name": self._config.settings.app_name,
+                    "app_version": self._config.settings.version,
+                    "applied_migrations": [str(r["version"]) for r in mig_rows],
+                    "db_sha256": db_sha256,
+                    "encrypted": use_encrypt,
+                    "file_count": len(manifest_files),
+                    "files": [
+                        {
+                            "arcname": f["arcname"],
+                            "sha256": f["sha256"],
+                            "size_bytes": f["size_bytes"],
+                        }
+                        for f in manifest_files
+                    ],
+                }
+                staged_manifest = stage_dir / "manifest.json"
+                staged_manifest.write_text(
+                    json.dumps(manifest_obj, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+                # 3. 打包 tar.gz
+                staged_tar = stage_dir / f"pmos_backup_{stamp}.tar.gz"
+                with tarfile.open(staged_tar, "w:gz") as tar:
+                    tar.add(staged_manifest, arcname="manifest.json")
+                    for entry in manifest_files:
+                        tar.add(entry["source_path"], arcname=entry["arcname"])
+
+                # 4. 加密并落盘 Primary 副本（密钥独立于归档存放）
+                key_fp = ""
+                if use_encrypt:
+                    if key_bytes is not None:
+                        active_key = key_bytes
+                    else:
+                        active_key, _ = self._crypto.get_or_create_key()
+                    final_primary = primary_dir / f"pmos_backup_{stamp}.pmosbak.enc"
+                    key_fp = self._crypto.encrypt_file(
+                        staged_tar, final_primary, key_bytes=active_key
+                    )
+                else:
+                    final_primary = primary_dir / f"pmos_backup_{stamp}.tar.gz"
+                    shutil.copy2(staged_tar, final_primary)
+
+                archive_sha256, archive_size = compute_file_sha256(
+                    final_primary, chunk_size=chunk_size
+                )
+
+                # 落盘不含任何密钥的外部摘要清单
+                sidecar_manifest = primary_dir / f"pmos_backup_{stamp}.manifest.json"
+                sidecar_data = {
+                    **manifest_obj,
+                    "archive_filename": final_primary.name,
+                    "archive_sha256": archive_sha256,
+                    "archive_size_bytes": archive_size,
+                    "key_fingerprint": key_fp,
+                }
+                sidecar_manifest.write_text(
+                    json.dumps(sidecar_data, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+                # 5. 3-2-1 策略：复制并校验 Secondary 副本与 Off-site 加密副本
+                secondary_out = ""
+                if resolved_secondary is not None:
+                    resolved_secondary.mkdir(parents=True, exist_ok=True)
+                    sec_target = resolved_secondary / final_primary.name
+                    shutil.copy2(final_primary, sec_target)
+                    shutil.copy2(sidecar_manifest, resolved_secondary / sidecar_manifest.name)
+                    sec_hash, _ = compute_file_sha256(sec_target, chunk_size=chunk_size)
+                    if sec_hash != archive_sha256:
+                        raise IntegrityError("Secondary 副本哈希核验不一致")
+                    secondary_out = str(sec_target)
+
+                offsite_out = ""
+                if resolved_offsite is not None:
+                    resolved_offsite.mkdir(parents=True, exist_ok=True)
+                    off_target = resolved_offsite / final_primary.name
+                    shutil.copy2(final_primary, off_target)
+                    shutil.copy2(sidecar_manifest, resolved_offsite / sidecar_manifest.name)
+                    off_hash, _ = compute_file_sha256(off_target, chunk_size=chunk_size)
+                    if off_hash != archive_sha256:
+                        raise IntegrityError("Off-site 加密副本哈希核验不一致")
+                    offsite_out = str(off_target)
+
+            # 6. 写入 backup_records 历史表
+            verification_status = "pending"
+            verification_details = ""
+            verified_at: str | None = None
+            if verify_after_create:
+                vrep = self.verify_backup(
+                    final_primary,
+                    key_bytes=key_bytes,
+                    update_record_id=None,
+                )
+                verification_status = "verified" if vrep.valid else "failed"
+                verification_details = (
+                    f"db={vrep.db_integrity}, files={vrep.files_verified}"
+                    if vrep.valid
+                    else "; ".join(vrep.errors)
+                )
+                verified_at = _utc_iso()
+
+            rec = BackupRecord(
+                id=backup_id,
+                backup_type="full_encrypted" if use_encrypt else "full_unencrypted",
+                backup_path=str(final_primary),
+                manifest_path=str(sidecar_manifest),
+                secondary_path=secondary_out,
+                offsite_path=offsite_out,
+                encrypted=use_encrypt,
+                key_fingerprint=key_fp,
+                archive_sha256=archive_sha256,
+                db_sha256=db_sha256,
+                file_count=len(manifest_files),
+                total_size_bytes=archive_size,
+                verification_status=verification_status,
+                verification_details=verification_details,
+                status="completed",
+                error_message="",
+                created_at=created_at,
+                verified_at=verified_at,
+            )
+            self._insert_backup_record(rec, actor=actor)
+            return rec
+
+        except Exception as exc:
+            failed_rec = BackupRecord(
+                id=backup_id,
+                backup_type="full_encrypted" if use_encrypt else "full_unencrypted",
+                backup_path="",
+                encrypted=use_encrypt,
+                verification_status="failed",
+                status="failed",
+                error_message=str(exc),
+                created_at=created_at,
+            )
+            self._insert_backup_record(failed_rec, actor=actor)
+            raise
+
+    # ------------------------------------------------------------------
+    # 完整性校验
+    # ------------------------------------------------------------------
+    def verify_backup(
+        self,
+        backup_path: Path | str,
+        *,
+        key_bytes: bytes | None = None,
+        key_file: Path | str | None = None,
+        update_record_id: str | None = None,
+    ) -> BackupVerificationReport:
+        """深度核验备份包：解密认证 + 逐文件 SHA-256 核对 + SQLite integrity_check。"""
+        target = Path(backup_path).expanduser().resolve()
+        if not target.is_file():
+            return BackupVerificationReport(
+                backup_path=str(target),
+                valid=False,
+                encrypted=target.suffix == ".enc",
+                errors=[f"备份文件不存在: {target}"],
+            )
+
+        chunk_size = self._config.settings.storage.hash_chunk_size_bytes
+        archive_sha256, _ = compute_file_sha256(target, chunk_size=chunk_size)
+        is_encrypted = target.name.endswith(".pmosbak.enc")
+        errors: list[str] = []
+        key_fp = ""
+        db_integrity = ""
+        files_verified = 0
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="pmos_bak_verify_") as tmp_dir_str:
+                tmp_dir = Path(tmp_dir_str)
+                tar_path = target
+                if is_encrypted:
+                    active_key = self._resolve_decryption_key(key_bytes=key_bytes, key_file=key_file)
+                    tar_path = tmp_dir / "decrypted.tar.gz"
+                    key_fp = self._crypto.decrypt_file(target, tar_path, key_bytes=active_key)
+
+                extract_dir = tmp_dir / "extracted"
+                extract_dir.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(tar_path, "r:gz") as tar:
+                    _safe_extract_tar(tar, extract_dir)
+
+                manifest_path = extract_dir / "manifest.json"
+                if not manifest_path.is_file():
+                    raise IntegrityError("备份归档缺少 manifest.json 清单")
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+                for item in manifest.get("files", []):
+                    arcname = item["arcname"]
+                    expected_hash = item["sha256"]
+                    extracted_file = extract_dir / arcname
+                    if not extracted_file.is_file():
+                        errors.append(f"清单文件缺失: {arcname}")
+                        continue
+                    actual_hash, _ = compute_file_sha256(extracted_file, chunk_size=chunk_size)
+                    if actual_hash != expected_hash:
+                        errors.append(f"文件哈希不匹配: {arcname}")
+                        continue
+                    files_verified += 1
+
+                extracted_db = extract_dir / "database" / "project_memory_os.db"
+                if not extracted_db.is_file():
+                    errors.append("备份中缺少核心 SQLite 数据库文件")
+                else:
+                    db_integrity = _check_sqlite_integrity(extracted_db)
+                    if db_integrity != "ok":
+                        errors.append(f"备份数据库 integrity_check 异常: {db_integrity}")
+
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+
+        report = BackupVerificationReport(
+            backup_path=str(target),
+            valid=(len(errors) == 0),
+            encrypted=is_encrypted,
+            key_fingerprint=key_fp,
+            archive_sha256=archive_sha256,
+            db_integrity=db_integrity,
+            files_verified=files_verified,
+            errors=errors,
+        )
+
+        if update_record_id:
+            now = _utc_iso()
+            vstatus = "verified" if report.valid else "failed"
+            vdetail = (
+                f"db={report.db_integrity}, files={report.files_verified}"
+                if report.valid
+                else "; ".join(report.errors)[:400]
+            )
+            self._db.write_transaction(
+                lambda conn: conn.execute(
+                    """
+                    UPDATE backup_records
+                    SET verification_status = ?, verification_details = ?, verified_at = ?
+                    WHERE id = ?
+                    """,
+                    (vstatus, vdetail, now, update_record_id),
+                )
+            )
+        return report
+
+    # ------------------------------------------------------------------
+    # 全量灾难恢复演练与执行
+    # ------------------------------------------------------------------
+    def restore_backup(
+        self,
+        backup_path: Path | str,
+        target_data_dir: Path | str,
+        *,
+        target_config_dir: Path | str | None = None,
+        key_bytes: bytes | None = None,
+        key_file: Path | str | None = None,
+        overwrite: bool = False,
+        actor: str = "system",
+    ) -> RestoreReport:
+        """从加密或标准备份归档完整恢复数据库、CAS 对象与 YAML 配置（先强校验再恢复）。"""
+        target_archive = Path(backup_path).expanduser().resolve()
+        dest_data = Path(target_data_dir).expanduser().resolve()
+        dest_cfg = Path(target_config_dir).expanduser().resolve() if target_config_dir else None
+
+        # 1. 先执行完整深度校验（任何损坏或错密钥立即中止）
+        verification = self.verify_backup(
+            target_archive, key_bytes=key_bytes, key_file=key_file
+        )
+        if not verification.valid:
+            raise IntegrityError(
+                f"备份校验未通过，拒绝执行恢复: {'; '.join(verification.errors)}"
+            )
+
+        dest_db = dest_data / "database" / self._config.settings.database.filename
+        if dest_db.exists() and not overwrite:
+            raise ValidationError(
+                f"目标目录已存在数据库文件 ({dest_db})，为防止误覆盖，请指定空目录或显式授权 overwrite=True"
+            )
+
+        restored_cas = 0
+        restored_cfg = 0
+
+        with tempfile.TemporaryDirectory(prefix="pmos_bak_restore_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            tar_path = target_archive
+            if verification.encrypted:
+                active_key = self._resolve_decryption_key(key_bytes=key_bytes, key_file=key_file)
+                tar_path = tmp_dir / "decrypted.tar.gz"
+                self._crypto.decrypt_file(target_archive, tar_path, key_bytes=active_key)
+
+            extract_dir = tmp_dir / "extracted"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_path, "r:gz") as tar:
+                _safe_extract_tar(tar, extract_dir)
+
+            # 2. 还原数据库快照
+            src_db = extract_dir / "database" / "project_memory_os.db"
+            dest_db.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_db, dest_db)
+            # 清理可能残留的旧 WAL/SHM
+            for suffix in ("-wal", "-shm"):
+                side = Path(str(dest_db) + suffix)
+                if side.exists():
+                    side.unlink()
+
+            # 3. 还原 CAS 不可变对象库并恢复只读属性
+            src_cas = extract_dir / "cas" / "objects"
+            dest_cas = dest_data / self._config.settings.storage.cas_subdir
+            if src_cas.is_dir():
+                for obj in src_cas.rglob("*"):
+                    if not obj.is_file():
+                        continue
+                    rel = obj.relative_to(src_cas)
+                    out_obj = dest_cas / rel
+                    out_obj.parent.mkdir(parents=True, exist_ok=True)
+                    if out_obj.exists():
+                        os.chmod(out_obj, stat.S_IWRITE | stat.S_IREAD)
+                    shutil.copy2(obj, out_obj)
+                    os.chmod(out_obj, stat.S_IREAD)
+                    restored_cas += 1
+
+            # 4. 可选还原无密钥 YAML 配置
+            src_cfg = extract_dir / "config"
+            if dest_cfg is not None and src_cfg.is_dir():
+                dest_cfg.mkdir(parents=True, exist_ok=True)
+                for yml in src_cfg.glob("*.yaml"):
+                    shutil.copy2(yml, dest_cfg / yml.name)
+                    restored_cfg += 1
+
+        # 5. 恢复后终验
+        final_integrity = _check_sqlite_integrity(dest_db)
+        if final_integrity != "ok":
+            raise IntegrityError(f"恢复后目标数据库校验失败: {final_integrity}")
+
+        self._audit.record(
+            actor=actor,
+            action="backup.restore",
+            target_type="backup",
+            target_id=target_archive.name,
+            details={
+                "target_data_dir": str(dest_data),
+                "restored_cas_files": restored_cas,
+                "restored_config_files": restored_cfg,
+                "db_integrity": final_integrity,
+            },
+        )
+        return RestoreReport(
+            backup_path=str(target_archive),
+            target_data_dir=str(dest_data),
+            target_config_dir=str(dest_cfg) if dest_cfg else None,
+            restored_db_path=str(dest_db),
+            restored_cas_files=restored_cas,
+            restored_config_files=restored_cfg,
+            db_integrity=final_integrity,
+            verification=verification,
+        )
+
+    # ------------------------------------------------------------------
+    # 查询历史备份记录
+    # ------------------------------------------------------------------
+    def list_backups(self, *, limit: int = 50) -> list[BackupRecord]:
+        rows = self._db.query_all(
+            "SELECT * FROM backup_records ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        )
+        return [self._row_to_record(r) for r in rows]
+
+    def get_backup(self, backup_id: str) -> BackupRecord | None:
+        row = self._db.query_one("SELECT * FROM backup_records WHERE id = ?", (backup_id,))
+        return self._row_to_record(row) if row is not None else None
+
+    def _resolve_decryption_key(
+        self,
+        *,
+        key_bytes: bytes | None = None,
+        key_file: Path | str | None = None,
+    ) -> bytes:
+        if key_bytes is not None:
+            return key_bytes
+        if key_file is not None:
+            key, _ = self._crypto.load_key_from_file(key_file)
+            return key
+        stored = self._crypto.get_key_if_present()
+        if stored is not None:
+            return stored[0]
+        raise ValidationError(
+            "找不到用于解密备份的 AES-256 主密钥（请确认 Windows DPAPI 凭据或显式提供独立密钥文件）"
+        )
+
+    def _insert_backup_record(self, rec: BackupRecord, *, actor: str) -> None:
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO backup_records (
+                    id, backup_type, backup_path, manifest_path, secondary_path, offsite_path,
+                    encrypted, key_fingerprint, archive_sha256, db_sha256, file_count,
+                    total_size_bytes, verification_status, verification_details, status,
+                    error_message, created_at, verified_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.id,
+                    rec.backup_type,
+                    rec.backup_path,
+                    rec.manifest_path,
+                    rec.secondary_path,
+                    rec.offsite_path,
+                    1 if rec.encrypted else 0,
+                    rec.key_fingerprint,
+                    rec.archive_sha256,
+                    rec.db_sha256,
+                    rec.file_count,
+                    rec.total_size_bytes,
+                    rec.verification_status,
+                    rec.verification_details,
+                    rec.status,
+                    rec.error_message[:500],
+                    rec.created_at,
+                    rec.verified_at,
+                ),
+            )
+            self._audit.record_in_tx(
+                conn,
+                actor=actor,
+                action="backup.create" if rec.status == "completed" else "backup.failed",
+                target_type="backup",
+                target_id=rec.id,
+                details={
+                    "backup_type": rec.backup_type,
+                    "encrypted": rec.encrypted,
+                    "file_count": rec.file_count,
+                    "verification_status": rec.verification_status,
+                    "status": rec.status,
+                },
+            )
+
+        self._db.write_transaction(_write)
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> BackupRecord:
+        return BackupRecord(
+            id=row["id"],
+            backup_type=row["backup_type"],
+            backup_path=row["backup_path"],
+            manifest_path=row["manifest_path"],
+            secondary_path=row["secondary_path"],
+            offsite_path=row["offsite_path"],
+            encrypted=bool(row["encrypted"]),
+            key_fingerprint=row["key_fingerprint"],
+            archive_sha256=row["archive_sha256"],
+            db_sha256=row["db_sha256"],
+            file_count=int(row["file_count"]),
+            total_size_bytes=int(row["total_size_bytes"]),
+            verification_status=row["verification_status"],
+            verification_details=row["verification_details"],
+            status=row["status"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            verified_at=row["verified_at"],
+        )

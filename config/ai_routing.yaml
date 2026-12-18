@@ -1,0 +1,36 @@
+# Project Memory OS AI 模型路由与成本控制配置（M3 AI Gateway 生效）
+# 说明：API 凭据将保存在 Windows Credential Manager / DPAPI 中，严禁写在此文件。
+
+providers:
+  openai:
+    enabled: false
+    default_model: "gpt-4.1-mini"
+    reasoning_model: "gpt-4.1"
+    embedding_model: "text-embedding-3-small"
+  gemini:
+    enabled: false
+    default_model: "gemini-2.5-flash"
+    large_context_model: "gemini-2.5-pro"
+    embedding_model: "text-embedding-004"
+
+task_routing:
+  code_analysis: "openai"
+  project_architecture_analysis: "openai"
+  large_document_analysis: "gemini"
+  image_understanding: "gemini"
+  knowledge_extraction: "openai"
+  asset_classification: "openai"
+  complex_cross_validation: "both"
+  wiki_extract: "gemini"
+  relation_identify: "openai"
+  conflict_detect: "openai"
+  memory_extract: "openai"
+  periodic_review: "gemini"
+
+budget:
+  monthly_spending_limit_usd: 10.0
+  daily_spending_limit_usd: 2.0
+  per_task_max_tokens: 32000
+  auto_pause_on_budget_reached: true
+  allow_automatic_budget_increase: false
+  allow_silent_paid_fallback: false

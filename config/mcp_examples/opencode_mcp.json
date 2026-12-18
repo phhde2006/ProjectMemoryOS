@@ -1,0 +1,18 @@
+{
+  "mcp": {
+    "project-memory-os": {
+      "type": "local",
+      "command": [
+        "C:/path/to/ProjectMemoryOS/.venv/Scripts/python.exe",
+        "C:/path/to/ProjectMemoryOS/scripts/run_mcp.py",
+        "--transport",
+        "stdio",
+        "--client-name",
+        "opencode",
+        "--permission-level",
+        "metadata_update"
+      ],
+      "enabled": true
+    }
+  }
+}

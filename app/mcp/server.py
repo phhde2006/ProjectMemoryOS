@@ -1,0 +1,760 @@
+"""Project Memory OS MCP Server 入口封装（基于官方 MCP Python SDK FastMCP）。
+
+将 PMOSMCPTools 的全部 19 个工具暴露为标准 MCP Tool Schema，
+支持 stdio / streamable-http / sse 传输协议，供 Codex、OpenCode、Gemini 与 Antigravity 接入。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from app.core.container import MemoryOSRuntime
+from app.mcp.permissions import MCPPermissionLevel
+from app.mcp.tools import PMOSMCPTools
+
+
+def create_mcp_server(
+    runtime: MemoryOSRuntime,
+    *,
+    permission_level: MCPPermissionLevel | str = MCPPermissionLevel.METADATA_UPDATE,
+    client_name: str = "mcp_client",
+    host: str = "127.0.0.1",
+    port: int = 8766,
+) -> tuple[FastMCP, PMOSMCPTools]:
+    """构建配置完整的 FastMCP 服务实例，并返回 (server, tools_service)。"""
+    tools = PMOSMCPTools(
+        runtime,
+        permission_level=permission_level,
+        client_name=client_name,
+    )
+
+    mcp = FastMCP(
+        name="project-memory-os",
+        instructions=(
+            "Project Memory OS 个人跨项目 AI 资产与知识基础设施 MCP Server。"
+            "严格遵循只读保护原文件、版本级验证隔离、敏感内容拦截与分级权限策略。"
+            "耗时扫描与同步操作将异步返回 job_id，请通过 get_job_status 追踪状态。"
+        ),
+        host=host,
+        port=port,
+    )
+
+    # ---------------- Search and Read (7) ----------------
+
+    @mcp.tool(
+        name="search_assets",
+        description="检索跨项目资产库（支持自然语言/中文关键词、精确 ID/Hash/名称、文件名、项目、标签、类型、验证状态与最低复用分筛选）。",
+    )
+    def search_assets(
+        query: str | None = None,
+        exact_id: str | None = None,
+        content_hash: str | None = None,
+        exact_name: str | None = None,
+        filename: str | None = None,
+        project_id: str | None = None,
+        project_name: str | None = None,
+        tags: list[str] | None = None,
+        asset_type: str | None = None,
+        validation_status: str | None = None,
+        min_reusability_score: float | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        return tools.search_assets(
+            query=query,
+            exact_id=exact_id,
+            content_hash=content_hash,
+            exact_name=exact_name,
+            filename=filename,
+            project_id=project_id,
+            project_name=project_name,
+            tags=tags,
+            asset_type=asset_type,
+            validation_status=validation_status,
+            min_reusability_score=min_reusability_score,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="get_asset",
+        description="获取单个资产的完整元数据、不可变历史版本列表、当前版本验证记录与关联资产。",
+    )
+    def get_asset(asset_id: str) -> dict[str, Any]:
+        return tools.get_asset(asset_id=asset_id)
+
+    @mcp.tool(
+        name="search_projects",
+        description="检索或列出项目记忆库中的所有项目（支持关键词与状态过滤）。",
+    )
+    def search_projects(
+        query: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return tools.search_projects(query=query, status=status, limit=limit)
+
+    @mcp.tool(
+        name="get_project_context",
+        description="聚合指定项目的完整上下文：项目概览、归属资产、已验证资产数、可复用知识与近期 Agent 会话。",
+    )
+    def get_project_context(project_id: str, max_assets: int = 30) -> dict[str, Any]:
+        return tools.get_project_context(project_id=project_id, max_assets=max_assets)
+
+    @mcp.tool(
+        name="get_related_assets",
+        description="查询与指定资产存在依赖、派生、引用或配套关系的关联资产列表。",
+    )
+    def get_related_assets(asset_id: str) -> dict[str, Any]:
+        return tools.get_related_assets(asset_id=asset_id)
+
+    @mcp.tool(
+        name="search_knowledge",
+        description="在可复用技术知识库中检索经验、架构决策、排错结论与适用局限说明。",
+    )
+    def search_knowledge(
+        query: str = "",
+        source_project_id: str | None = None,
+        validation_status: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return tools.search_knowledge(
+            query=query,
+            source_project_id=source_project_id,
+            validation_status=validation_status,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="list_recent_assets",
+        description="按最新更新时间列出近期入库或更新的资产。",
+    )
+    def list_recent_assets(
+        limit: int = 20,
+        project_id: str | None = None,
+        asset_type: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.list_recent_assets(
+            limit=limit,
+            project_id=project_id,
+            asset_type=asset_type,
+        )
+
+    # ---------------- Submission (4) ----------------
+
+    @mcp.tool(
+        name="register_asset",
+        description="提交新候选资产（支持只读引用/复制 file_path 或直接提交托管 content；自动执行敏感密钥筛查，需 candidate_submission 权限）。",
+    )
+    def register_asset(
+        name: str | None = None,
+        asset_type: str = "other",
+        description: str = "",
+        project_id: str | None = None,
+        file_path: str | None = None,
+        content: str | None = None,
+        source_location: str = "",
+        usage_instructions: str = "",
+        tags: list[str] | None = None,
+        reusability_score: float = 0.0,
+        mark_as_candidate: bool = True,
+        import_mode: str = "managed_copy",
+    ) -> dict[str, Any]:
+        return tools.register_asset(
+            name=name,
+            asset_type=asset_type,
+            description=description,
+            project_id=project_id,
+            file_path=file_path,
+            content=content,
+            source_location=source_location,
+            usage_instructions=usage_instructions,
+            tags=tags,
+            reusability_score=reusability_score,
+            mark_as_candidate=mark_as_candidate,
+            import_mode=import_mode,
+        )
+
+    @mcp.tool(
+        name="record_validation",
+        description="为精确资产版本录入 9 类验证证据（测试/构建/运行日志/渲染图/推理/部署/MCP调用等；需 candidate_submission 权限）。",
+    )
+    def record_validation(
+        asset_id: str,
+        validation_type: str,
+        result: str,
+        asset_version_id: str | None = None,
+        evidence_uri: str = "",
+        environment: str = "",
+        details: str = "",
+    ) -> dict[str, Any]:
+        return tools.record_validation(
+            asset_id=asset_id,
+            validation_type=validation_type,
+            result=result,
+            asset_version_id=asset_version_id,
+            evidence_uri=evidence_uri,
+            environment=environment,
+            details=details,
+        )
+
+    @mcp.tool(
+        name="register_knowledge",
+        description="向可复用知识库提交技术经验或排错结论（经敏感筛查且自动标记为 unverified；需 candidate_submission 权限）。",
+    )
+    def register_knowledge(
+        title: str,
+        content: str,
+        source_project_id: str | None = None,
+        source_asset_ids: list[str] | None = None,
+        confidence: float = 0.6,
+        applicable_conditions: str = "",
+        limitations: str = "",
+    ) -> dict[str, Any]:
+        return tools.register_knowledge(
+            title=title,
+            content=content,
+            source_project_id=source_project_id,
+            source_asset_ids=source_asset_ids,
+            confidence=confidence,
+            applicable_conditions=applicable_conditions,
+            limitations=limitations,
+        )
+
+    @mcp.tool(
+        name="update_asset_metadata",
+        description="更新已有资产的描述性元数据与标签（绝不修改历史版本，也不可直接伪造 verified；需 metadata_update 权限）。",
+    )
+    def update_asset_metadata(
+        asset_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        project_id: str | None = None,
+        asset_type: str | None = None,
+        reusability_score: float | None = None,
+        usage_instructions: str | None = None,
+        add_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return tools.update_asset_metadata(
+            asset_id=asset_id,
+            name=name,
+            description=description,
+            project_id=project_id,
+            asset_type=asset_type,
+            reusability_score=reusability_score,
+            usage_instructions=usage_instructions,
+            add_tags=add_tags,
+        )
+
+    # ---------------- Automation (4) ----------------
+
+    @mcp.tool(
+        name="scan_source",
+        description="异步触发已注册本地目录的初始或增量只读扫描，立即返回后台 job_id（需 admin 权限）。",
+    )
+    def scan_source(
+        source_id: str | None = None,
+        incremental: bool = True,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.scan_source(
+            source_id=source_id,
+            incremental=incremental,
+            idempotency_key=idempotency_key,
+        )
+
+    @mcp.tool(
+        name="get_job_status",
+        description="查询后台任务的当前状态、执行进度、结果摘要与错误信息。",
+    )
+    def get_job_status(job_id: str) -> dict[str, Any]:
+        return tools.get_job_status(job_id=job_id)
+
+    @mcp.tool(
+        name="sync_notion",
+        description="异步提交 Notion 云端镜像同步后台任务并立即返回 job_id（需 admin 权限）。",
+    )
+    def sync_notion(
+        full_sync: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.sync_notion(full_sync=full_sync, idempotency_key=idempotency_key)
+
+    @mcp.tool(
+        name="list_registered_sources",
+        description="列出所有已显式注册的本地目录与 GitHub 仓库数据源。",
+    )
+    def list_registered_sources(enabled_only: bool = False) -> dict[str, Any]:
+        return tools.list_registered_sources(enabled_only=enabled_only)
+
+    # ---------------- Reuse (4) ----------------
+
+    @mcp.tool(
+        name="find_reusable_components",
+        description="按主题、资产类型与复用分查找高复用组件，优先排序已验证且高分的稳定资产。",
+    )
+    def find_reusable_components(
+        query: str | None = None,
+        asset_type: str | None = None,
+        min_reusability_score: float = 50.0,
+        verified_only: bool = False,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        return tools.find_reusable_components(
+            query=query,
+            asset_type=asset_type,
+            min_reusability_score=min_reusability_score,
+            verified_only=verified_only,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="get_asset_usage_guide",
+        description="获取指定资产的完整复用指南：使用说明、验证状态与证据、最新版本号、存储路径、关联依赖与关联知识。",
+    )
+    def get_asset_usage_guide(asset_id: str) -> dict[str, Any]:
+        return tools.get_asset_usage_guide(asset_id=asset_id)
+
+    @mcp.tool(
+        name="get_knowledge_context",
+        description="围绕指定主题或项目聚合结构化知识条目及其关联源资产摘要。",
+    )
+    def get_knowledge_context(
+        topic: str = "",
+        project_id: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        return tools.get_knowledge_context(topic=topic, project_id=project_id, limit=limit)
+
+    @mcp.tool(
+        name="create_project_context",
+        description="创建或复用项目并注册当前 Agent 会话，返回项目资产、知识库与跨项目推荐复用组件（需 candidate_submission 权限）。",
+    )
+    def create_project_context(
+        project_name: str,
+        description: str = "",
+        project_type: str = "general",
+        tech_stack: list[str] | None = None,
+        session_metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return tools.create_project_context(
+            project_name=project_name,
+            description=description,
+            project_type=project_type,
+            tech_stack=tech_stack,
+            session_metadata=session_metadata,
+        )
+
+    # ---------------- Personal Memory OS 2.0 Tools (15) ----------------
+
+    @mcp.tool(
+        name="memory_search",
+        description="搜索个人长期记忆（支持关键词、五大子模块 identity/goals/preferences/experiences/decisions、A/B/C/D 可信度与过期状态过滤）。",
+    )
+    def memory_search(
+        query: str = "",
+        category: str | None = None,
+        verification_status: str | None = None,
+        expiration_status: str | None = None,
+        min_confidence: float | None = None,
+        include_inactive: bool = False,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return tools.memory_search(
+            query=query,
+            category=category,
+            verification_status=verification_status,
+            expiration_status=expiration_status,
+            min_confidence=min_confidence,
+            include_inactive=include_inactive,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="memory_read",
+        description="读取单条个人长期记忆的完整内容、可信度等级、来源材料追溯、关联记忆与修订历史。",
+    )
+    def memory_read(memory_id: str, include_revisions: bool = True) -> dict[str, Any]:
+        return tools.memory_read(memory_id=memory_id, include_revisions=include_revisions)
+
+    @mcp.tool(
+        name="memory_create",
+        description="创建新个人长期记忆（需 candidate_submission 权限；自动执行敏感筛查；未经用户授权不可伪造 user_stated）。",
+    )
+    def memory_create(
+        content: str,
+        category: str,
+        title: str = "",
+        source_id: str = "",
+        confidence: float = 0.65,
+        verification_status: str = "ai_inferred",
+        related_memory_ids: list[str] | None = None,
+        tags: list[str] | None = None,
+        user_authorized: bool = False,
+    ) -> dict[str, Any]:
+        return tools.memory_create(
+            content=content,
+            category=category,
+            title=title,
+            source_id=source_id,
+            confidence=confidence,
+            verification_status=verification_status,
+            related_memory_ids=related_memory_ids,
+            tags=tags,
+            user_authorized=user_authorized,
+        )
+
+    @mcp.tool(
+        name="memory_update",
+        description="更新个人长期记忆并生成可撤销版本快照与纠错影响检查（修改 user_stated 核心记忆需显式授权，否则进入审批队列）。",
+    )
+    def memory_update(
+        memory_id: str,
+        title: str | None = None,
+        content: str | None = None,
+        category: str | None = None,
+        confidence: float | None = None,
+        expiration_status: str | None = None,
+        related_memory_ids: list[str] | None = None,
+        tags: list[str] | None = None,
+        reason: str = "MCP Agent 更新记忆",
+        user_authorized: bool = False,
+    ) -> dict[str, Any]:
+        return tools.memory_update(
+            memory_id=memory_id,
+            title=title,
+            content=content,
+            category=category,
+            confidence=confidence,
+            expiration_status=expiration_status,
+            related_memory_ids=related_memory_ids,
+            tags=tags,
+            reason=reason,
+            user_authorized=user_authorized,
+        )
+
+    @mcp.tool(
+        name="memory_archive",
+        description="软归档、标记过期或撤销个人长期记忆（绝不物理删除，可随时按历史版本恢复；高敏记忆需授权）。",
+    )
+    def memory_archive(
+        memory_id: str,
+        mode: str = "archived",
+        reason: str = "MCP Agent 归档记忆",
+        user_authorized: bool = False,
+    ) -> dict[str, Any]:
+        return tools.memory_archive(
+            memory_id=memory_id,
+            mode=mode,
+            reason=reason,
+            user_authorized=user_authorized,
+        )
+
+    @mcp.tool(
+        name="memory_rollback",
+        description="将指定个人长期记忆撤销并回滚至指定历史修订版本号。",
+    )
+    def memory_rollback(memory_id: str, target_revision: int) -> dict[str, Any]:
+        return tools.memory_rollback(memory_id=memory_id, target_revision=target_revision)
+
+    @mcp.tool(
+        name="knowledge_search",
+        description="检索结构化知识库（支持 FTS5 + 中文词元、知识类型、来源项目与验证状态筛选）。",
+    )
+    def knowledge_search(
+        query: str = "",
+        source_project_id: str | None = None,
+        knowledge_type: str | None = None,
+        validation_status: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return tools.knowledge_search(
+            query=query,
+            source_project_id=source_project_id,
+            knowledge_type=knowledge_type,
+            validation_status=validation_status,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="knowledge_read",
+        description="读取完整知识笔记、来源引用、全部有依据图谱关系、历史修订版本与冲突记录。",
+    )
+    def knowledge_read(
+        knowledge_id: str,
+        include_relations: bool = True,
+        include_revisions: bool = True,
+    ) -> dict[str, Any]:
+        return tools.knowledge_read(
+            knowledge_id=knowledge_id,
+            include_relations=include_relations,
+            include_revisions=include_revisions,
+        )
+
+    @mcp.tool(
+        name="knowledge_create",
+        description="创建结构化知识笔记并同步至 Obsidian Vault（强制保留来源引用且默认 unverified；需 candidate_submission 权限）。",
+    )
+    def knowledge_create(
+        title: str,
+        content: str,
+        knowledge_type: str = "concept",
+        source_project_id: str | None = None,
+        source_asset_ids: list[str] | None = None,
+        source_citations: list[str] | None = None,
+        core_concepts: list[str] | None = None,
+        applicable_conditions: str = "",
+        limitations: str = "",
+        confidence: float = 0.65,
+    ) -> dict[str, Any]:
+        return tools.knowledge_create(
+            title=title,
+            content=content,
+            knowledge_type=knowledge_type,
+            source_project_id=source_project_id,
+            source_asset_ids=source_asset_ids,
+            source_citations=source_citations,
+            core_concepts=core_concepts,
+            applicable_conditions=applicable_conditions,
+            limitations=limitations,
+            confidence=confidence,
+        )
+
+    @mcp.tool(
+        name="knowledge_link",
+        description="在两条知识之间建立有依据的 7 类强类型关系（RELATED_TO/DEPENDS_ON/PART_OF/CONTRADICTS/SUPPORTS/DERIVED_FROM/APPLIED_IN；必须提供非空 evidence）。",
+    )
+    def knowledge_link(
+        source_knowledge_id: str,
+        target_knowledge_id: str,
+        relation_type: str,
+        evidence: str,
+        confidence: float = 0.75,
+    ) -> dict[str, Any]:
+        return tools.knowledge_link(
+            source_knowledge_id=source_knowledge_id,
+            target_knowledge_id=target_knowledge_id,
+            relation_type=relation_type,
+            evidence=evidence,
+            confidence=confidence,
+        )
+
+    @mcp.tool(
+        name="project_search",
+        description="搜索历史与当前项目（支持关键词与项目状态过滤）。",
+    )
+    def project_search(
+        query: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return tools.project_search(query=query, status=status, limit=limit)
+
+    @mcp.tool(
+        name="project_read",
+        description="读取指定项目的完整上下文（目标、计划、进展、技术方案、复盘、关联资产与知识）。",
+    )
+    def project_read(project_id: str, max_assets: int = 30) -> dict[str, Any]:
+        return tools.project_read(project_id=project_id, max_assets=max_assets)
+
+    @mcp.tool(
+        name="project_update",
+        description="更新项目状态、目标、计划、进展、技术方案或复盘，并同步 Obsidian 03-Projects 笔记（需 metadata_update 权限）。",
+    )
+    def project_update(
+        project_id: str,
+        status: str | None = None,
+        description: str | None = None,
+        goals: str | None = None,
+        plan_summary: str | None = None,
+        progress_summary: str | None = None,
+        technical_notes: str | None = None,
+        retrospective: str | None = None,
+        tech_stack: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return tools.project_update(
+            project_id=project_id,
+            status=status,
+            description=description,
+            goals=goals,
+            plan_summary=plan_summary,
+            progress_summary=progress_summary,
+            technical_notes=technical_notes,
+            retrospective=retrospective,
+            tech_stack=tech_stack,
+        )
+
+    @mcp.tool(
+        name="daily_summary",
+        description="生成指定日期（默认今日）的每日学习与项目总结并同步写入 Obsidian Vault。",
+    )
+    def daily_summary(target_date: str | None = None, save_to_vault: bool = True) -> dict[str, Any]:
+        return tools.daily_summary(target_date=target_date, save_to_vault=save_to_vault)
+
+    @mcp.tool(
+        name="weekly_review",
+        description="生成指定周期（默认近 7 天）的每周认知复盘报告并同步写入 Obsidian Vault。",
+    )
+    def weekly_review(
+        end_date: str | None = None,
+        days: int = 7,
+        save_to_vault: bool = True,
+    ) -> dict[str, Any]:
+        return tools.weekly_review(end_date=end_date, days=days, save_to_vault=save_to_vault)
+
+    # ---------------- People CRM 人际关系表 (5) ----------------
+
+    @mcp.tool(
+        name="people_search",
+        description="检索个人人际关系表（支持按姓名、昵称、单位、喜好、雷区、性格特点、工作偏好、关系圈子与亲密度筛选）。",
+    )
+    def people_search(
+        query: str = "",
+        relationship_type: str | None = None,
+        min_closeness: int | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return tools.people_search(
+            query=query,
+            relationship_type=relationship_type,
+            min_closeness=min_closeness,
+            include_archived=include_archived,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="people_read",
+        description="读取指定人物的完整档案（基本资料、喜好、雷区、特点、工作偏好、沟通风格及近期互动记录）。",
+    )
+    def people_read(person_id: str, include_interactions: bool = True) -> dict[str, Any]:
+        return tools.people_read(person_id=person_id, include_interactions=include_interactions)
+
+    @mcp.tool(
+        name="people_create",
+        description="在人际关系表中记录一位新遇见的人（仅 name 必填；可填喜好、雷区、特点、工作偏好等，自动同步 Obsidian 04-People）。",
+    )
+    def people_create(
+        name: str,
+        nickname: str = "",
+        organization: str = "",
+        role: str = "",
+        relationship: str = "",
+        relationship_type: str = "other",
+        closeness: int = 3,
+        how_met: str = "",
+        first_met_date: str = "",
+        last_contact_date: str = "",
+        birthday: str = "",
+        contact_info: str = "",
+        likes: str = "",
+        dislikes: str = "",
+        traits: str = "",
+        work_preferences: str = "",
+        communication_style: str = "",
+        notes: str = "",
+        tags: list[str] | None = None,
+        related_project_ids: list[str] | None = None,
+        related_memory_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return tools.people_create(
+            name=name,
+            nickname=nickname,
+            organization=organization,
+            role=role,
+            relationship=relationship,
+            relationship_type=relationship_type,
+            closeness=closeness,
+            how_met=how_met,
+            first_met_date=first_met_date,
+            last_contact_date=last_contact_date,
+            birthday=birthday,
+            contact_info=contact_info,
+            likes=likes,
+            dislikes=dislikes,
+            traits=traits,
+            work_preferences=work_preferences,
+            communication_style=communication_style,
+            notes=notes,
+            tags=tags,
+            related_project_ids=related_project_ids,
+            related_memory_ids=related_memory_ids,
+        )
+
+    @mcp.tool(
+        name="people_update",
+        description="更新已有联系人的喜好、雷区、特点、工作偏好、亲密度或状态（active/archived，软归档不删除）。",
+    )
+    def people_update(
+        person_id: str,
+        name: str | None = None,
+        nickname: str | None = None,
+        organization: str | None = None,
+        role: str | None = None,
+        relationship: str | None = None,
+        relationship_type: str | None = None,
+        closeness: int | None = None,
+        status: str | None = None,
+        how_met: str | None = None,
+        first_met_date: str | None = None,
+        last_contact_date: str | None = None,
+        birthday: str | None = None,
+        contact_info: str | None = None,
+        likes: str | None = None,
+        dislikes: str | None = None,
+        traits: str | None = None,
+        work_preferences: str | None = None,
+        communication_style: str | None = None,
+        notes: str | None = None,
+        tags: list[str] | None = None,
+        related_project_ids: list[str] | None = None,
+        related_memory_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return tools.people_update(
+            person_id=person_id,
+            name=name,
+            nickname=nickname,
+            organization=organization,
+            role=role,
+            relationship=relationship,
+            relationship_type=relationship_type,
+            closeness=closeness,
+            status=status,
+            how_met=how_met,
+            first_met_date=first_met_date,
+            last_contact_date=last_contact_date,
+            birthday=birthday,
+            contact_info=contact_info,
+            likes=likes,
+            dislikes=dislikes,
+            traits=traits,
+            work_preferences=work_preferences,
+            communication_style=communication_style,
+            notes=notes,
+            tags=tags,
+            related_project_ids=related_project_ids,
+            related_memory_ids=related_memory_ids,
+        )
+
+    @mcp.tool(
+        name="people_add_interaction",
+        description="为指定联系人新增一条见面/沟通/协作互动记录，并自动刷新其最近联系日期。",
+    )
+    def people_add_interaction(
+        person_id: str,
+        summary: str,
+        interaction_date: str | None = None,
+        channel: str = "线下见面",
+        follow_up: str = "",
+        mood: str = "",
+    ) -> dict[str, Any]:
+        return tools.people_add_interaction(
+            person_id=person_id,
+            summary=summary,
+            interaction_date=interaction_date,
+            channel=channel,
+            follow_up=follow_up,
+            mood=mood,
+        )
+
+    return mcp, tools
