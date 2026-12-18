@@ -1,15 +1,19 @@
-"""个人记忆中心视图（Personal Memory Center，v2.0）。
+"""个人记忆中心视图（Personal Memory Center，方案 B1 · 温润笔记感）。
 
-覆盖规范第 5 节与第 8 节：
-- 5 大个人认知子模块筛选：Identity / Goals / Preferences / Experiences / Decisions
-- A/B/C/D 四级可信度区分与显式用户确认升级
-- 记忆新增、纠错编辑（联动检查受影响知识）、归档/标过期、版本历史回滚与来源追溯
-- 高风险操作待审批队列（批准 / 拒绝）
+按评审报告与 B1 精修落地：
+- 4 张 KPI 卡收敛为 1 条 A/B/C/D 可信度分布分段条
+- 搜索栏回车即检索，去掉多余按钮
+- 右侧详情采用结构化 QTextBrowser HTML 排版（来源追溯时间线 + 关联知识）
+- 「用户确认为 A 级」仅在非 A 级记忆上显示，视觉上守住防自动升级红线
+- 归档/回滚收进「更多 ▾」菜单；成功反馈改用 Toast，失败保留弹窗
 """
 
 from __future__ import annotations
 
+from html import escape
+
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -21,19 +25,34 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from app.desktop.rich_text import (
+    render_edge_section,
+    render_empty_html,
+    render_footnote,
+    render_timeline,
+)
 from app.desktop.service_bridge import DesktopServiceBridge
-from app.desktop.widgets import MetricCard, configure_table, short_ts
+from app.desktop.tokens import ACTIVE_PALETTE
+from app.desktop.widgets import (
+    Badge,
+    DistributionBar,
+    configure_table,
+    notify,
+    short_ts,
+)
 from app.memory.models import (
     MemoryCategory,
     MemoryExpirationStatus,
@@ -43,18 +62,25 @@ from app.memory.models import (
 )
 
 CATEGORY_LABELS: dict[str, str] = {
-    "identity": "身份与背景 (Identity)",
-    "goals": "目标与规划 (Goals)",
-    "preferences": "偏好与约束 (Preferences)",
-    "experiences": "经历与反馈 (Experiences)",
-    "decisions": "关键决策 (Decisions)",
+    "identity": "身份背景",
+    "goals": "目标规划",
+    "preferences": "偏好约束",
+    "experiences": "经历反馈",
+    "decisions": "关键决策",
 }
 
 VERIFICATION_LABELS: dict[str, str] = {
-    "user_stated": "A · 用户明确事实",
-    "source_backed": "B · 原始材料支撑",
+    "user_stated": "A · 用户确认",
+    "source_backed": "B · 材料支撑",
     "ai_inferred": "C · AI 推断",
     "unconfirmed": "D · 待确认",
+}
+
+_VER_TONES: dict[str, str] = {
+    "user_stated": "success",
+    "source_backed": "info",
+    "ai_inferred": "warn",
+    "unconfirmed": "neutral",
 }
 
 
@@ -133,26 +159,36 @@ class PersonalMemoryView(QWidget):
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 20)
+        root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(12)
 
-        kpi = QHBoxLayout()
-        self.c_total = MetricCard("活跃个人记忆", "0", "5 大认知子模块", "primary")
-        self.c_grade_a = MetricCard("A 级用户确认", "0", "用户明确表达事实", "success")
-        self.c_grade_c = MetricCard("C 级 AI 推断", "0", "绝不自动升格为 A 级", "warn")
-        self.c_approvals = MetricCard("待审批高敏操作", "0", "核心记忆修改保护队列", "danger")
-        for c in (self.c_total, self.c_grade_a, self.c_grade_c, self.c_approvals):
-            kpi.addWidget(c)
-        root.addLayout(kpi)
+        # 1. 可信度分布分段条（取代 4 张大 KPI 卡片）
+        dist_card = QFrame()
+        dist_card.setObjectName("Card")
+        dist_row = QHBoxLayout(dist_card)
+        dist_row.setContentsMargins(16, 10, 16, 10)
+        dist_row.setSpacing(14)
 
-        # 搜索与过滤条
+        lbl_dist = QLabel("可信度分布")
+        lbl_dist.setObjectName("StrongText")
+        self.dist_bar = DistributionBar(dist_card)
+        self.lbl_dist_summary = QLabel("共 0 条 · 待审批 0")
+        self.lbl_dist_summary.setObjectName("MutedText")
+
+        dist_row.addWidget(lbl_dist)
+        dist_row.addWidget(self.dist_bar, 1)
+        dist_row.addWidget(self.lbl_dist_summary)
+        root.addWidget(dist_card)
+
+        # 2. 搜索与过滤条（回车即检索，去掉多余检索按钮）
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         self.inp_query = QLineEdit()
-        self.inp_query.setPlaceholderText("搜索个人背景、目标、偏好、项目经历或历史决策...")
+        self.inp_query.setPlaceholderText("搜索背景、目标、偏好、经历或历史决策（回车检索）…")
         self.inp_query.returnPressed.connect(self.refresh_data)
 
         self.cmb_cat = QComboBox()
-        self.cmb_cat.addItem("全部分类", "")
+        self.cmb_cat.addItem("全部模块", "")
         for k, label in CATEGORY_LABELS.items():
             self.cmb_cat.addItem(label, k)
         self.cmb_cat.currentIndexChanged.connect(self.refresh_data)
@@ -163,74 +199,103 @@ class PersonalMemoryView(QWidget):
             self.cmb_ver.addItem(label, k)
         self.cmb_ver.currentIndexChanged.connect(self.refresh_data)
 
-        self.chk_inactive = QCheckBox("含已归档/过期")
+        self.chk_inactive = QCheckBox("含已归档")
         self.chk_inactive.stateChanged.connect(self.refresh_data)
 
-        btn_search = QPushButton("检索")
-        btn_search.clicked.connect(self.refresh_data)
         btn_new = QPushButton("+ 新增记忆")
         btn_new.setProperty("primary", True)
-        btn_new.clicked.connect(self._create_memory)
+        btn_new.clicked.connect(self.open_create_dialog)
 
         bar.addWidget(self.inp_query, 1)
         bar.addWidget(self.cmb_cat)
         bar.addWidget(self.cmb_ver)
         bar.addWidget(self.chk_inactive)
-        bar.addWidget(btn_search)
         bar.addWidget(btn_new)
         root.addLayout(bar)
 
-        # 主体左右分栏
+        # 3. 主体左右分栏
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.memory_table = QTableWidget()
-        configure_table(
-            self.memory_table,
-            ["标题", "模块", "可信度", "置信度", "状态", "版本", "更新时间"],
-        )
-        self.memory_table.setColumnWidth(0, 210)
-        self.memory_table.setColumnWidth(1, 120)
-        self.memory_table.setColumnWidth(2, 125)
-        self.memory_table.setColumnWidth(3, 60)
-        self.memory_table.setColumnWidth(4, 72)
-        self.memory_table.setColumnWidth(5, 50)
+        configure_table(self.memory_table, ["标题", "模块", "可信度", "版本", "更新时间"])
+        self.memory_table.setColumnWidth(0, 240)
+        self.memory_table.setColumnWidth(1, 86)
+        self.memory_table.setColumnWidth(2, 108)
+        self.memory_table.setColumnWidth(3, 52)
         self.memory_table.itemSelectionChanged.connect(self._on_select_memory)
         splitter.addWidget(self.memory_table)
 
-        right_tabs = QTabWidget()
+        right_card = QFrame()
+        right_card.setObjectName("Card")
+        rc_layout = QVBoxLayout(right_card)
+        rc_layout.setContentsMargins(16, 12, 16, 12)
+        rc_layout.setSpacing(8)
 
-        # Tab 1: 记忆详情、来源追溯与纠错操作
+        self.right_tabs = QTabWidget()
+
+        # Tab 1: 记忆详情、结构化来源追溯与分级操作
         detail_tab = QWidget()
         dt_layout = QVBoxLayout(detail_tab)
-        dt_layout.setContentsMargins(12, 12, 12, 12)
-        self.lbl_detail_title = QLabel("请选择左侧个人记忆查看完整内容、来源追溯与修改历史")
-        self.lbl_detail_title.setObjectName("SectionTitle")
+        dt_layout.setContentsMargins(0, 8, 0, 0)
+        dt_layout.setSpacing(10)
+
+        meta_badges = QHBoxLayout()
+        meta_badges.setSpacing(6)
+        self.badge_cat = Badge("—", "neutral", detail_tab)
+        self.badge_ver = Badge("—", "neutral", detail_tab)
+        self.badge_cat.setVisible(False)
+        self.badge_ver.setVisible(False)
+        meta_badges.addWidget(self.badge_cat)
+        meta_badges.addWidget(self.badge_ver)
+        meta_badges.addStretch()
+        dt_layout.addLayout(meta_badges)
+
+        self.lbl_detail_title = QLabel("请选择左侧个人记忆查看完整内容与来源追溯")
+        self.lbl_detail_title.setObjectName("DetailTitle")
         self.lbl_detail_title.setWordWrap(True)
+        dt_layout.addWidget(self.lbl_detail_title)
+
+        self.txt_provenance = QTextBrowser()
+        self.txt_provenance.setOpenExternalLinks(False)
+        dt_layout.addWidget(self.txt_provenance, 1)
 
         action_row = QHBoxLayout()
-        btn_edit = QPushButton("编辑 / 纠错")
-        btn_edit.clicked.connect(self._edit_selected_memory)
-        btn_confirm = QPushButton("用户确认为 A 级")
-        btn_confirm.setProperty("primary", True)
-        btn_confirm.clicked.connect(self._confirm_selected_memory)
-        btn_archive = QPushButton("标记过期 / 归档")
-        btn_archive.clicked.connect(self._archive_selected_memory)
-        btn_rollback = QPushButton("撤销回上一版")
-        btn_rollback.clicked.connect(self._rollback_selected_memory)
-        for b in (btn_edit, btn_confirm, btn_archive, btn_rollback):
-            action_row.addWidget(b)
-        action_row.addStretch()
+        action_row.setSpacing(8)
+        self.btn_confirm = QPushButton("✓ 用户确认为 A 级")
+        self.btn_confirm.setProperty("primary", True)
+        self.btn_confirm.setVisible(False)
+        self.btn_confirm.clicked.connect(self._confirm_selected_memory)
 
-        self.txt_provenance = QTextEdit()
-        self.txt_provenance.setReadOnly(True)
-        dt_layout.addWidget(self.lbl_detail_title)
+        self.btn_edit = QPushButton("编辑 / 纠错")
+        self.btn_edit.setEnabled(False)
+        self.btn_edit.clicked.connect(self._edit_selected_memory)
+
+        self.btn_more = QPushButton("更多操作")
+        self.btn_more.setEnabled(False)
+        self._more_menu = QMenu(self)
+        act_rollback = QAction("撤销回上一版", self)
+        act_rollback.triggered.connect(self._rollback_selected_memory)
+        act_archive = QAction("标记过期 / 归档", self)
+        act_archive.triggered.connect(self._archive_selected_memory)
+        self._more_menu.addAction(act_rollback)
+        self._more_menu.addSeparator()
+        self._more_menu.addAction(act_archive)
+        self.btn_more.clicked.connect(
+            lambda: self._more_menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
+        )
+
+        action_row.addWidget(self.btn_confirm)
+        action_row.addWidget(self.btn_edit)
+        action_row.addStretch()
+        action_row.addWidget(self.btn_more)
         dt_layout.addLayout(action_row)
-        dt_layout.addWidget(self.txt_provenance, 1)
-        right_tabs.addTab(detail_tab, "记忆详情与来源追溯")
+
+        self.right_tabs.addTab(detail_tab, "记忆详情")
 
         # Tab 2: 高敏操作审批队列
         app_tab = QWidget()
         ap_layout = QVBoxLayout(app_tab)
-        ap_layout.setContentsMargins(12, 12, 12, 12)
+        ap_layout.setContentsMargins(0, 8, 0, 0)
+        ap_layout.setSpacing(8)
         ap_bar = QHBoxLayout()
         btn_approve = QPushButton("批准执行选中项")
         btn_approve.setProperty("primary", True)
@@ -249,11 +314,15 @@ class PersonalMemoryView(QWidget):
         self.approvals_table.setColumnWidth(1, 100)
         self.approvals_table.setColumnWidth(2, 240)
         ap_layout.addWidget(self.approvals_table, 1)
-        right_tabs.addTab(app_tab, "高风险审批门禁")
+        self.right_tabs.addTab(app_tab, "高风险审批 (0)")
 
-        splitter.addWidget(right_tabs)
-        splitter.setSizes([580, 520])
+        rc_layout.addWidget(self.right_tabs, 1)
+        splitter.addWidget(right_card)
+        splitter.setSizes([520, 580])
         root.addWidget(splitter, 1)
+
+    def open_create_dialog(self) -> None:
+        self._create_memory()
 
     def _current_memory(self) -> PersonalMemoryRecord | None:
         row = self.memory_table.currentRow()
@@ -274,24 +343,31 @@ class PersonalMemoryView(QWidget):
         all_active = self._bridge.search_memories(include_inactive=False, limit=1000)
         self._approvals = self._bridge.list_pending_approvals(status="pending")
 
-        grade_a = sum(1 for m in all_active if m.verification_status == MemoryVerificationStatus.USER_STATED)
-        grade_c = sum(1 for m in all_active if m.verification_status == MemoryVerificationStatus.AI_INFERRED)
-        self.c_total.set_metric(str(len(all_active)))
-        self.c_grade_a.set_metric(str(grade_a))
-        self.c_grade_c.set_metric(str(grade_c))
-        self.c_approvals.set_metric(str(len(self._approvals)))
+        cnt_a = sum(1 for m in all_active if m.verification_status == MemoryVerificationStatus.USER_STATED)
+        cnt_b = sum(1 for m in all_active if m.verification_status == MemoryVerificationStatus.SOURCE_BACKED)
+        cnt_c = sum(1 for m in all_active if m.verification_status == MemoryVerificationStatus.AI_INFERRED)
+        cnt_d = sum(1 for m in all_active if m.verification_status == MemoryVerificationStatus.UNCONFIRMED)
+        p = ACTIVE_PALETTE
+        self.dist_bar.set_segments(
+            [
+                ("A", cnt_a, p.success_bg, p.success_ink),
+                ("B", cnt_b, p.primary_soft, p.primary_ink),
+                ("C 候选", cnt_c, p.warn_bg, p.warn),
+                ("D", cnt_d, p.bg_subtle, p.text_secondary),
+            ]
+        )
+        self.lbl_dist_summary.setText(f"共 {len(all_active)} 条活跃  ·  待审批 {len(self._approvals)}")
+        self.right_tabs.setTabText(1, f"高风险审批 ({len(self._approvals)})")
 
         self.memory_table.setRowCount(len(self._records))
         for r, m in enumerate(self._records):
             self.memory_table.setItem(r, 0, QTableWidgetItem(m.title or m.content[:32]))
-            self.memory_table.setItem(r, 1, QTableWidgetItem(m.category.value))
+            self.memory_table.setItem(r, 1, QTableWidgetItem(CATEGORY_LABELS.get(m.category.value, m.category.value)))
             self.memory_table.setItem(
                 r, 2, QTableWidgetItem(VERIFICATION_LABELS.get(m.verification_status.value, m.verification_status.value))
             )
-            self.memory_table.setItem(r, 3, QTableWidgetItem(f"{m.confidence:.2f}"))
-            self.memory_table.setItem(r, 4, QTableWidgetItem(m.expiration_status.value))
-            self.memory_table.setItem(r, 5, QTableWidgetItem(f"v{m.current_revision}"))
-            self.memory_table.setItem(r, 6, QTableWidgetItem(short_ts(m.updated_at)))
+            self.memory_table.setItem(r, 3, QTableWidgetItem(f"v{m.current_revision}"))
+            self.memory_table.setItem(r, 4, QTableWidgetItem(short_ts(m.updated_at)))
 
         self.approvals_table.setRowCount(len(self._approvals))
         for r, ap in enumerate(self._approvals):
@@ -303,41 +379,70 @@ class PersonalMemoryView(QWidget):
         if self._records:
             self.memory_table.selectRow(0)
         else:
+            self.badge_cat.setVisible(False)
+            self.badge_ver.setVisible(False)
+            self.btn_confirm.setVisible(False)
+            self.btn_edit.setEnabled(False)
+            self.btn_more.setEnabled(False)
             self.lbl_detail_title.setText("当前条件下暂无个人记忆记录")
-            self.txt_provenance.clear()
+            self.txt_provenance.setHtml(
+                render_empty_html("没有匹配的记忆条目", "可以调整上方筛选条件，或点击「+ 新增记忆」沉淀一条长期偏好或决策。")
+            )
 
     def _on_select_memory(self) -> None:
         mem = self._current_memory()
         if mem is None:
             return
-        self.lbl_detail_title.setText(f"[{mem.verification_grade}] {mem.title or mem.category.value}")
+        cat_label = CATEGORY_LABELS.get(mem.category.value, mem.category.value)
+        ver_label = VERIFICATION_LABELS.get(mem.verification_status.value, mem.verification_status.value)
+        ver_tone = _VER_TONES.get(mem.verification_status.value, "neutral")
+
+        self.badge_cat.setText(cat_label)
+        self.badge_cat.set_tone("neutral")
+        self.badge_cat.setVisible(True)
+
+        self.badge_ver.setText(f"{ver_label} · 置信度 {mem.confidence:.2f}")
+        self.badge_ver.set_tone(ver_tone)
+        self.badge_ver.setVisible(True)
+
+        self.lbl_detail_title.setText(mem.title or cat_label)
+        # 仅在当前不是 A 级时显示「用户确认为 A 级」，从视觉守住 A 级红线
+        self.btn_confirm.setVisible(mem.verification_status != MemoryVerificationStatus.USER_STATED)
+        self.btn_edit.setEnabled(True)
+        self.btn_more.setEnabled(True)
+
         try:
             bundle = self._bridge.trace_memory_provenance(mem.memory_id)
         except Exception as exc:  # noqa: BLE001
             self.txt_provenance.setPlainText(f"加载溯源失败：{exc}")
             return
-        lines = [
-            f"Memory ID：{mem.memory_id}",
-            f"所属模块：{CATEGORY_LABELS.get(mem.category.value, mem.category.value)}",
-            f"可信度：{VERIFICATION_LABELS.get(mem.verification_status.value, mem.verification_status.value)}（置信度 {mem.confidence:.2f}）",
-            f"状态：{mem.expiration_status.value}  |  当前修订版：v{mem.current_revision}",
-            f"来源标识 (source_id)：{mem.source_id or '用户直接录入'}",
-            f"Vault 路径：{mem.vault_note_path or '尚未导出'}",
-            "",
-            "【记忆正文】",
-            mem.content,
-            "",
-            f"【修订历史（共 {len(bundle.revisions)} 版，支持一键撤销回滚）】",
+
+        html_parts = [
+            render_edge_section("记忆正文", mem.content, tone=ver_tone),
         ]
-        for rev in bundle.revisions[:8]:
-            lines.append(
-                f"  - v{rev.revision_number} [{rev.operation}] by {rev.actor} ({short_ts(rev.created_at)}): {rev.change_reason}"
+        rev_entries = [
+            (
+                f"v{rev.revision_number} · {rev.operation}",
+                f"{rev.actor} · {short_ts(rev.created_at)}",
+                rev.change_reason or "",
+            )
+            for rev in bundle.revisions[:8]
+        ]
+        if rev_entries:
+            html_parts.append(
+                render_timeline(f"来源追溯与修订历史（共 {len(bundle.revisions)} 版）", rev_entries)
             )
         if bundle.impacted_knowledge:
-            lines.extend(["", "【潜在关联知识条目】"])
-            for k in bundle.impacted_knowledge[:8]:
-                lines.append(f"  - {k['title']} ({k['validation_status']})")
-        self.txt_provenance.setPlainText("\n".join(lines))
+            k_lines = "\n".join(
+                f"• {k['title']}（{k['validation_status']}）" for k in bundle.impacted_knowledge[:8]
+            )
+            html_parts.append(render_edge_section("潜在关联知识条目", k_lines, tone="primary"))
+
+        foot = f"Memory ID：{mem.memory_id[:12]}  ·  来源：{mem.source_id or '用户直接录入'}"
+        if mem.vault_note_path:
+            foot += f"  ·  Vault：{mem.vault_note_path}"
+        html_parts.append(render_footnote(foot))
+        self.txt_provenance.setHtml("".join(html_parts))
 
     def _create_memory(self) -> None:
         dlg = _MemoryEditorDialog(self)
@@ -358,6 +463,7 @@ class PersonalMemoryView(QWidget):
                 tags=tags,
             )
             self.refresh_data()
+            notify(self, "已保存新的个人长期记忆")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "创建个人记忆失败", str(exc))
 
@@ -375,12 +481,17 @@ class PersonalMemoryView(QWidget):
                 content=dlg.inp_content.toPlainText().strip(),
                 reason=dlg.inp_reason.text().strip() or "桌面端用户纠正记忆",
             )
-            msg = f"已更新至修订版本 v{res.revision_number}。"
+            self.refresh_data()
             if res.impact and res.impact.impacted_knowledge:
                 titles = ", ".join(k["title"] for k in res.impact.impacted_knowledge[:5])
-                msg += f"\n\n系统检测到 {len(res.impact.impacted_knowledge)} 条相关既有知识，建议同步核查：\n{titles}"
-            QMessageBox.information(self, "记忆已更新", msg)
-            self.refresh_data()
+                QMessageBox.information(
+                    self,
+                    "记忆已更新（有关联知识待核查）",
+                    f"已更新至修订版本 v{res.revision_number}。\n\n"
+                    f"检测到 {len(res.impact.impacted_knowledge)} 条相关知识建议同步核查：\n{titles}",
+                )
+            else:
+                notify(self, f"记忆已更新至修订版本 v{res.revision_number}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "更新失败", str(exc))
 
@@ -390,8 +501,8 @@ class PersonalMemoryView(QWidget):
             return
         try:
             self._bridge.confirm_memory(mem.memory_id)
-            QMessageBox.information(self, "已确认升级", "该条记忆已由您显式确认为 A 级用户明确事实 (user_stated)。")
             self.refresh_data()
+            notify(self, "已显式确认为 A 级用户明确事实")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "确认失败", str(exc))
 
@@ -402,6 +513,7 @@ class PersonalMemoryView(QWidget):
         try:
             self._bridge.archive_memory(mem.memory_id, mode=MemoryExpirationStatus.ARCHIVED)
             self.refresh_data()
+            notify(self, "已归档该条个人记忆")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "归档失败", str(exc))
 
@@ -410,13 +522,13 @@ class PersonalMemoryView(QWidget):
         if mem is None:
             return
         if mem.current_revision <= 1:
-            QMessageBox.information(self, "无需回滚", "当前记忆仍处于初始版本 v1。")
+            notify(self, "当前记忆仍处于初始版本 v1，无需回滚", tone="info")
             return
         try:
             target = mem.current_revision - 1
             self._bridge.rollback_memory(mem.memory_id, target)
-            QMessageBox.information(self, "回滚成功", f"已恢复至历史版本 v{target} 的内容快照。")
             self.refresh_data()
+            notify(self, f"已回滚至历史版本 v{target}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "回滚失败", str(exc))
 
@@ -428,5 +540,6 @@ class PersonalMemoryView(QWidget):
         try:
             self._bridge.decide_approval(ap.id, decision=decision, note=f"桌面端用户点击 {decision}")
             self.refresh_data()
+            notify(self, "已批准执行该审批项" if decision == "approved" else "已拦截拒绝该审批项")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "审批处理失败", str(exc))

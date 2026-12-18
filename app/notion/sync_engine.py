@@ -92,6 +92,38 @@ def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_utc(raw: str) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_remote_edited_after_baseline(remote_edited: str, saved_baseline: str) -> bool:
+    """判断 Notion 远端编辑时间是否真正晚于上次本地同步基准。
+
+    Notion API 的 last_edited_time 常按分钟截断（如 ...:00.000Z）；
+    当历史同步基准记录了带微秒的本地时间且远端时间 <= 基准时，不误判为远端独立编辑。
+    """
+    if not remote_edited or not saved_baseline:
+        return False
+    if remote_edited == saved_baseline:
+        return False
+    remote_dt = _parse_iso_utc(remote_edited)
+    saved_dt = _parse_iso_utc(saved_baseline)
+    if remote_dt is not None and saved_dt is not None:
+        return remote_dt > saved_dt
+    return remote_edited != saved_baseline
+
+
 class NotionSyncEngine:
     """负责 Notion 六库初始化、增量幂等同步、冲突检测与失败重试恢复。"""
 
@@ -464,11 +496,11 @@ class NotionSyncEngine:
             if existing is not None and existing.remote_page_id:
                 remote_page = self._client.retrieve_page(existing.remote_page_id)
                 remote_edited = str(remote_page.get("last_edited_time") or "")
-                # 冲突检测：若远端编辑时间戳发生变化且未显式强制覆盖，则标 conflict 并保护本地权威数据
+                # 冲突检测：仅当远端编辑时间真正晚于上次同步基准且未显式强制覆盖时，标 conflict 并保护本地权威数据
                 if (
                     existing.remote_last_edited_time
                     and remote_edited
-                    and remote_edited != existing.remote_last_edited_time
+                    and _is_remote_edited_after_baseline(remote_edited, existing.remote_last_edited_time)
                     and not force_local_authoritative
                 ):
                     conflict_msg = (
@@ -934,7 +966,9 @@ class NotionSyncEngine:
                 mapping = self._get_mapping(et, internal_uuid)
                 if mapping is None:
                     continue
-                if mapping.remote_last_edited_time and remote_edited == mapping.remote_last_edited_time:
+                if mapping.remote_last_edited_time and not _is_remote_edited_after_baseline(
+                    remote_edited, mapping.remote_last_edited_time
+                ):
                     skipped += 1
                     continue
 

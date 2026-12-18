@@ -19,7 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.audit import AuditManager
 from app.core.config import AutomationConfig
-from app.core.job_manager import BackgroundJobManager, JobType
+from app.core.exceptions import ValidationError
+from app.core.job_manager import BackgroundJobManager, JobStatus, JobType
 from app.memory.reviews import ReviewService
 from app.security.credentials import CredentialManager
 from app.storage.database import DatabaseManager
@@ -58,6 +59,13 @@ class AutomationTickReport(BaseModel):
     skipped_rules: list[str] = Field(default_factory=list)
     failed_rules: dict[str, str] = Field(default_factory=dict)
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+SYNC_BACKUP_RULE_IDS: tuple[str, ...] = (
+    "rule-vault-sync",
+    "rule-notion-sync",
+    "rule-encrypted-backup",
+)
 
 
 class AutomationManager:
@@ -205,6 +213,64 @@ class AutomationManager:
 
         return self._db.write_transaction(_upd)
 
+    def update_rule_schedule(
+        self,
+        rule_id: str,
+        *,
+        enabled: bool | None = None,
+        interval_minutes: int | None = None,
+        actor: str = "user",
+    ) -> AutomationRuleRecord:
+        """持久化更新规则的启用状态与执行间隔（分钟）。"""
+        if interval_minutes is not None and (interval_minutes < 5 or interval_minutes > 10080):
+            raise ValidationError("自动化周期必须在 5 分钟至 7 天（10080 分钟）之间")
+        now = _utc_iso()
+
+        def _upd(conn: sqlite3.Connection) -> AutomationRuleRecord:
+            row = conn.execute("SELECT * FROM automation_rules WHERE rule_id = ?", (rule_id,)).fetchone()
+            if row is None:
+                raise ValidationError(f"未找到自动化规则: {rule_id}")
+            new_enabled = int(bool(enabled)) if enabled is not None else int(row["enabled"])
+            new_interval = int(interval_minutes) if interval_minutes is not None else int(row["interval_minutes"])
+            conn.execute(
+                """
+                UPDATE automation_rules
+                SET enabled = ?, interval_minutes = ?, updated_at = ?
+                WHERE rule_id = ?
+                """,
+                (new_enabled, new_interval, now, rule_id),
+            )
+            self._audit.record_in_tx(
+                conn,
+                actor=actor,
+                action="automation.update_schedule",
+                target_type="automation_rule",
+                target_id=rule_id,
+                details={"enabled": bool(new_enabled), "interval_minutes": new_interval},
+            )
+            refreshed = conn.execute("SELECT * FROM automation_rules WHERE rule_id = ?", (rule_id,)).fetchone()
+            assert refreshed is not None
+            return self._row_to_rule(refreshed)
+
+        return self._db.write_transaction(_upd)
+
+    def mark_rule_outcome(self, rule_id: str, status: str, error: str = "") -> None:
+        """供后台任务处理器在真正执行完成或失败时回写规则结果。"""
+        with self._db.read_connection() as conn:
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_rules'"
+            ).fetchone()
+            if tbl is None:
+                return
+        self._record_rule_outcome(rule_id, status, error)
+
+    def _has_active_job(self, job_type: JobType) -> bool:
+        recent = self._jobs.list_jobs(job_type=job_type, limit=15)
+        return any(
+            j.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRY_SCHEDULED)
+            for j in recent
+        )
+
     def _record_rule_outcome(self, rule_id: str, status: str, error: str = "") -> None:
         now = _utc_iso()
         self._db.write_transaction(
@@ -229,7 +295,13 @@ class AutomationManager:
         except ValueError:
             return True
 
-    def run_rule(self, rule: AutomationRuleRecord, *, actor: str = "automation") -> dict[str, Any]:
+    def run_rule(
+        self,
+        rule: AutomationRuleRecord,
+        *,
+        actor: str = "automation",
+        via_job_queue: bool = False,
+    ) -> dict[str, Any]:
         """执行单条低风险可逆自动化规则并记录状态。"""
         if rule.risk_level != "low" and self._config.protect_high_risk_operations:
             raise RuntimeError(f"安全护栏已拒绝自动执行高风险规则: {rule.rule_id}")
@@ -241,14 +313,31 @@ class AutomationManager:
                     actor=actor,
                 )
             elif rule.rule_type == "periodic_vault_sync":
-                back = self._vault.sync_from_vault(actor="obsidian_auto")
-                self._vault.refresh_knowledge_map()
-                self._vault.refresh_homepage()
-                res = back.model_dump()
+                if via_job_queue:
+                    if self._has_active_job(JobType.VAULT_SYNC):
+                        return {"status": "already_running"}
+                    job = self._jobs.submit_job(
+                        JobType.VAULT_SYNC,
+                        payload={"actor": actor},
+                        actor=actor,
+                    )
+                    res = {"job_id": job.id, "status": job.status.value}
+                else:
+                    back = self._vault.sync_from_vault(actor="obsidian_auto")
+                    exp = self._vault.sync_all_to_vault()
+                    res = {
+                        **back.model_dump(),
+                        "exported_knowledge": exp.exported_knowledge,
+                        "exported_memories": exp.exported_memories,
+                        "exported_projects": exp.exported_projects,
+                        "exported_people": exp.exported_people,
+                    }
             elif rule.rule_type == "periodic_notion_sync":
                 if not self._credentials.has_credential("notion"):
                     self._record_rule_outcome(rule.rule_id, "skipped_no_token", "未配置 Notion Token，已跳过")
                     return {"status": "skipped_no_token"}
+                if self._has_active_job(JobType.NOTION_SYNC):
+                    return {"status": "already_running"}
                 job = self._jobs.submit_job(
                     JobType.NOTION_SYNC,
                     payload={"full_sync": False, "actor": actor},
@@ -256,6 +345,8 @@ class AutomationManager:
                 )
                 res = {"job_id": job.id, "status": job.status.value}
             elif rule.rule_type == "periodic_backup":
+                if self._has_active_job(JobType.BACKUP):
+                    return {"status": "already_running"}
                 job = self._jobs.submit_job(
                     JobType.BACKUP,
                     payload={"verify_after_create": True, "actor": actor},
@@ -274,13 +365,14 @@ class AutomationManager:
             else:
                 res = {"status": "unknown_rule_type"}
 
-            self._record_rule_outcome(rule.rule_id, "ok", "")
+            status_label = "queued" if (via_job_queue and "job_id" in res) else "ok"
+            self._record_rule_outcome(rule.rule_id, status_label, "")
             self._audit.record(
                 actor=actor,
                 action="automation.rule_executed",
                 target_type="automation_rule",
                 target_id=rule.rule_id,
-                details={"rule_type": rule.rule_type},
+                details={"rule_type": rule.rule_type, "via_job_queue": via_job_queue},
             )
             return res
         except Exception as exc:  # noqa: BLE001
@@ -290,6 +382,115 @@ class AutomationManager:
                 extra={"rule_id": rule.rule_id, "error": str(exc)},
             )
             raise
+
+    def get_sync_backup_suite(self) -> dict[str, Any]:
+        """返回 Obsidian / Notion / D 盘加密备份三端自动同步套件的聚合状态。"""
+        rules_by_id = {r.rule_id: r for r in self.list_rules()}
+        job_map = {
+            "rule-vault-sync": JobType.VAULT_SYNC,
+            "rule-notion-sync": JobType.NOTION_SYNC,
+            "rule-encrypted-backup": JobType.BACKUP,
+        }
+        items: list[dict[str, Any]] = []
+        for rid in SYNC_BACKUP_RULE_IDS:
+            rule = rules_by_id.get(rid)
+            if rule is None:
+                continue
+            next_due: str | None = None
+            if rule.enabled:
+                if rule.last_run_at:
+                    try:
+                        next_due = (
+                            datetime.fromisoformat(rule.last_run_at) + timedelta(minutes=rule.interval_minutes)
+                        ).isoformat()
+                    except ValueError:
+                        next_due = None
+                else:
+                    next_due = _utc_iso()
+            jtype = job_map[rid]
+            cred_ready = True if rid != "rule-notion-sync" else self._credentials.has_credential("notion")
+            items.append(
+                {
+                    "rule_id": rule.rule_id,
+                    "name": rule.name,
+                    "rule_type": rule.rule_type,
+                    "enabled": rule.enabled,
+                    "interval_minutes": rule.interval_minutes,
+                    "last_run_at": rule.last_run_at,
+                    "next_due_at": next_due,
+                    "is_due": self._is_due(rule),
+                    "last_status": rule.last_status,
+                    "last_error": rule.last_error,
+                    "active_job_running": self._has_active_job(jtype),
+                    "credential_ready": cred_ready,
+                }
+            )
+        return {
+            "automation_enabled": self._config.enabled,
+            "any_enabled": any(i["enabled"] for i in items),
+            "items": items,
+        }
+
+    def run_sync_backup_suite(
+        self,
+        *,
+        include_obsidian: bool = True,
+        include_notion: bool = True,
+        include_backup: bool = True,
+        via_job_queue: bool = True,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        """一键按需执行或排队 Obsidian + Notion + D 盘加密备份。"""
+        rules_by_id = {r.rule_id: r for r in self.list_rules()}
+        selected: list[str] = []
+        if include_obsidian:
+            selected.append("rule-vault-sync")
+        if include_notion:
+            selected.append("rule-notion-sync")
+        if include_backup:
+            selected.append("rule-encrypted-backup")
+
+        results: dict[str, Any] = {}
+        errors: dict[str, str] = {}
+        for rid in selected:
+            rule = rules_by_id.get(rid)
+            if rule is None:
+                continue
+            try:
+                results[rid] = self.run_rule(rule, actor=actor, via_job_queue=via_job_queue)
+            except Exception as exc:  # noqa: BLE001
+                errors[rid] = str(exc)
+        return {"results": results, "errors": errors}
+
+    def poll_due_sync_and_backup(self, *, actor: str = "auto_scheduler") -> AutomationTickReport:
+        """供桌面端/后台低频定时器轮询：仅对三端同步备份中已启用且到期的规则提交异步后台任务。"""
+        if not self._config.enabled:
+            return AutomationTickReport(skipped_rules=list(SYNC_BACKUP_RULE_IDS))
+        rules_by_id = {r.rule_id: r for r in self.list_rules()}
+        executed: list[str] = []
+        skipped: list[str] = []
+        failed: dict[str, str] = {}
+        details: dict[str, Any] = {}
+        for rid in SYNC_BACKUP_RULE_IDS:
+            rule = rules_by_id.get(rid)
+            if rule is None or not self._is_due(rule):
+                skipped.append(rid)
+                continue
+            try:
+                res = self.run_rule(rule, actor=actor, via_job_queue=True)
+                details[rid] = res
+                if res.get("status") in ("already_running", "skipped_no_token"):
+                    skipped.append(rid)
+                else:
+                    executed.append(rid)
+            except Exception as exc:  # noqa: BLE001
+                failed[rid] = str(exc)
+        return AutomationTickReport(
+            executed_rules=executed,
+            skipped_rules=skipped,
+            failed_rules=failed,
+            details=details,
+        )
 
     def run_due_rules(self, *, force_all: bool = False, actor: str = "automation") -> AutomationTickReport:
         if not self._config.enabled and not force_all:

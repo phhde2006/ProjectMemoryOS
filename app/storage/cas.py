@@ -15,10 +15,10 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+CAS_URI_PREFIX = "cas://sha256/"
+
 from app.core.exceptions import IntegrityError, SourceNotFoundError, StorageError
 from app.storage.hashing import compute_bytes_sha256, compute_file_sha256, validate_sha256_hex
-
-CAS_URI_PREFIX = "cas://sha256/"
 
 
 @dataclass(frozen=True)

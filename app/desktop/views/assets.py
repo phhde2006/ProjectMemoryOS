@@ -1,13 +1,16 @@
-"""3. 资产库视图（Asset Library，规范第 14 节）。
+"""3. 资产库视图（Asset Library，方案 B1 · 温润笔记感）。
 
-支持：搜索、多维筛选（类型/验证状态/项目）、实时图片/SVG/文本预览、
-不可变版本历史、版本级验证证据录入与查看、关联资产、原始路径与使用说明。
+支持：
+- 顶部常用类型 Chip 快捷筛选（全部 / 图像 / SVG / 3D / 文档 PPT / 提示词与工作流 / 代码）并与 cmb_type 双向联动
+- 多维筛选（关键词 / 类型 / 验证状态）、16:10 实线高 DPI 预览
+- 不可变版本历史、版本级验证证据录入与查看、关联资产与只读原文件定位
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -35,10 +38,31 @@ from app.desktop.widgets import (
     ASSET_TYPE_LABELS,
     VALIDATION_STATUS_LABELS,
     AssetPreviewWidget,
+    Badge,
     configure_table,
     format_size,
+    notify,
     short_ts,
 )
+
+_QUICK_TYPE_CHIPS: tuple[tuple[str, AssetType | None], ...] = (
+    ("全部", None),
+    ("图像", AssetType.IMAGE),
+    ("SVG", AssetType.SVG),
+    ("3D 模型", AssetType.MODEL_3D),
+    ("PPT / 文档", AssetType.DOCUMENT),
+    ("工作流", AssetType.AGENT_WORKFLOW),
+    ("脚本", AssetType.SCRIPT),
+)
+
+_VAL_TONES: dict[str, str] = {
+    "verified": "success",
+    "partially_verified": "info",
+    "unverified": "warn",
+    "candidate": "warn",
+    "deprecated": "neutral",
+    "rejected": "danger",
+}
 
 
 class _RecordValidationDialog(QDialog):
@@ -86,24 +110,27 @@ class AssetsView(QWidget):
         self._bridge = bridge
         self._asset_ids: list[str] = []
         self._current_asset_id: str | None = None
+        self._syncing_type_filter = False
+        self._chip_buttons: list[tuple[AssetType | None, QPushButton]] = []
         self._setup_ui()
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(12)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(10)
 
-        # 顶部检索与多维筛选栏
+        # 1. 顶部检索与下拉筛选栏（保留 cmb_type 与 cmb_status 向后兼容测试）
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入中文或英文关键词（如：品牌海报、角色三视图、SVG）...")
+        self.search_input.setPlaceholderText("输入中文或英文关键词（如：海报、架构图、SVG、3D，回车筛选）…")
         self.search_input.returnPressed.connect(self.refresh_data)
 
         self.cmb_type = QComboBox()
         self.cmb_type.addItem("全部类型", None)
         for at in AssetType:
             self.cmb_type.addItem(ASSET_TYPE_LABELS.get(at.value, at.value), at)
-        self.cmb_type.currentIndexChanged.connect(self.refresh_data)
+        self.cmb_type.currentIndexChanged.connect(self._on_cmb_type_changed)
 
         self.cmb_status = QComboBox()
         self.cmb_status.addItem("全部状态", None)
@@ -111,68 +138,95 @@ class AssetsView(QWidget):
             self.cmb_status.addItem(VALIDATION_STATUS_LABELS.get(st.value, st.value), st)
         self.cmb_status.currentIndexChanged.connect(self.refresh_data)
 
-        btn_search = QPushButton("筛选")
-        btn_search.clicked.connect(self.refresh_data)
         btn_import = QPushButton("+ 导入本地资产")
         btn_import.setProperty("primary", True)
-        btn_import.clicked.connect(self._import_file_action)
+        btn_import.clicked.connect(self.open_import_dialog)
 
         bar.addWidget(self.search_input, 2)
         bar.addWidget(self.cmb_type)
         bar.addWidget(self.cmb_status)
-        bar.addWidget(btn_search)
         bar.addWidget(btn_import)
         root.addLayout(bar)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        # 2. 常用视觉与工具类型 Chip 快捷筛选条
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(6)
+        self._chip_group = QButtonGroup(self)
+        self._chip_group.setExclusive(True)
+        for idx, (label, atype) in enumerate(_QUICK_TYPE_CHIPS):
+            chip = QPushButton(label)
+            chip.setCheckable(True)
+            chip.setProperty("chip", True)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            if idx == 0:
+                chip.setChecked(True)
+            self._chip_group.addButton(chip, idx)
+            self._chip_buttons.append((atype, chip))
+            chip_row.addWidget(chip)
+        self._chip_group.idClicked.connect(self._on_chip_clicked)
 
-        # 左侧资产列表
-        left_wrap = QWidget()
-        left_layout = QVBoxLayout(left_wrap)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        chip_row.addStretch()
         self.lbl_count = QLabel("共 0 条资产")
         self.lbl_count.setObjectName("MutedText")
+        chip_row.addWidget(self.lbl_count)
+        root.addLayout(chip_row)
+
+        # 3. 左右分栏
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
         self.assets_table = QTableWidget()
         configure_table(self.assets_table, ["资产名称", "类型", "验证状态", "版本", "复用分"])
-        self.assets_table.setColumnWidth(0, 230)
-        self.assets_table.setColumnWidth(1, 88)
-        self.assets_table.setColumnWidth(2, 72)
+        self.assets_table.setColumnWidth(0, 196)
+        self.assets_table.setColumnWidth(1, 102)
+        self.assets_table.setColumnWidth(2, 86)
         self.assets_table.setColumnWidth(3, 46)
         self.assets_table.itemSelectionChanged.connect(self._on_select_asset)
-        left_layout.addWidget(self.lbl_count)
-        left_layout.addWidget(self.assets_table, 1)
-        splitter.addWidget(left_wrap)
+        splitter.addWidget(self.assets_table)
 
         # 右侧预览与详情面板
         right_card = QFrame()
         right_card.setObjectName("Card")
         r_layout = QVBoxLayout(right_card)
-        r_layout.setContentsMargins(14, 12, 14, 12)
+        r_layout.setContentsMargins(16, 14, 16, 14)
         r_layout.setSpacing(10)
-
-        header_row = QHBoxLayout()
-        self.lbl_asset_name = QLabel("请选择左侧资产查看详情")
-        self.lbl_asset_name.setObjectName("SectionTitle")
-        self.lbl_asset_name.setWordWrap(True)
-        self.btn_validate = QPushButton("录入验证证据")
-        self.btn_validate.setEnabled(False)
-        self.btn_validate.clicked.connect(self._record_validation_action)
-        header_row.addWidget(self.lbl_asset_name, 1)
-        header_row.addWidget(self.btn_validate)
-        r_layout.addLayout(header_row)
 
         self.preview = AssetPreviewWidget()
         r_layout.addWidget(self.preview)
+
+        header_row = QHBoxLayout()
+        header_row.setSpacing(8)
+        name_col = QVBoxLayout()
+        name_col.setContentsMargins(0, 0, 0, 0)
+        name_col.setSpacing(2)
+        self.lbl_asset_name = QLabel("请选择左侧资产查看详情")
+        self.lbl_asset_name.setObjectName("DetailTitle")
+        self.lbl_asset_name.setWordWrap(True)
+        self.lbl_asset_meta = QLabel("")
+        self.lbl_asset_meta.setObjectName("MutedText")
+        name_col.addWidget(self.lbl_asset_name)
+        name_col.addWidget(self.lbl_asset_meta)
+
+        self.badge_status = Badge("", "neutral", right_card)
+        self.badge_status.setVisible(False)
+        self.btn_validate = QPushButton("录入验证")
+        self.btn_validate.setEnabled(False)
+        self.btn_validate.clicked.connect(self._record_validation_action)
+
+        header_row.addLayout(name_col, 1)
+        header_row.addWidget(self.badge_status, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_row.addWidget(self.btn_validate)
+        r_layout.addLayout(header_row)
 
         self.detail_tabs = QTabWidget()
 
         # Tab 1: 概览、来源路径与使用说明
         overview_tab = QWidget()
         ov_layout = QVBoxLayout(overview_tab)
+        ov_layout.setContentsMargins(0, 4, 0, 0)
         self.txt_overview = QTextEdit()
         self.txt_overview.setReadOnly(True)
         ov_layout.addWidget(self.txt_overview)
-        self.detail_tabs.addTab(overview_tab, "概览与使用说明")
+        self.detail_tabs.addTab(overview_tab, "概览与说明")
 
         # Tab 2: 不可变版本历史
         self.versions_table = QTableWidget()
@@ -197,8 +251,54 @@ class AssetsView(QWidget):
 
         r_layout.addWidget(self.detail_tabs, 1)
         splitter.addWidget(right_card)
-        splitter.setSizes([540, 560])
+        splitter.setSizes([520, 580])
         root.addWidget(splitter, 1)
+
+    def _on_chip_clicked(self, idx: int) -> None:
+        if self._syncing_type_filter or not (0 <= idx < len(self._chip_buttons)):
+            return
+        target_type = self._chip_buttons[idx][0]
+        self._syncing_type_filter = True
+        try:
+            for i in range(self.cmb_type.count()):
+                if self.cmb_type.itemData(i) == target_type:
+                    self.cmb_type.setCurrentIndex(i)
+                    break
+        finally:
+            self._syncing_type_filter = False
+        self.refresh_data()
+
+    def _on_cmb_type_changed(self) -> None:
+        if self._syncing_type_filter:
+            return
+        selected = self.cmb_type.currentData()
+        self._syncing_type_filter = True
+        try:
+            matched = False
+            for atype, btn in self._chip_buttons:
+                if atype == selected:
+                    btn.setChecked(True)
+                    matched = True
+                    break
+            if not matched:
+                self._chip_group.setExclusive(False)
+                for _atype, btn in self._chip_buttons:
+                    btn.setChecked(False)
+                self._chip_group.setExclusive(True)
+        finally:
+            self._syncing_type_filter = False
+        self.refresh_data()
+
+    def open_import_dialog(self) -> None:
+        self._import_file_action()
+
+    def filter_unverified(self) -> None:
+        """一键切换至未验证资产视图（供仪表盘覆盖率条跳转）。"""
+        for i in range(self.cmb_status.count()):
+            if self.cmb_status.itemData(i) == ValidationStatus.UNVERIFIED:
+                self.cmb_status.setCurrentIndex(i)
+                return
+        self.refresh_data()
 
     def select_asset_by_id(self, asset_id: str) -> None:
         if asset_id in self._asset_ids:
@@ -215,7 +315,7 @@ class AssetsView(QWidget):
             limit=400,
         )
         self._asset_ids = [a.id for a in assets]
-        self.lbl_count.setText(f"共检索到 {len(assets)} 条资产")
+        self.lbl_count.setText(f"共 {len(assets)} 条资产")
         self.assets_table.setRowCount(len(assets))
         for r, a in enumerate(assets):
             self.assets_table.setItem(r, 0, QTableWidgetItem(a.name))
@@ -237,7 +337,9 @@ class AssetsView(QWidget):
         else:
             self._current_asset_id = None
             self.btn_validate.setEnabled(False)
+            self.badge_status.setVisible(False)
             self.lbl_asset_name.setText("未匹配到符合条件的资产")
+            self.lbl_asset_meta.setText("")
             self.preview.clear_preview()
             self.txt_overview.clear()
             self.versions_table.setRowCount(0)
@@ -262,16 +364,25 @@ class AssetsView(QWidget):
         self.btn_validate.setEnabled(True)
         self.lbl_asset_name.setText(a.name)
 
+        proj_name = bundle.project.name if bundle.project else "未归属项目"
+        type_lbl = ASSET_TYPE_LABELS.get(a.asset_type.value, a.asset_type.value)
+        val_lbl = VALIDATION_STATUS_LABELS.get(a.validation_status.value, a.validation_status.value)
+        self.lbl_asset_meta.setText(
+            f"{type_lbl} · v{a.current_version} · 复用分 {a.reusability_score:.0f} · 所属：{proj_name}"
+        )
+        self.badge_status.setText(val_lbl)
+        self.badge_status.set_tone(_VAL_TONES.get(a.validation_status.value, "neutral"))
+        self.badge_status.setVisible(True)
+
         text_excerpt = self._bridge.read_safe_text_preview(a)
         self.preview.show_asset(a.source_location, a.name, text_excerpt=text_excerpt)
 
-        proj_name = bundle.project.name if bundle.project else "未归属项目"
         tags_str = "、".join(t.tag for t in a.tags) if a.tags else "无"
         path_state = "文件在线可访问" if bundle.source_file_exists else "仅托管记录或原路径不可访问"
         overview_lines = [
             f"所属项目：{proj_name}",
-            f"资产类型：{ASSET_TYPE_LABELS.get(a.asset_type.value, a.asset_type.value)}  |  当前版本：v{a.current_version}",
-            f"验证状态：{VALIDATION_STATUS_LABELS.get(a.validation_status.value, a.validation_status.value)}  |  复用评分：{a.reusability_score:.1f}",
+            f"资产类型：{type_lbl}  |  当前版本：v{a.current_version}",
+            f"验证状态：{val_lbl}  |  复用评分：{a.reusability_score:.1f}",
             f"安全分级：{a.security_classification.value}  |  标签：{tags_str}",
             f"原始路径：{a.source_location or '—'}（{path_state}）",
             f"托管存储：{a.storage_location or '引用模式（原文件只读不动）'}",
@@ -286,6 +397,7 @@ class AssetsView(QWidget):
         self.txt_overview.setPlainText("\n".join(overview_lines))
 
         self.versions_table.setRowCount(len(bundle.versions))
+        self.detail_tabs.setTabText(1, f"版本 ({len(bundle.versions)})")
         for i, v in enumerate(bundle.versions):
             self.versions_table.setItem(i, 0, QTableWidgetItem(f"v{v.version_number}"))
             self.versions_table.setItem(i, 1, QTableWidgetItem(format_size(v.file_size)))
@@ -294,6 +406,7 @@ class AssetsView(QWidget):
             self.versions_table.setItem(i, 4, QTableWidgetItem(short_ts(v.created_at)))
 
         self.validations_table.setRowCount(len(bundle.validations))
+        self.detail_tabs.setTabText(2, f"验证 ({len(bundle.validations)})")
         for i, rec in enumerate(bundle.validations):
             self.validations_table.setItem(i, 0, QTableWidgetItem(rec.validation_type.value))
             self.validations_table.setItem(i, 1, QTableWidgetItem(rec.result.value))
@@ -302,6 +415,7 @@ class AssetsView(QWidget):
             self.validations_table.setItem(i, 4, QTableWidgetItem(short_ts(rec.created_at)))
 
         self.related_table.setRowCount(len(bundle.related_assets))
+        self.detail_tabs.setTabText(3, f"关联 ({len(bundle.related_assets)})")
         for i, rel in enumerate(bundle.related_assets):
             self.related_table.setItem(i, 0, QTableWidgetItem(rel.asset_name))
             self.related_table.setItem(
@@ -318,12 +432,13 @@ class AssetsView(QWidget):
             asset = self._bridge.import_asset_file(
                 file_path,
                 import_mode=ImportMode.REFERENCE,
-                description="通过 Windows 桌面端只读引用导入",
+                description="通过桌面端手动只读导入",
             )
-            QMessageBox.information(self, "导入成功", f"已只读索引资产：{asset.name}\n（原始文件保持原位未修改）")
             self.refresh_data()
+            self.select_asset_by_id(asset.id)
+            notify(self, f"已只读索引导入资产「{asset.name}」")
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "导入受阻", str(exc))
+            QMessageBox.critical(self, "导入资产失败", str(exc))
 
     def _record_validation_action(self) -> None:
         if not self._current_asset_id:
@@ -332,7 +447,7 @@ class AssetsView(QWidget):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            _, status = self._bridge.record_validation(
+            _rec, new_status = self._bridge.record_validation(
                 asset_id=self._current_asset_id,
                 validation_type=dlg.cmb_type.currentData(),
                 result=dlg.cmb_result.currentData(),
@@ -340,11 +455,12 @@ class AssetsView(QWidget):
                 environment=dlg.inp_env.text().strip(),
                 details=dlg.inp_details.toPlainText().strip(),
             )
-            QMessageBox.information(
+            cur_id = self._current_asset_id
+            self.refresh_data()
+            self.select_asset_by_id(cur_id)
+            notify(
                 self,
-                "验证记录已保存",
-                f"已绑定至当前最新版本，当前计算验证状态：{VALIDATION_STATUS_LABELS.get(status.value, status.value)}",
+                f"验证记录已保存（最新状态：{VALIDATION_STATUS_LABELS.get(new_status.value, new_status.value)}）",
             )
-            self._load_asset_detail(self._current_asset_id)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "录入验证失败", str(exc))
+            QMessageBox.critical(self, "保存验证记录失败", str(exc))

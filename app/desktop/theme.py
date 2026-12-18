@@ -104,33 +104,139 @@ QFrame#SidebarFooter {{
     border-top: 1px solid {p.border};
 }}
 
+QPushButton#OpsToggleBtn {{
+    background-color: transparent;
+    color: {p.text_tertiary};
+    border: none;
+    border-top: 1px solid {p.border};
+    border-radius: 0px;
+    padding: 8px 10px 4px 10px;
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#OpsToggleBtn:hover {{
+    color: {p.text_primary};
+    background-color: {p.nav_hover_bg};
+    border-radius: 6px;
+}}
+
 QListWidget#NavList {{
     background-color: transparent;
     border: none;
     outline: none;
-    padding: 4px 0;
+    padding: 2px 0;
 }}
 
 QListWidget#NavList::item {{
     color: {p.text_secondary};
-    padding: 8px 12px;
-    margin: 2px 0;
-    border-radius: {p.radius_nav}px;
-    border: 1px solid transparent;
-    font-size: 13px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background-color: transparent;
 }}
 
-QListWidget#NavList::item:hover {{
-    background-color: {p.nav_hover_bg};
+QLabel#GreetingTitle {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {p.text_primary};
+    background-color: transparent;
+}}
+
+QFrame#StatStrip {{
+    background-color: {p.bg_card};
+    border: 1px solid {p.border};
+    border-radius: {p.radius_control}px;
+}}
+
+QFrame#SegmentedBar {{
+    background-color: {p.bg_subtle};
+    border-radius: {p.radius_control}px;
+}}
+
+QPushButton[segmented="true"] {{
+    background-color: transparent;
+    color: {p.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 11px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton[segmented="true"]:hover {{
     color: {p.text_primary};
 }}
 
-QListWidget#NavList::item:selected {{
-    background-color: {p.nav_selected_bg};
-    color: {p.nav_selected_fg};
-    border: 1px solid {p.nav_selected_border};
-    border-bottom: 1px solid {p.nav_selected_border_bottom};
+QPushButton[segmented="true"]:checked {{
+    background-color: {p.bg_card};
+    color: {p.text_primary};
+    border: 1px solid {p.border};
     font-weight: 600;
+}}
+
+QPushButton[chip="true"] {{
+    background-color: {p.bg_card};
+    color: {p.text_secondary};
+    border: 1px solid {p.border};
+    border-radius: 13px;
+    padding: 3px 11px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+QPushButton[chip="true"]:hover {{
+    border-color: {p.border_strong};
+    color: {p.text_primary};
+}}
+
+QPushButton[chip="true"]:checked {{
+    background-color: {p.primary_soft};
+    color: {p.primary_ink};
+    border: 1px solid {p.primary_disabled};
+    font-weight: 600;
+}}
+
+QPushButton[linkBtn="true"] {{
+    background-color: transparent;
+    color: {p.primary};
+    border: none;
+    padding: 2px 6px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton[linkBtn="true"]:hover {{
+    color: {p.primary_hover};
+    text-decoration: underline;
+}}
+
+QFrame#AutoSyncRow {{
+    background-color: {p.bg_table_alt};
+    border: 1px solid {p.border};
+    border-radius: {p.radius_control}px;
+}}
+
+QFrame#ToastFrame {{
+    background-color: {p.tooltip_bg};
+    border: none;
+    border-radius: 9px;
+}}
+
+QLabel#ToastText {{
+    color: {p.tooltip_fg};
+    font-size: 12px;
+    font-weight: 500;
+    background-color: transparent;
+}}
+
+QProgressBar[tone="success"]::chunk {{
+    background-color: {p.success};
+    border-radius: 3px;
 }}
 
 /* 顶部工具栏 */

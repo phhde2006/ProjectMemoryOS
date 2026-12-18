@@ -426,9 +426,9 @@ class MemoryOSRuntime:
 
         def _handle_notion_sync(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
             if not self.credentials.has_credential("notion"):
-                raise NonRetryableJobError(
-                    "Blocked by external authorization: 尚未在 DPAPI 凭据库配置 notion 凭据，无法执行 Notion 云端同步"
-                )
+                msg = "Blocked by external authorization: 尚未在 DPAPI 凭据库配置 notion 凭据，无法执行 Notion 云端同步"
+                self.automation.mark_rule_outcome("rule-notion-sync", "skipped_no_token", msg)
+                raise NonRetryableJobError(msg)
             ctx.report_progress(0.15, "开始执行 Notion 六库云端镜像同步")
             try:
                 if payload.get("retry_failed_only"):
@@ -444,7 +444,14 @@ class MemoryOSRuntime:
                         actor=str(payload.get("actor", "job_worker")),
                     )
             except NotionAuthError as exc:
+                self.automation.mark_rule_outcome("rule-notion-sync", "error", str(exc))
                 raise NonRetryableJobError(str(exc)) from exc
+            except Exception as exc:
+                self.automation.mark_rule_outcome("rule-notion-sync", "error", str(exc))
+                raise
+            status_tag = "warn_conflict" if report.conflict_count > 0 else "ok"
+            err_note = f"存在 {report.conflict_count} 条冲突待裁决" if report.conflict_count > 0 else ""
+            self.automation.mark_rule_outcome("rule-notion-sync", status_tag, err_note)
             ctx.report_progress(
                 1.0,
                 f"Notion 同步完成：已同步 {report.synced_count}，跳过 {report.skipped_unchanged}，冲突 {report.conflict_count}",
@@ -453,16 +460,21 @@ class MemoryOSRuntime:
 
         def _handle_backup(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
             ctx.report_progress(0.2, "正在执行 SQLite 一致性在线热备与 3-2-1 加密归档")
-            rec = self.backups.create_backup(
-                target_dir=payload.get("target_dir"),
-                encrypt=payload.get("encrypt"),
-                include_cas=payload.get("include_cas"),
-                include_configs=payload.get("include_configs"),
-                secondary_dir=payload.get("secondary_dir"),
-                offsite_dir=payload.get("offsite_dir"),
-                verify_after_create=bool(payload.get("verify_after_create", True)),
-                actor=str(payload.get("actor", "job_worker")),
-            )
+            try:
+                rec = self.backups.create_backup(
+                    target_dir=payload.get("target_dir"),
+                    encrypt=payload.get("encrypt"),
+                    include_cas=payload.get("include_cas"),
+                    include_configs=payload.get("include_configs"),
+                    secondary_dir=payload.get("secondary_dir"),
+                    offsite_dir=payload.get("offsite_dir"),
+                    verify_after_create=bool(payload.get("verify_after_create", True)),
+                    actor=str(payload.get("actor", "job_worker")),
+                )
+            except Exception as exc:
+                self.automation.mark_rule_outcome("rule-encrypted-backup", "error", str(exc))
+                raise
+            self.automation.mark_rule_outcome("rule-encrypted-backup", "ok", "")
             ctx.report_progress(
                 1.0,
                 f"加密备份与完整性核验完成 ({rec.verification_status}): {Path(rec.backup_path).name}",
@@ -501,8 +513,13 @@ class MemoryOSRuntime:
 
         def _handle_vault_sync(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
             ctx.report_progress(0.3, "正在执行 SQLite <-> Obsidian Vault 双向同步")
-            imp = self.vault.sync_from_vault(actor=str(payload.get("actor", "obsidian_sync")))
-            exp = self.vault.sync_all_to_vault()
+            try:
+                imp = self.vault.sync_from_vault(actor=str(payload.get("actor", "obsidian_sync")))
+                exp = self.vault.sync_all_to_vault()
+            except Exception as exc:
+                self.automation.mark_rule_outcome("rule-vault-sync", "error", str(exc))
+                raise
+            self.automation.mark_rule_outcome("rule-vault-sync", "ok", "")
             ctx.report_progress(1.0, "Obsidian Vault 同步与主页刷新完成")
             return {
                 "imported_from_vault": imp.imported_from_vault,
@@ -510,6 +527,7 @@ class MemoryOSRuntime:
                 "exported_knowledge": exp.exported_knowledge,
                 "exported_memories": exp.exported_memories,
                 "exported_projects": exp.exported_projects,
+                "exported_people": exp.exported_people,
             }
 
         def _handle_periodic_review(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:

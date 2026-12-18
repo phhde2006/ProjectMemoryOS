@@ -251,3 +251,40 @@ def test_notion_conflict_detection_preserves_local_authority_and_retry_recovers(
     assert rec_report.synced_count == len(pending)
     assert rec_report.retry_queued_count == 0
     assert engine.list_mappings(sync_status="pending_retry") == []
+
+
+def test_notion_older_truncated_remote_timestamp_does_not_trigger_false_conflict(
+    runtime: MemoryOSRuntime,
+) -> None:
+    """回归验证：当历史基准写入本地微秒时间且晚于 Notion 整分钟截断时间时，不误报假性冲突。"""
+    runtime.credentials.set_credential("notion", "ntn_" "mock_valid_token_timefix01")
+    fake = _FakeNotionServer()
+    engine = _make_mock_engine(runtime, fake)
+
+    proj = runtime.projects.create_project(name="时间戳兼容测试项目", description="初版说明")
+    first = engine.sync_all(parent_page_id="root-page-001")
+    assert first.synced_count == 1
+
+    mapping = engine.list_mappings(entity_type=NotionEntityType.PROJECTS)[0]
+    remote_pid = mapping.remote_page_id
+    # 模拟远端返回整分钟截断时间（早于本地历史微秒基准）
+    fake.pages[remote_pid]["last_edited_time"] = "2026-12-16T09:46:00.000Z"
+    runtime.db.write_transaction(
+        lambda conn: conn.execute(
+            """
+            UPDATE notion_sync_mappings
+            SET remote_last_edited_time = '2026-12-16T09:48:47.972509+00:00',
+                local_fingerprint = '',
+                sync_status = 'conflict'
+            WHERE id = ?
+            """,
+            (mapping.id,),
+        )
+    )
+
+    rep = engine.sync_all(parent_page_id="root-page-001")
+    assert rep.conflict_count == 0
+    assert rep.synced_count == 1
+    refreshed = engine.list_mappings(entity_type=NotionEntityType.PROJECTS)[0]
+    assert refreshed.sync_status == "synced"
+    assert refreshed.last_error == ""

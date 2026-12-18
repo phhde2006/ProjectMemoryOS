@@ -98,6 +98,11 @@ class DashboardSnapshot(BaseModel):
     graph_edge_count: int = 0
     vault_status_text: str = ""
     inbox_pending_count: int = 0
+    people_count: int = 0
+    interaction_count: int = 0
+    notion_synced_count: int = 0
+    notion_conflict_count: int = 0
+    notion_configured: bool = False
 
 
 class AssetDetailBundle(BaseModel):
@@ -266,6 +271,9 @@ class DesktopServiceBridge:
         else:
             vault_text = f"待初始化（路径：{v_status.vault_dir}）"
 
+        people_stats = self._runtime.people.get_stats()
+        notion_by_st = notion_summary.get("by_status") or {}
+
         return DashboardSnapshot(
             project_count=len(projects),
             asset_count=len(assets),
@@ -289,6 +297,11 @@ class DesktopServiceBridge:
             graph_edge_count=graph_snap.health.total_edges,
             vault_status_text=vault_text,
             inbox_pending_count=len(v_status.inbox_pending_files),
+            people_count=int(people_stats.get("total_active", 0)),
+            interaction_count=int(people_stats.get("total_interactions", 0)),
+            notion_synced_count=int(notion_by_st.get("synced", 0)),
+            notion_conflict_count=int(notion_by_st.get("conflict", 0)),
+            notion_configured=bool(notion_summary.get("notion_credential_configured")),
         )
 
     # ------------------------------------------------------------------
@@ -1110,6 +1123,56 @@ class DesktopServiceBridge:
 
     def run_automation_tick(self, *, force_all: bool = False) -> dict[str, Any]:
         return self._runtime.automation.run_due_rules(force_all=force_all, actor=self.ACTOR).model_dump()
+
+    def get_auto_sync_suite(self) -> dict[str, Any]:
+        """获取 Obsidian + Notion + D 盘加密备份三端自动同步与灾备状态。"""
+        return self._runtime.automation.get_sync_backup_suite()
+
+    def update_auto_sync_rule(
+        self,
+        rule_id: str,
+        *,
+        enabled: bool | None = None,
+        interval_minutes: int | None = None,
+    ) -> AutomationRuleRecord:
+        return self._runtime.automation.update_rule_schedule(
+            rule_id,
+            enabled=enabled,
+            interval_minutes=interval_minutes,
+            actor="user",
+        )
+
+    def trigger_auto_sync_suite(
+        self,
+        *,
+        include_obsidian: bool = True,
+        include_notion: bool = True,
+        include_backup: bool = True,
+        via_job_queue: bool = True,
+    ) -> dict[str, Any]:
+        return self._runtime.automation.run_sync_backup_suite(
+            include_obsidian=include_obsidian,
+            include_notion=include_notion,
+            include_backup=include_backup,
+            via_job_queue=via_job_queue,
+            actor=self.ACTOR,
+        )
+
+    def poll_due_sync_and_backup(self) -> dict[str, Any]:
+        return self._runtime.automation.poll_due_sync_and_backup(actor="desktop_auto").model_dump()
+
+    def get_sidebar_badges(self) -> dict[str, Any]:
+        """返回侧栏待处理徽章与底部备份健康摘要。"""
+        approvals = len(self._runtime.memories.list_pending_approvals(status="pending", limit=200))
+        notion_sum = self._runtime.notion_sync.get_sync_summary()
+        notion_conflicts = int((notion_sum.get("by_status") or {}).get("conflict", 0))
+        bk = self.get_backup_overview(verify_latest=False)
+        return {
+            "memories": approvals,
+            "notion": notion_conflicts,
+            "last_backup_at": bk.last_backup_at,
+            "has_backup": bool(bk.restore_points),
+        }
 
     def switch_ai_model(self, provider: str, model: str) -> dict[str, Any]:
         return self._runtime.ai_gateway.switch_provider_model(provider, model, actor="user")
