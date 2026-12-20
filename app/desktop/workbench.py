@@ -33,6 +33,7 @@ CAPTIONS = {
     "archive_person": "改变名片归档状态",
     "archive_interaction": "改变互动归档状态",
     "run_suite": "运行勾选的同步与备份任务",
+    "set_backup_scope": "更改收件箱原稿的备份范围",
     "schedule": "调整自动运行范围或周期",
     "run_wiki": "允许本次将材料发送给外部 AI 整理，可能产生费用",
     "pull": "从 Notion 读取镜像变更",
@@ -40,6 +41,7 @@ CAPTIONS = {
     "resolve": "记录知识分歧裁决",
     "rollback_article": "恢复所选笔记版本",
     "export": "将无正文诊断摘要写入本机日志目录",
+    "resolve_vault": "确认本次 Obsidian 单条裁决，原有两份正文会保留在本机历史中",
     "resolve_mirror": "只裁决这一条 Notion 镜像，所选的一侧将覆盖另一侧对应字段",
     "retry": "重新提交此任务，可能再次使用外部服务",
     "validate_asset": "为选中的版本记录验证依据",
@@ -85,6 +87,7 @@ class Channel(QObject):
         self.heartbeat = None
         self.next_auto = time.monotonic() + 8
         self.closed = False
+        self.has_draft = False
         self.pending = 0
         self.generation = 0
         self.opened = False
@@ -114,6 +117,13 @@ class Channel(QObject):
             if content == "内容已隐藏":
                 return False
             detail = f"原文 · 第 {rec.current_revision} 版\n{content}\n\n来源 · {safe(rt, rec.source_id) or '没有附材料'}"
+        elif op == "set_backup_scope":
+            detail = (
+                "此后手动和定时加密备份都将包含 00-Inbox 及其子目录中的普通原稿，"
+                "也会复制到已配置的第二份和异地加密副本。"
+                if b.get("include_inbox")
+                else "后续备份不再默认收录原稿，已生成的恢复点保持不变。"
+            )
         elif op == "run_suite":
             detail = "、".join(
                 label
@@ -128,6 +138,26 @@ class Channel(QObject):
             detail = "此次会使用外部服务。归档后的推测仍需本人核对。\n" + str(
                 b.get("title") or b.get("inbox_id") or ""
             )
+        elif op == "resolve_vault":
+            from app.workbench.system import vault_comparison
+            from app.workbench.common import Context
+
+            ctx = Context(self.host.state, op, ids, {}, b)
+            preview = vault_comparison(ctx)
+            if (
+                not preview.get("can_" + b.get("resolution", ""))
+                or d.get("rev") != preview["rev"]
+                or b.get("comparison") != preview["comparison"]
+            ):
+                return False
+            action = (
+                "保留本机并更新这一份 Obsidian 笔记"
+                if b["resolution"] == "keep_local"
+                else "将 Obsidian 正文送交单条记忆审批"
+                if preview["needs_approval"]
+                else "采用 Obsidian 正文并保留本机修订历史"
+            )
+            detail = f"{preview['label']} · 本机第 {preview['local_revision']} 版\n{action}"
         elif op == "decide":
             detail = (
                 ("同意修改" if b.get("decision") == "approved" else "拒绝修改")
@@ -226,7 +256,11 @@ class Channel(QObject):
     def native(self, action):
         if self.closed:
             return
+        if action in ("dirty", "clean"):
+            self.has_draft = self.host.state.valid and action == "dirty"
+            return
         if action == "lock":
+            self.has_draft = False
             self.generation += 1
             self.pending = 0
             self.host.revoke()
@@ -373,6 +407,17 @@ class WorkbenchWindow(QMainWindow):
         self.classic.raise_()
 
     def closeEvent(self, event):
+        if self.pipe.has_draft and self.pipe.host.state.valid:
+            decision = QMessageBox.question(
+                self,
+                "草稿未保存",
+                "退出会丢弃尚未保存的改动。确定退出吗？",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if decision != QMessageBox.StandardButton.Discard:
+                event.ignore()
+                return
         if self.wts:
             import ctypes
 

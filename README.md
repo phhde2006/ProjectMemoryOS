@@ -26,15 +26,19 @@
 
 ## 主分支预览 · 白昼瓷釉星仪工坊
 
-源码版默认打开可轻拨的昼光星仪。点选项目查看读签，按 `Ctrl+K` 找一条记忆或一份标本，按 `Esc` 回到上一个工作面。工作台随仓库附带离线资源，日常启动无需 Node.js。
+源码版默认打开昼光星仪。右侧「最近工作」可以切换项目，看到上次进展和下一步，点「续写进展」直接补两行。按 `Ctrl+K` 搜索，`Esc` 退一层。日常使用无需 Node.js。
+
+- 「待核实」显示仍有效的 C/D 级记忆。「修改审批」只显示待处理的申请。关系罗盘上带数字的节点可展开组内所有名片。
+- 编辑项目只保存有改动的字段。笔记保存后退出编辑，在修订记录点选旧版即可对照。离开前会提醒未保存的草稿，锁定会话后不保留草稿。
+- Obsidian 与本机各自改过同一份记忆或知识正文时，前往「同步 → 镜像分歧」逐条对照。原稿备份在「同步 → 恢复点」单独开启，详见[备份与恢复](docs/RECOVERY_GUIDE.md)。
 
 [启动与构建说明](workbench/README.md) · [前端设计稿](docs/FRONTEND_CREATIVE_DESIGN_SPEC.md) · [实际操作清单](app/workbench/routes.py)
 
-> GitHub 上已有的 `v2.1.0` 安装包和便携包仍使用经典界面。下方源码安装脚本与首次运行会执行增量迁移 `008`–`011`。接入现有数据前请先确认有可恢复的近期加密备份。`--classic` 只切换界面，两个入口共用数据库。
+> GitHub 上已有的 `v2.1.0` 安装包和便携包仍使用经典界面。下方源码安装脚本与首次运行会执行增量迁移 `008`–`014`。接入现有数据前请先确认有可恢复的近期加密备份。`--classic` 只切换界面，两个入口共用数据库。
 
 ## 核心特性
 
-- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`011` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
+- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`014` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
 - **跨 AI 统一记忆与资产中枢**：内置 **FastMCP 2.0（39 个标准化工具，4 级显式权限，零破坏性删除工具）** 与 **FastAPI `/api/v1` 本机回环接口**，实现多 AI 跨对话精准召回与受控沉淀。
 - **经典桌面端「暖灰纸感工作站」（Phase B1 · 15 视图）**：基于 `PySide6-Essentials` 打造的清爽低噪中文工作台——5 组线性 SVG 图标导航（含运维组折叠与实时角标）、4px 语义色边卡片与时间线、非侵入式 Toast 轻提示、交互式矢量知识图谱与高 DPI 资产预览。
 - **三端自动同步与灾备组件**：总览仪表盘内置统一守护面板，支持 **Obsidian Vault 双向同步 / Notion 六库云端镜像 / D 盘 AES-256-GCM 加密备份** 的独立开关、持久化周期、防重入后台排队、60 秒低频巡检与一键全同步。
@@ -96,7 +100,7 @@ Get-Content .\SHA256SUMS.txt
 git clone https://github.com/phhde2006/ProjectMemoryOS.git
 cd ProjectMemoryOS
 
-# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–011 迁移与自检
+# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–014 迁移与自检
 #    国内网络推荐附加 -UseTsinghuaMirror
 .\scripts\install.ps1 -UseTsinghuaMirror -IncludeDev
 
@@ -156,7 +160,7 @@ flowchart TB
     end
 
     subgraph L2["L2 权威混合存储与灾备层"]
-        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–011）"]
+        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–014）"]
         CAS["SHA-256 不可变对象存储（CAS）"]
         VAULT["Obsidian 9 目录 Vault 双向同步"]
         BKP["AES-256-GCM 密钥分离 3-2-1 加密备份（默认 D 盘）"]
@@ -262,7 +266,7 @@ data/vault/
 ProjectMemoryOS/
 ├── app/                # 核心应用包（v2.1.0）
 │   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、诊断、项目管理、资产/版本、审计、任务队列与容器
-│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–011）、SHA-256 CAS
+│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–014）、SHA-256 CAS
 │   ├── retrieval/      # FTS5 + 中文双字词元联合检索引擎
 │   ├── discovery/      # 受控目录扫描、Watchdog 实时监控、排除规则与视觉策展器
 │   ├── ingestion/      # 多源文档/网页/聊天/历史项目只读解析
@@ -283,10 +287,10 @@ ProjectMemoryOS/
 │   ├── workbench/      # 工作台私有接口、预览、授权与事件
 │   └── cli.py          # 统一命令入口（pmos + pmos-init/doctor/api/mcp/desktop/search/backup）
 ├── config/             # 脱敏默认 YAML 配置与 MCP 客户端模板
-├── migrations/         # 非破坏性 SQL 迁移脚本（001–011，SHA-256 防篡改）
+├── migrations/         # 非破坏性 SQL 迁移脚本（001–014，SHA-256 防篡改）
 ├── packaging/          # Windows 打包入口、PyInstaller 多入口 spec 与 Inno Setup 6 安装向导脚本
 ├── scripts/            # install.ps1 / start.ps1 / build_release.ps1 / doctor.py 等运维与打包脚本
-├── tests/              # 24 个自动化测试模块（94 项用例）
+├── tests/              # 27 个测试模块，覆盖迁移、计费、双向同步、备份和工作台
 ├── workbench/          # React、TypeScript 源码、锁文件、资源构建与离屏验收
 ├── docs/               # 架构、迁移、API、MCP、部署、使用、灾备与外部接入全套指南
 ├── CHANGELOG.md        # 完整版本变更日志（与 docs/CHANGELOG.md 同步）

@@ -1,4 +1,4 @@
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, useEffect, useRef, useLayoutEffect, type ReactNode } from "react";
 import {
   ArrowLeft,
   ChevronRight,
@@ -10,7 +10,7 @@ import {
   Inbox,
   X,
 } from "lucide-react";
-import { desk, useDesk, native, jump, type Row } from "./bridge";
+import { desk, useDesk, native, jump, protect, markDraft, requestNumber, say, type Row } from "./bridge";
 export const kindNames = {
   project: "项目",
   memory: "记忆",
@@ -51,7 +51,7 @@ export const statuses = {
   expired: "已过期",
   revoked: "已撤回",
 };
-export const grades = { A: "我确认过", B: "有出处", C: "AI 推测", D: "待确认" };
+export const grades = { A: "我确认过", B: "有出处", C: "AI 推测", D: "待核实" };
 export const mirrors = { ...statuses, pending: "等待写入笔记" };
 export const facets = {
   image: "图像",
@@ -95,11 +95,24 @@ export function Head({ title, kicker, children }: { title: string; kicker: strin
     </div>
   );
 }
+export function useDiameter(ref: { current: HTMLDivElement | null }) {
+  const [width, set] = useState(480);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const resize = () => set(el.clientWidth);
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref]);
+  return width;
+}
 export function Tabs({ items, value, set }) {
   return (
     <div className="tabs">
       {Object.entries(items).map(([k, v]) => (
-        <button key={k} aria-pressed={k === value} onClick={() => set(k)}>
+        <button key={k} aria-pressed={k === value} onClick={() => k !== value && protect(() => set(k))}>
           {String(v)}
         </button>
       ))}
@@ -187,11 +200,15 @@ export function Detail({
     <div
       className="veil"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) close();
+        if (e.target === e.currentTarget) protect(close, e.currentTarget);
       }}
     >
       <aside role="dialog" aria-modal="true" className={"drawer " + (wide ? "wide" : "")}>
-        <button aria-label="合上" className="small key x" onClick={close}>
+        <button
+          aria-label="合上"
+          className="small key x"
+          onClick={(e) => protect(close, e.currentTarget.closest(".drawer"))}
+        >
           <X size={17} />
         </button>
         {children}
@@ -208,42 +225,130 @@ export function Add({ children, onClick }) {
   );
 }
 export type Field = [string, string, (string | Record<string, string>)?, boolean?];
+function masked(initial: Row, k: string) {
+  const v = initial[k];
+  return (
+    initial.protected_fields?.includes(k) ||
+    [v]
+      .flat()
+      .some(
+        (s) =>
+          typeof s === "string" &&
+          (s === "内容已隐藏" || (!initial.protected_fields && s.includes("本地文件"))),
+      )
+  );
+}
+function inputValue(raw: string, kind?: Field[2]) {
+  const val = raw.trim();
+  if (kind === "number") return val ? Number(val) : undefined;
+  if (kind === "tags")
+    return val
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  return val;
+}
+function initialText(initial: Row, k: string, t: Field[2]) {
+  const v = initial[k] ?? (typeof t === "object" ? Object.keys(t)[0] : "");
+  return Array.isArray(v) ? v.join("，") : String(v ?? "");
+}
+
 export function Form({
   fields,
   initial = {},
   onSave,
+  afterSave,
   submit = "保存",
   cancel,
+  edit = false,
+  fullPayload = false,
 }: {
   fields: Field[];
   initial?: Row;
-  onSave: (r: Row) => void;
+  onSave: (r: Row, requestId: string) => Promise<any>;
+  afterSave?: (r: Row) => void;
   submit?: string;
   cancel?: () => void;
+  edit?: boolean;
+  fullPayload?: boolean;
 }) {
   const busy = useDesk((s) => s.busy);
+  const ref = useRef<HTMLFormElement>(null);
+  const sending = useRef(false);
+  const receipt = useRef<{ fields: string; id: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [canSave, enable] = useState(false);
+  const [completed, done] = useState(false);
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    return () => markDraft(node);
+  }, []);
+
+  function values(node: HTMLFormElement) {
+    const form = new FormData(node),
+      all: Row = {},
+      delta: Row = {};
+    for (const [k, , t] of fields) {
+      if (!form.has(k) || masked(initial, k)) continue;
+      const raw = String(form.get(k) ?? "");
+      const v = inputValue(raw, t);
+      if (v === undefined || (!raw.trim() && !(k in initial))) continue;
+      all[k] = v;
+      if (JSON.stringify(v) !== JSON.stringify(inputValue(initialText(initial, k, t), t))) delta[k] = v;
+    }
+    return { all, delta, changed: Object.keys(delta).some((k) => k !== "reason") };
+  }
+  function reset(node: HTMLFormElement) {
+    receipt.current = null;
+    node.reset();
+    setDirty(false);
+    enable(false);
+    markDraft(node);
+  }
+  function watch(node: HTMLFormElement) {
+    const { changed } = values(node);
+    // Keep even a temporarily cleared required field protected until the editor is closed.
+    const modified = fields.some(([k, , t]) => {
+      const el = node.elements.namedItem(k) as HTMLInputElement | null;
+      return el && !masked(initial, k) && el.value !== initialText(initial, k, t);
+    });
+    done(false);
+    enable(changed);
+    setDirty(modified);
+    markDraft(node, modified ? () => reset(node) : undefined);
+  }
   return (
     <form
+      ref={ref}
       className="form"
-      onSubmit={(e) => {
+      aria-busy={saving}
+      onChange={(e) => watch(e.currentTarget)}
+      onSubmit={async (e) => {
         e.preventDefault();
-        const fd = new FormData(e.currentTarget),
-          b: Row = {};
-        for (const [k, , t] of fields) {
-          const val = String(fd.get(k) ?? "").trim();
-          if (!val && !(k in initial)) continue;
-          if (val === "内容已隐藏" && initial[k] === val) continue;
-          b[k] =
-            t === "number"
-              ? Number(val)
-              : t === "tags"
-                ? val
-                    .split(/[,，\n]/)
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                : val;
+        const node = e.currentTarget;
+        if (sending.current || desk().busy || completed) return;
+        const { all, delta, changed } = values(node);
+        if (edit && !changed) return say("还没有修改内容");
+        sending.current = true;
+        setSaving(true);
+        try {
+          const body = edit && !fullPayload ? delta : all;
+          // A lost reply must not turn a retry of an unchanged draft into a second note.
+          const signature = JSON.stringify(body);
+          if (receipt.current?.fields !== signature)
+            receipt.current = { fields: signature, id: requestNumber() };
+          const result = await onSave(body, receipt.current.id);
+          if (!result || desk().locked) return;
+          reset(node);
+          done(true);
+          afterSave?.(result);
+        } catch (err) {
+          say((err as Error).message || "保存未完成，草稿已保留");
+        } finally {
+          sending.current = false;
+          setSaving(false);
         }
-        onSave(b);
       }}
     >
       {fields.map(([k, label, t, req], i) => {
@@ -251,14 +356,14 @@ export function Form({
           name: k,
           required: !!req,
           autoFocus: !i,
-          defaultValue: initial[k] ?? (typeof t === "object" ? Object.keys(t)[0] : ""),
+          defaultValue: initialText(initial, k, t),
           autoComplete: "off",
-          disabled: initial[k] === "内容已隐藏",
+          disabled: !!masked(initial, k) || saving,
         };
         return (
           <label key={k}>
             {label}
-            {req && <em> · 必填</em>}
+            {masked(initial, k) ? <small> · 受保护，保留原文</small> : req && <em> · 必填</em>}
             {typeof t === "object" ? (
               <select {...props}>
                 {Object.entries(t).map(([v, title]) => (
@@ -280,13 +385,23 @@ export function Form({
         );
       })}
       <div className="actions">
+        {dirty && <small className="ink-draft">草稿未保存</small>}
         {cancel && (
-          <button type="button" className="key" onClick={cancel}>
+          <button
+            type="button"
+            className="key"
+            disabled={saving}
+            onClick={() => protect(cancel, ref.current)}
+          >
             取消
           </button>
         )}
-        <button className="key blue" disabled={busy}>
-          {submit}
+        <button
+          type="submit"
+          className="key blue"
+          disabled={busy || saving || completed || (edit && !canSave)}
+        >
+          {saving ? "正在保存…" : completed ? "已保存" : submit}
           <CornerDownLeft size={15} />
         </button>
       </div>
@@ -300,6 +415,7 @@ export function InlineEdit({
   label = "编辑",
   submit,
   revision,
+  fullPayload = false,
 }: {
   fields: Field[];
   initial: Row;
@@ -307,6 +423,7 @@ export function InlineEdit({
   label?: string;
   submit?: string;
   revision?: number;
+  fullPayload?: boolean;
 }) {
   const [draft, edit] = useState<Row>();
   return draft ? (
@@ -315,9 +432,10 @@ export function InlineEdit({
       fields={fields}
       cancel={() => edit(undefined)}
       submit={submit}
-      onSave={async (b) => {
-        if (await onSave(b, draft.rev)) edit(undefined);
-      }}
+      edit
+      fullPayload={fullPayload}
+      onSave={(b) => onSave(b, draft.rev)}
+      afterSave={() => edit(undefined)}
     />
   ) : (
     <button className="key" onClick={() => edit({ initial, rev: revision })}>

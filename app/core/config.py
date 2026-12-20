@@ -108,6 +108,7 @@ class BackupConfig(BaseModel):
     encrypt_backups: bool = True
     include_cas_assets: bool = True
     include_configs: bool = True
+    include_inbox: bool = False
     retention_count: int = Field(default=20, ge=1, le=500)
 
 

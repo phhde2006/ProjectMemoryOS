@@ -30,6 +30,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.backup.crypto import BackupCryptoManager
+from app.backup.inbox import INBOX_PREFIX, check_name, collect, restore_inbox
 from app.core.audit import AuditManager
 from app.core.config import AppConfig
 from app.core.exceptions import (
@@ -57,6 +58,9 @@ class BackupRecord(BaseModel):
     archive_sha256: str = ""
     db_sha256: str = ""
     file_count: int = 0
+    includes_inbox: bool = False
+    inbox_file_count: int = 0
+    inbox_skipped_count: int = 0
     total_size_bytes: int = 0
     verification_status: str = "pending"
     verification_details: str = ""
@@ -76,6 +80,7 @@ class BackupVerificationReport(BaseModel):
     archive_sha256: str = ""
     db_integrity: str = ""
     files_verified: int = 0
+    verified_inbox_files: int = 0
     errors: list[str] = Field(default_factory=list)
 
 
@@ -87,6 +92,7 @@ class RestoreReport(BaseModel):
     target_config_dir: str | None = None
     restored_db_path: str
     restored_cas_files: int = 0
+    restored_inbox_files: int = 0
     restored_config_files: int = 0
     db_integrity: str = ""
     verification: BackupVerificationReport
@@ -108,9 +114,12 @@ def _check_sqlite_integrity(db_path: Path) -> str:
 def _safe_extract_tar(tar: tarfile.TarFile, dest: Path) -> None:
     """防止路径穿越攻击的安全解压。"""
     resolved_dest = dest.resolve()
+    seen = set()
     for member in tar.getmembers():
-        if member.isdev() or member.issym() or member.islnk():
-            raise IntegrityError(f"备份归档包含非法链接或设备节点: {member.name}")
+        key = check_name(member.name).casefold()
+        if key in seen or not member.isfile():
+            raise IntegrityError("归档包含重复文件、链接或设备节点")
+        seen.add(key)
         target = (resolved_dest / member.name).resolve()
         try:
             target.relative_to(resolved_dest)
@@ -224,6 +233,11 @@ class BackupManager:
     # ------------------------------------------------------------------
     # 创建 3-2-1 备份归档
     # ------------------------------------------------------------------
+    @property
+    def include_inbox(self) -> bool:
+        row = self._db.query_one("SELECT include_inbox FROM backup_preferences WHERE id=1")
+        return bool(row[0]) if row is not None else self._config.settings.backup.include_inbox
+
     def create_backup(
         self,
         *,
@@ -231,6 +245,7 @@ class BackupManager:
         encrypt: bool | None = None,
         include_cas: bool | None = None,
         include_configs: bool | None = None,
+        include_inbox: bool | None = None,
         secondary_dir: Path | str | None = None,
         offsite_dir: Path | str | None = None,
         key_bytes: bytes | None = None,
@@ -241,6 +256,19 @@ class BackupManager:
         use_encrypt = bcfg.encrypt_backups if encrypt is None else bool(encrypt)
         do_cas = bcfg.include_cas_assets if include_cas is None else bool(include_cas)
         do_cfg = bcfg.include_configs if include_configs is None else bool(include_configs)
+        do_inbox = self.include_inbox if include_inbox is None else include_inbox
+        if not isinstance(do_inbox, bool) or (do_inbox and not use_encrypt):
+            raise SecurityPolicyError("收件箱原稿仅可写入加密备份")
+        inbox_root = self._config.vault_dir / "00-Inbox"
+        if do_inbox:
+            for location in (
+                target_dir or self._config.backups_dir,
+                secondary_dir or bcfg.secondary_backup_dir,
+                offsite_dir or bcfg.offsite_encrypted_dir,
+                tempfile.gettempdir(),
+            ):
+                if location and Path(location).expanduser().resolve().is_relative_to(inbox_root.resolve()):
+                    raise SecurityPolicyError("备份或临时目录不能位于收件箱内")
 
         primary_dir = (
             self._validate_and_prepare_backup_dir(target_dir)
@@ -322,11 +350,16 @@ class BackupManager:
                             }
                         )
 
+                originals, skipped = collect(inbox_root, stage_dir, chunk_size) if do_inbox else ([], 0)
+                manifest_files.extend(originals)
                 mig_rows = self._db.query_all(
                     "SELECT version FROM schema_migrations ORDER BY version ASC"
                 )
                 manifest_obj = {
-                    "schema_version": "1.0",
+                    "schema_version": "1.1",
+                    "includes_inbox": do_inbox,
+                    "inbox_file_count": len(originals),
+                    "inbox_skipped_count": skipped,
                     "backup_id": backup_id,
                     "created_at": created_at,
                     "app_name": self._config.settings.app_name,
@@ -380,6 +413,10 @@ class BackupManager:
                 sidecar_manifest = primary_dir / f"pmos_backup_{stamp}.manifest.json"
                 sidecar_data = {
                     **manifest_obj,
+                    # 原稿的文件名、摘要和大小只保留在密文内。
+                    "files": [
+                        f for f in manifest_obj["files"] if not f["arcname"].startswith(INBOX_PREFIX)
+                    ],
                     "archive_filename": final_primary.name,
                     "archive_sha256": archive_sha256,
                     "archive_size_bytes": archive_size,
@@ -443,10 +480,13 @@ class BackupManager:
                 archive_sha256=archive_sha256,
                 db_sha256=db_sha256,
                 file_count=len(manifest_files),
+                includes_inbox=do_inbox,
+                inbox_file_count=len(originals),
+                inbox_skipped_count=skipped,
                 total_size_bytes=archive_size,
                 verification_status=verification_status,
                 verification_details=verification_details,
-                status="completed",
+                status="failed" if verification_status == "failed" else "completed",
                 error_message="",
                 created_at=created_at,
                 verified_at=verified_at,
@@ -496,6 +536,7 @@ class BackupManager:
         key_fp = ""
         db_integrity = ""
         files_verified = 0
+        inbox_verified = 0
 
         try:
             with tempfile.TemporaryDirectory(prefix="pmos_bak_verify_") as tmp_dir_str:
@@ -516,17 +557,40 @@ class BackupManager:
                     raise IntegrityError("备份归档缺少 manifest.json 清单")
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-                for item in manifest.get("files", []):
+                items = manifest["files"]
+                inventory = {
+                    p.relative_to(extract_dir).as_posix() for p in extract_dir.rglob("*") if p.is_file()
+                }
+                names = {check_name(item["arcname"]) for item in items}
+                if (
+                    len(names) != len(items)
+                    or manifest["file_count"] != len(items)
+                    or inventory != names | {"manifest.json"}
+                    or "manifest.json" in names
+                ):
+                    raise IntegrityError("备份清单与实际归档文件不一致")
+                inbox_count = sum(name.startswith(INBOX_PREFIX) for name in names)
+                if (
+                    manifest.get("inbox_file_count", 0) != inbox_count
+                    or (inbox_count and not manifest.get("includes_inbox"))
+                    or (manifest.get("includes_inbox") and not is_encrypted)
+                ):
+                    raise IntegrityError("收件箱原稿数量或加密状态异常")
+                for item in items:
                     arcname = item["arcname"]
                     expected_hash = item["sha256"]
                     extracted_file = extract_dir / arcname
                     if not extracted_file.is_file():
                         errors.append(f"清单文件缺失: {arcname}")
                         continue
-                    actual_hash, _ = compute_file_sha256(extracted_file, chunk_size=chunk_size)
-                    if actual_hash != expected_hash:
-                        errors.append(f"文件哈希不匹配: {arcname}")
+                    actual_hash, actual_size = compute_file_sha256(extracted_file, chunk_size=chunk_size)
+                    is_original = arcname.startswith(INBOX_PREFIX)
+                    if actual_hash != expected_hash or item["size_bytes"] != actual_size:
+                        errors.append(
+                            "收件箱原稿校验失败" if is_original else f"文件哈希或大小不匹配: {arcname}"
+                        )
                         continue
+                    inbox_verified += int(is_original)
                     files_verified += 1
 
                 extracted_db = extract_dir / "database" / "project_memory_os.db"
@@ -548,6 +612,7 @@ class BackupManager:
             archive_sha256=archive_sha256,
             db_integrity=db_integrity,
             files_verified=files_verified,
+            verified_inbox_files=inbox_verified,
             errors=errors,
         )
 
@@ -621,6 +686,12 @@ class BackupManager:
             with tarfile.open(tar_path, "r:gz") as tar:
                 _safe_extract_tar(tar, extract_dir)
 
+            if compute_file_sha256(target_archive)[0] != verification.archive_sha256:
+                raise IntegrityError("校验后的归档发生了变化，请重新选择")
+            restored_inbox = restore_inbox(
+                extract_dir, dest_data, self._config.vault_dir, verification.verified_inbox_files
+            )
+
             # 2. 还原数据库快照
             src_db = extract_dir / "database" / "project_memory_os.db"
             dest_db.parent.mkdir(parents=True, exist_ok=True)
@@ -668,6 +739,7 @@ class BackupManager:
             details={
                 "target_data_dir": str(dest_data),
                 "restored_cas_files": restored_cas,
+                "restored_inbox_files": restored_inbox,
                 "restored_config_files": restored_cfg,
                 "db_integrity": final_integrity,
             },
@@ -678,6 +750,7 @@ class BackupManager:
             target_config_dir=str(dest_cfg) if dest_cfg else None,
             restored_db_path=str(dest_db),
             restored_cas_files=restored_cas,
+            restored_inbox_files=restored_inbox,
             restored_config_files=restored_cfg,
             db_integrity=final_integrity,
             verification=verification,
@@ -723,9 +796,9 @@ class BackupManager:
                     id, backup_type, backup_path, manifest_path, secondary_path, offsite_path,
                     encrypted, key_fingerprint, archive_sha256, db_sha256, file_count,
                     total_size_bytes, verification_status, verification_details, status,
-                    error_message, created_at, verified_at
+                    error_message, created_at, verified_at, includes_inbox, inbox_file_count, inbox_skipped_count
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec.id,
@@ -746,6 +819,9 @@ class BackupManager:
                     rec.error_message[:500],
                     rec.created_at,
                     rec.verified_at,
+                    int(rec.includes_inbox),
+                    rec.inbox_file_count,
+                    rec.inbox_skipped_count,
                 ),
             )
             self._audit.record_in_tx(
@@ -779,6 +855,9 @@ class BackupManager:
             archive_sha256=row["archive_sha256"],
             db_sha256=row["db_sha256"],
             file_count=int(row["file_count"]),
+            includes_inbox=bool(row["includes_inbox"]),
+            inbox_file_count=int(row["inbox_file_count"]),
+            inbox_skipped_count=int(row["inbox_skipped_count"]),
             total_size_bytes=int(row["total_size_bytes"]),
             verification_status=row["verification_status"],
             verification_details=row["verification_details"],

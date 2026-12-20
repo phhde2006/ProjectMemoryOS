@@ -17,7 +17,7 @@ import {
   ArrowUpRight,
   X,
 } from "lucide-react";
-import { desk, useDesk, useDelay, db, connect, call, native, jump, open, lock } from "./bridge";
+import { desk, useDesk, useDelay, db, connect, call, native, jump, open, lock, protect } from "./bridge";
 import { Home, Star } from "./home";
 import { Memories, Projects, People, Compose } from "./records";
 import { Atlas } from "./atlas";
@@ -52,7 +52,10 @@ const nav: [string, string, any][] = [
 function Dial({ quick }) {
   const [s, set] = useState(""),
     [idx, pick] = useState(0);
-  const text = useDelay(s);
+  const delayed = useDelay(s);
+  const [enter, queue] = useState<string | null>(null);
+  const term = s.trim();
+  const text = enter ?? delayed;
   const res = useQuery({
     queryKey: ["find", text],
     queryFn: () => call("find", { body: { text } }),
@@ -72,10 +75,19 @@ function Dial({ quick }) {
   const picks = quick
     ? actions
     : [...actions, ...nav.map(([k, label]) => ({ label, hint: "打开", do: () => desk().go(k) }))];
-  const results = [
-    ...(res.data || []).map((h) => ({ label: h.label, hint: kindNames[h.kind], do: () => jump(h) })),
-    ...picks.filter((p) => p.label.includes(text)),
-  ];
+  const waiting = term !== text || (!!term && res.isFetching);
+  const results =
+    waiting || (term && res.isError)
+      ? []
+      : [
+          ...(res.data || []).map((h) => ({ label: h.label, hint: kindNames[h.kind], do: () => jump(h) })),
+          ...picks.filter((p) => p.label.includes(text)),
+        ];
+  useEffect(() => {
+    if (enter === null || enter !== term || waiting) return;
+    queue(null);
+    if (!res.isError) results[idx]?.do();
+  }, [enter, term, waiting, res.dataUpdatedAt, res.isError, idx]);
   return (
     <div
       className="veil centered"
@@ -91,12 +103,20 @@ function Dial({ quick }) {
             placeholder={quick ? "要记点什么？" : "找项目、记忆、标本，或输入命令"}
             value={s}
             onChange={(e) => {
+              queue(null);
               set(e.target.value);
               pick(0);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === "Enter") results[idx]?.do();
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (e.repeat || enter !== null) return;
+                const query = e.currentTarget.value.trim();
+                if (query !== text || waiting) queue(query);
+                else results[idx]?.do();
+                return;
+              }
               if (["ArrowDown", "ArrowUp"].includes(e.key)) {
                 e.preventDefault();
                 const next =
@@ -118,7 +138,11 @@ function Dial({ quick }) {
               <ArrowUpRight size={16} />
             </button>
           ))}
-          {!results.length && <p>{res.isFetching ? "正在找…" : "没找到，试试少输几个字。"}</p>}
+          {!results.length && (
+            <p>
+              {waiting ? "正在找…" : res.isError ? "查找未完成，请重新输入。" : "没找到，试试少输几个字。"}
+            </p>
+          )}
         </div>
       </section>
     </div>
@@ -144,10 +168,14 @@ class Guard extends Component<any, { error: boolean }> {
   }
 }
 function Workbench() {
-  const { place, go, modal, pop, msg, busy, locked, simple } = useDesk();
+  const { place, go, modal, pop, msg, busy, locked, simple, leave } = useDesk();
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (locked) return;
+      if (locked || e.isComposing) return;
+      if (desk().leave && e.key !== "Tab") {
+        if (e.key === "Escape") useDesk.setState({ leave: null });
+        return;
+      }
       if (e.ctrlKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         desk().modal("search");
@@ -210,10 +238,12 @@ function Workbench() {
               <button
                 aria-label="锁定"
                 className="text"
-                onClick={() => {
-                  native("lock");
-                  lock();
-                }}
+                onClick={() =>
+                  protect(() => {
+                    native("lock");
+                    lock();
+                  })
+                }
               >
                 <LockKeyhole size={16} />
               </button>
@@ -249,6 +279,27 @@ function Workbench() {
               <Compose kind={pop} />
             ))}
         </>
+      )}
+      {leave && (
+        <div className="veil centered leave">
+          <section
+            className="paper confirm-leave"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="leave-title"
+          >
+            <h3 id="leave-title">这份草稿还没保存</h3>
+            <p>离开后，这次输入的内容就会丢失。</p>
+            <div className="actions">
+              <button className="key" onClick={leave}>
+                放弃改动
+              </button>
+              <button autoFocus className="key blue" onClick={() => useDesk.setState({ leave: null })}>
+                继续编辑
+              </button>
+            </div>
+          </section>
+        </div>
       )}
       {(busy || msg) && (
         <div role="status" className="toast">

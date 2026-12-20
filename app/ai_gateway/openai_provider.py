@@ -25,7 +25,7 @@ from app.ai_gateway.base import (
     QuotaExhaustionError,
     RateLimitError,
 )
-from app.ai_gateway.cost_control import estimate_cost_usd
+from app.ai_gateway.metering import metered_response
 from app.ai_gateway.prompts import PromptManager
 from app.security.credentials import CredentialManager
 
@@ -143,40 +143,11 @@ class OpenAIProvider(AIProvider):
             raise ProviderOutageError(f"OpenAI 网络通信异常: {exc}", provider=self.provider_name) from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
-        if resp.status_code >= 400:
-            self._map_http_error(resp)
-
-        try:
-            data = resp.json()
-            raw_text = str(data["choices"][0]["message"]["content"])
-        except Exception as exc:
-            raise InvalidResponseError(
-                f"无法解析 OpenAI 响应结构: {exc}",
-                provider=self.provider_name,
-                raw_excerpt=resp.text[:500],
-            ) from exc
-
-        usage = data.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens") or 0)
-        out_tok = int(usage.get("completion_tokens") or 0)
-        total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
-        est_cost = estimate_cost_usd(self._model, in_tok, out_tok)
-
-        actual_cost_raw = usage.get("cost_usd")
-        actual_cost = float(actual_cost_raw) if actual_cost_raw is not None else None
-
-        return ProviderResponse(
-            provider_name=self.provider_name,
-            model=str(data.get("model") or self._model),
-            raw_text=raw_text,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            total_tokens=total_tok,
-            actual_cost_usd=actual_cost,
-            estimated_cost_usd=est_cost,
-            cost_source="actual" if actual_cost is not None else "estimated",
-            latency_ms=latency_ms,
-        )
+        with metered_response(self, resp, self._model, latency_ms) as (data, usage):
+            raw_text = data["choices"][0]["message"]["content"]
+            if not isinstance(raw_text, str):
+                raise ValueError("响应正文缺失")
+            return usage.model_copy(update={"raw_text": raw_text})
 
     async def classify(self, content: str) -> ProviderResponse:
         return await self.analyze(AITaskType.ASSET_CLASSIFICATION.value, content)
@@ -214,28 +185,14 @@ class OpenAIProvider(AIProvider):
             ) from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
-        if resp.status_code >= 400:
-            self._map_http_error(resp)
-
-        try:
-            data = resp.json()
+        with metered_response(self, resp, self._embedding_model, latency_ms, embedding=True) as (
+            data,
+            usage,
+        ):
             vector = [float(v) for v in data["data"][0]["embedding"]]
-        except Exception as exc:
-            raise InvalidResponseError(
-                f"无法解析 OpenAI Embedding 响应: {exc}",
-                provider=self.provider_name,
-                raw_excerpt=resp.text[:500],
-            ) from exc
-
-        usage = data.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
-        est_cost = estimate_cost_usd(self._embedding_model, in_tok, 0)
-        return EmbeddingResponse(
-            provider_name=self.provider_name,
-            model=str(data.get("model") or self._embedding_model),
-            vector=vector,
-            input_tokens=in_tok,
-            estimated_cost_usd=est_cost,
-            cost_source="estimated",
-            latency_ms=latency_ms,
-        )
+            if not vector:
+                raise ValueError("向量为空")
+            return EmbeddingResponse(
+                **usage.model_dump(exclude={"raw_text", "total_tokens", "output_tokens"}),
+                vector=vector,
+            )

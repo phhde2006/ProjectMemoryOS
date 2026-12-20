@@ -72,6 +72,7 @@ backup:
   encrypt_backups: true
   include_cas_assets: true
   include_configs: true
+  include_inbox: false  # 默认不收录 00-Inbox，工作台可单独开启加密原稿备份
   retention_count: 20
 
 obsidian:

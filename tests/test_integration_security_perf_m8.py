@@ -592,7 +592,22 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
     assert rc1 == 0
     out1 = json.loads(capsys.readouterr().out)
     assert out1["version"] == "2.1.0"
-    assert [m["version"] for m in out1["applied_migrations"]] == ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011"]
+    assert [m["version"] for m in out1["applied_migrations"]] == [
+        "001",
+        "002",
+        "003",
+        "004",
+        "005",
+        "006",
+        "007",
+        "008",
+        "009",
+        "010",
+        "011",
+        "012",
+        "013",
+        "014",
+    ]
     assert out1["pragmas"]["journal_mode"].lower() == "wal"
     assert int(out1["pragmas"]["foreign_keys"]) == 1
 
@@ -600,7 +615,22 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
     rc2 = init_main([])
     assert rc2 == 0
     out2 = json.loads(capsys.readouterr().out)
-    assert [m["version"] for m in out2["applied_migrations"]] == ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011"]
+    assert [m["version"] for m in out2["applied_migrations"]] == [
+        "001",
+        "002",
+        "003",
+        "004",
+        "005",
+        "006",
+        "007",
+        "008",
+        "009",
+        "010",
+        "011",
+        "012",
+        "013",
+        "014",
+    ]
 
     # 3. 执行 pmos-doctor --json --export 验证健康报告与脱敏导出
     rc3 = doctor_main(["--json", "--export", "--output", str(diag_out)])

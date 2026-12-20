@@ -44,6 +44,7 @@ class ProviderError(MemoryOSError):
         super().__init__(message)
         self.provider = provider
         self.raw_excerpt = raw_excerpt[:500]
+        self.usage: ProviderResponse | None = None
 
 
 class MissingCredentialsError(ProviderError):
@@ -141,6 +142,9 @@ class AIProvider(ABC):
     @abstractmethod
     def default_model(self) -> str:
         raise NotImplementedError
+
+    def embedding_model(self) -> str:
+        return getattr(self, "_embedding_model", None) or self.default_model()
 
     def set_model(self, model: str) -> None:
         """运行期动态切换默认模型（不改动业务逻辑）。"""

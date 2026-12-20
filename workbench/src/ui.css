@@ -512,8 +512,9 @@ nav button:nth-child(7) {
 }
 .tag {
   position: absolute;
-  top: calc(100% - 1px);
-  max-width: 110px;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  pointer-events: none;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -526,14 +527,9 @@ nav button:nth-child(7) {
   padding: 0 8px;
   box-shadow: 0 2px 4px #233d6214;
 }
-.tag.above {
-  top: auto;
-  bottom: 100%;
-}
 .chosen .tag {
   background: var(--hue);
   color: white;
-  margin: 5px 0;
   border-color: transparent;
 }
 .nudge {
@@ -599,9 +595,9 @@ nav button:nth-child(7) {
 .slip {
   display: flex;
   flex-direction: column;
-  max-height: 47%;
+  max-height: 55%;
   flex: 1;
-  min-height: 225px;
+  min-height: 255px;
   box-shadow:
     0 1px #d0cbc1,
     0 4px 0 -1px #fffefa,
@@ -632,6 +628,7 @@ nav button:nth-child(7) {
   margin-bottom: 12px;
 }
 .slip h2 {
+  margin: 12px 0;
   font-size: clamp(22px, 1.7vw, 28px);
   letter-spacing: 0.01em;
 }
@@ -658,6 +655,54 @@ nav button:nth-child(7) {
     0 1px white;
   border-radius: 50%;
 }
+.recent-head {
+  min-height: 30px;
+}
+.slip > .recent-head {
+  padding-bottom: 8px;
+}
+.recent-choice {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font: 12px var(--scale);
+}
+.recent-choice button {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--lacquer);
+  box-shadow: var(--key-up);
+}
+.work-note small {
+  display: flex;
+  justify-content: space-between;
+  color: var(--blue-ink);
+  letter-spacing: 0.04em;
+}
+.work-note small span {
+  color: var(--quiet);
+  letter-spacing: 0;
+}
+.work-note p {
+  margin: 4px 0 10px;
+  -webkit-line-clamp: 2;
+  line-height: 1.55;
+}
+.slip-actions {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: auto 1fr;
+}
+.slip-actions > :only-child {
+  grid-column: span 2;
+}
+.slip-actions .key {
+  padding: 0 12px;
+}
 .pending {
   justify-content: space-around;
   gap: 0;
@@ -665,18 +710,36 @@ nav button:nth-child(7) {
 .pending button {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 5px;
+  flex: 1 1 auto;
+  white-space: nowrap;
   padding: 5px 0;
   justify-content: center;
   font-size: 13px;
-  width: 50%;
   border-right: 1px solid #c8cdd0;
 }
 .pending button:last-child {
   border: none;
 }
 .pending b {
-  font: 16px var(--scale);
+  font: 15px var(--scale);
+  color: var(--blue-ink);
+}
+.queue-hint {
+  color: var(--muted);
+  margin: 0 0 18px;
+}
+.backup-scope {
+  margin: 8px 0 20px;
+}
+.backup-scope > div {
+  flex: 1;
+}
+.backup-scope p {
+  margin: 4px 0;
+}
+.backup-scope .lever {
+  flex-shrink: 0;
 }
 .station,
 .machine,
@@ -1002,7 +1065,7 @@ blockquote p:last-child {
 }
 .compass {
   aspect-ratio: 1;
-  width: min(100%, 62vh);
+  width: min(100%, calc(100vh - 400px));
   margin: 5px auto 22px;
   border-radius: 50%;
   position: relative;
@@ -1024,15 +1087,75 @@ blockquote p:last-child {
 }
 .compass button,
 .compass strong {
-  width: 40px;
-  height: 40px;
-  font-size: 12px;
+  width: var(--pin, 40px);
+  height: var(--pin, 40px);
+  font-size: clamp(10px, calc(var(--pin, 40px) * 0.34), 12px);
   border: 1px solid #c2cfd7;
   background: #fff;
   box-shadow: var(--key-up);
   transition:
     top 0.36s var(--snap),
     left 0.36s var(--snap);
+}
+.compass button.stack {
+  border-color: #84b5a1;
+  color: #115f42;
+  background: linear-gradient(#fff, #daf1e4);
+  box-shadow:
+    inset 0 1px 1px white,
+    0 2px 0 #8bb9a1,
+    0 4px 7px #25634521;
+}
+.compass .stack b {
+  font: bold 14px var(--scale);
+}
+.compass button.circle-key {
+  width: 64px;
+  height: 54px;
+  font-size: 12px;
+  align-content: center;
+  border-radius: 18px;
+}
+.compass .circle-key b {
+  display: block;
+}
+.compass button:hover {
+  outline: 2px solid #73ae98;
+  outline-offset: 1px;
+}
+.compass-guide {
+  width: min(100%, calc(100vh - 400px));
+  margin: 0 auto 12px;
+}
+.people .line[aria-pressed="true"] {
+  color: var(--green-ink);
+  background: var(--green-bg);
+}
+.people .side {
+  max-height: calc(100vh - 315px);
+}
+.group-roster {
+  margin: -10px 0 18px;
+}
+.group-roster > div:last-child {
+  display: flex;
+  flex-wrap: wrap;
+  max-height: 125px;
+  overflow-y: auto;
+  gap: 6px;
+  padding: 3px;
+}
+.group-roster button[aria-pressed] {
+  font-size: 13px;
+  background: #eff3f5;
+  border-radius: 8px;
+  padding: 6px 10px;
+  overflow-wrap: anywhere;
+}
+.group-roster button[aria-pressed="true"] {
+  color: #105738;
+  background: #def2e9;
+  box-shadow: inset 0 0 0 1px #70ac92;
 }
 .compass button[aria-pressed="true"] {
   background: #28885f;
@@ -1374,6 +1497,68 @@ progress {
   border-radius: 8px;
   padding: 12px;
 }
+.compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 14px 0;
+}
+.compare > div {
+  border: 1px solid #d6dce5;
+  border-radius: 12px;
+  padding: 15px 18px;
+  background: #fffefa;
+}
+.compare > div + div {
+  background: #f2f6fc;
+}
+.compare p {
+  max-height: 36vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.vault-conflict > .row > button {
+  flex-shrink: 0;
+}
+.vault-conflict {
+  scroll-margin: 18px;
+}
+.mirror-alert {
+  color: var(--gold-ink);
+  font-size: 12px;
+  gap: 2px;
+}
+.vault-conflict summary {
+  font-weight: 600;
+}
+.vault-conflict .compare h4 {
+  margin: 0 0 8px;
+}
+.vault-conflict .compare p {
+  margin: 0;
+}
+.ink-draft {
+  color: #86520e;
+  margin-right: auto;
+}
+.veil.leave {
+  z-index: 130;
+}
+.confirm-leave {
+  width: min(390px, 90vw);
+  padding: 26px;
+}
+.confirm-leave .actions {
+  margin-top: 22px;
+  justify-content: flex-end;
+}
+.form[aria-busy="true"] {
+  cursor: progress;
+}
+.form :disabled {
+  cursor: not-allowed;
+}
 .toast {
   position: fixed;
   bottom: 103px;
@@ -1480,6 +1665,21 @@ progress {
   .slip p {
     -webkit-line-clamp: 2;
   }
+  .slip-actions .key {
+    font-size: 13px;
+    padding: 0 8px;
+    gap: 5px;
+  }
+  .people .side {
+    max-height: calc(100vh - 275px);
+  }
+  .compass,
+  .compass-guide {
+    width: min(100%, max(352px, 100vh - 324px));
+  }
+  .tabs button {
+    padding: 6px 10px;
+  }
   .caption h1 {
     font-size: 25px;
   }
@@ -1539,8 +1739,54 @@ progress {
   .caption h1 {
     font-size: 20px;
   }
-  .tag {
-    max-width: 77px;
+  .slip-actions .key svg {
+    display: none;
+  }
+  .pending button {
+    font-size: 12px;
+  }
+  .station .lamp {
+    font-size: 11px;
+    gap: 5px;
+  }
+}
+@media (max-height: 735px) {
+  .rail {
+    gap: 10px;
+  }
+  .station {
+    padding: 12px 16px;
+  }
+  .station .lanes {
+    margin: 9px 0 10px;
+  }
+  .slip {
+    padding: 13px 16px;
+    max-height: 59%;
+    min-height: 220px;
+  }
+  .slip > .recent-head {
+    padding-bottom: 4px;
+  }
+  .slip-body {
+    margin-bottom: 7px;
+  }
+  .slip h2 {
+    font-size: 19px;
+    margin: 6px 0;
+    -webkit-line-clamp: 1;
+  }
+  .work-note p {
+    margin: 2px 0 5px;
+    -webkit-line-clamp: 2;
+    font-size: 13px;
+  }
+  .rail .key {
+    min-height: 32px;
+    height: 32px;
+  }
+  .people .side {
+    padding: 18px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1552,21 +1798,6 @@ progress {
   }
 }
 
-@container (max-width: 730px) {
-  .marker:not(.chosen):not(:hover):not(:focus-visible) .tag {
-    visibility: hidden;
-  }
-}
-.tag {
-  pointer-events: none;
-}
-.hover-label {
-  visibility: hidden;
-}
-.marker:hover .hover-label,
-.marker:focus-visible .hover-label {
-  visibility: visible;
-}
 .marker:not(.chosen):not(.m1) .bead {
   background: var(--lacquer);
   color: var(--hue);

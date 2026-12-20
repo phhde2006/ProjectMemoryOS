@@ -25,7 +25,7 @@ from app.ai_gateway.base import (
     QuotaExhaustionError,
     RateLimitError,
 )
-from app.ai_gateway.cost_control import estimate_cost_usd
+from app.ai_gateway.metering import metered_response
 from app.ai_gateway.prompts import PromptManager
 from app.security.credentials import CredentialManager
 
@@ -136,38 +136,12 @@ class GeminiProvider(AIProvider):
             raise ProviderOutageError(f"Gemini 网络通信异常: {exc}", provider=self.provider_name) from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
-        if resp.status_code >= 400:
-            self._map_http_error(resp)
-
-        try:
-            data = resp.json()
+        with metered_response(self, resp, self._model, latency_ms) as (data, usage):
             parts = data["candidates"][0]["content"]["parts"]
             raw_text = "".join(str(p.get("text", "")) for p in parts)
-        except Exception as exc:
-            raise InvalidResponseError(
-                f"无法解析 Gemini 响应结构: {exc}",
-                provider=self.provider_name,
-                raw_excerpt=resp.text[:500],
-            ) from exc
-
-        usage = data.get("usageMetadata") or {}
-        in_tok = int(usage.get("promptTokenCount") or 0)
-        out_tok = int(usage.get("candidatesTokenCount") or 0)
-        total_tok = int(usage.get("totalTokenCount") or (in_tok + out_tok))
-        est_cost = estimate_cost_usd(self._model, in_tok, out_tok)
-
-        return ProviderResponse(
-            provider_name=self.provider_name,
-            model=self._model,
-            raw_text=raw_text,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            total_tokens=total_tok,
-            actual_cost_usd=None,
-            estimated_cost_usd=est_cost,
-            cost_source="estimated",
-            latency_ms=latency_ms,
-        )
+            if not isinstance(raw_text, str):
+                raise ValueError("响应正文缺失")
+            return usage.model_copy(update={"raw_text": raw_text})
 
     async def classify(self, content: str) -> ProviderResponse:
         return await self.analyze(AITaskType.ASSET_CLASSIFICATION.value, content)
@@ -205,27 +179,14 @@ class GeminiProvider(AIProvider):
             ) from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
-        if resp.status_code >= 400:
-            self._map_http_error(resp)
-
-        try:
-            data = resp.json()
+        with metered_response(self, resp, self._embedding_model, latency_ms, embedding=True) as (
+            data,
+            usage,
+        ):
             vector = [float(v) for v in data["embedding"]["values"]]
-        except Exception as exc:
-            raise InvalidResponseError(
-                f"无法解析 Gemini Embedding 响应: {exc}",
-                provider=self.provider_name,
-                raw_excerpt=resp.text[:500],
-            ) from exc
-
-        est_tokens = max(1, len(content) // 4)
-        est_cost = estimate_cost_usd(self._embedding_model, est_tokens, 0)
-        return EmbeddingResponse(
-            provider_name=self.provider_name,
-            model=self._embedding_model,
-            vector=vector,
-            input_tokens=est_tokens,
-            estimated_cost_usd=est_cost,
-            cost_source="estimated",
-            latency_ms=latency_ms,
-        )
+            if not vector:
+                raise ValueError("向量为空")
+            return EmbeddingResponse(
+                **usage.model_dump(exclude={"raw_text", "total_tokens", "output_tokens"}),
+                vector=vector,
+            )

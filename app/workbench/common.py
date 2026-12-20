@@ -49,6 +49,19 @@ def need(obj):
     return obj
 
 
+PENDING_MEMORY = (
+    "verification_status IN ('ai_inferred','unconfirmed') "
+    "AND expiration_status IN ('active','expiring_soon')"
+)
+
+
+def memory_counts(c):
+    return dict(
+        unverified=c.one(f"SELECT count(*) n FROM personal_memories WHERE {PENDING_MEMORY}")["n"],
+        approvals=c.one("SELECT count(*) n FROM pending_approvals WHERE status='pending'")["n"],
+    )
+
+
 def flag(q, name, default=False):
     if name not in q:
         return default
@@ -183,6 +196,12 @@ class Context:
         return "pending"
 
     def mirror_status(self, kind, key):
+        if self.one(
+            "SELECT 1 FROM vault_sync_state WHERE entity_type=? AND entity_id=? AND sync_status='conflict'",
+            kind,
+            key,
+        ):
+            return "conflict"
         row = self.one("SELECT state FROM mirror_outbox WHERE kind=? AND id=?", kind, key)
         if row:
             return row["state"]

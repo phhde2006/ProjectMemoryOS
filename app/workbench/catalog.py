@@ -3,8 +3,8 @@
 import math
 from datetime import datetime, timezone
 
-from app.workbench.common import Context, hit, need, now, number
-from app.workbench.models import ProjectStatus
+from app.workbench.common import Context, Fault, hit, need, now, number, safe, memory_counts
+from app.workbench.models import ProjectStatus, ProjectPatch
 from app.core.models import ProjectOrigin
 
 FACET = """CASE
@@ -52,7 +52,7 @@ def orrery(c: Context):
         return hit("memory", r["memory_id"], r["title"] or r["content"][:32], r["content"][:96])
 
     projects = c.all(
-        """SELECT id,name,progress_summary,updated_at FROM projects WHERE status='active'
+        """SELECT id,name,progress_summary,plan_summary,updated_at FROM projects WHERE status='active'
                  ORDER BY updated_at DESC,id DESC LIMIT ?""",
         number(q.get("projects", 8), 1, 10),
     )
@@ -117,14 +117,29 @@ def orrery(c: Context):
                 )
             )
     p = projects[0] if projects else None
+
+    def excerpt(value):
+        # 先筛查完整字段再截短，不能把凭据或路径截成可见的半段。
+        return safe(c.rt, value or "").strip()[:140]
+
     return dict(
         as_of=now(),
         watermark=c.one("SELECT coalesce(max(seq),0) n FROM ui_events")["n"],
         identity=core("identity"),
         goal=core("goals"),
         marks=marks,
-        recent=hit("project", p["id"], p["name"], p["progress_summary"][:140]) if p else None,
-        approvals=c.one("SELECT count(*) n FROM pending_approvals WHERE status='pending'")["n"],
+        recent=hit("project", p["id"], p["name"], excerpt(p["progress_summary"])) if p else None,
+        recent_work=[
+            dict(
+                id=r["id"],
+                label=r["name"],
+                updated_at=r["updated_at"],
+                progress=excerpt(r["progress_summary"]),
+                next_action=excerpt(r["plan_summary"]),
+            )
+            for r in projects[:4]
+        ],
+        **memory_counts(c),
         conflicts=c.one("SELECT count(*) n FROM knowledge_conflicts WHERE status='open'")["n"],
         inbox=None,
     )
@@ -177,7 +192,20 @@ def book(c):
         pid = c.rt.projects.create_project(**c.body, origin=ProjectOrigin.MANUAL, actor=c.author).id
     elif c.op == "edit_project":
         c.check(c.rev("project", pid))
-        c.rt.projects.update_project(pid, **c.body, actor=c.author)
+        old = need(c.rt.projects.get_project(pid)).model_dump(mode="json")
+        delta = {}
+        for key, value in c.body.items():
+            visible = safe(c.rt, old[key])
+            if visible != old[key]:
+                # Never allow a masked path, missing control or empty string to replace the original.
+                if value == visible or value in ("", []):
+                    continue
+                raise Fault(403, "protected_field", "受保护字段须在本机原生界面核对")
+            if value != old[key]:
+                delta[key] = value
+        if not delta:
+            raise Fault(422, "no_changes", "没有可保存的修改")
+        c.rt.projects.update_project(pid, **delta, actor=c.author)
     r = need(c.rt.projects.get_project(pid))
     related = [
         hit("asset", v["id"], v["name"])
@@ -194,7 +222,9 @@ def book(c):
         )
     )
     rev = c.rev("project", pid)
+    raw = r.model_dump(mode="json")
     return dict(
+        protected_fields=[k for k in ProjectPatch.model_fields if safe(c.rt, raw[k]) != raw[k]],
         **r.model_dump(exclude={"origin", "vault_note_path", "created_at"}),
         rev=rev,
         related=related,

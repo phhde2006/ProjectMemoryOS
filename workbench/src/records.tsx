@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Stamp, Archive, ArrowRight, ChevronRight, RotateCw, NotebookPen, Check } from "lucide-react";
 import {
   desk,
   useDesk,
   useRead,
   usePages,
+  protect,
   change,
   jump,
   useDelay,
@@ -27,6 +28,7 @@ import {
   Detail,
   Add,
   type Field,
+  useDiameter,
   grades,
   colors,
   relationships,
@@ -77,7 +79,7 @@ export function Compose({ kind }) {
     <Detail>
       <small>写入本机</small>
       <h2>{proj ? "新建项目" : mem ? "记下一句话" : "新建名片"}</h2>
-      {mem && <p>先存成待确认的记录，核对后可以亲自盖印。</p>}
+      {mem && <p>先存成待核实的记录，核对后可以亲自盖印。</p>}
       <Form
         fields={proj ? projectFields : mem ? memoryFields : [...personFields, ["contact_info", "联系方式"]]}
         initial={
@@ -87,16 +89,43 @@ export function Compose({ kind }) {
               ? {}
               : { closeness: 3, relationship_type: "friend" }
         }
-        onSave={async (b) => {
-          const r = await change(proj ? "create_project" : mem ? "add_memory" : "add_person", b);
-          if (r) desk().go(mem ? "memory" : kind, r.id);
-        }}
+        onSave={(b, key) =>
+          change(
+            proj ? "create_project" : mem ? "add_memory" : "add_person",
+            b,
+            {},
+            undefined,
+            undefined,
+            key,
+          )
+        }
+        afterSave={(r) => desk().go(mem ? "memory" : kind, r.id)}
       />
     </Detail>
   );
 }
+function Progress({ project }) {
+  // Keep the original revision until this editor is closed, even during a refetch.
+  const [initial] = useState(project);
+  return (
+    <>
+      <small>最近工作 · 续写进展</small>
+      <h2>{initial.name}</h2>
+      <Form
+        edit
+        initial={initial}
+        fields={[
+          ["progress_summary", "上次进展", "area"],
+          ["plan_summary", "下一步", "area"],
+        ]}
+        onSave={(b) => change("edit_project", b, { project_id: initial.id }, initial.rev)}
+        afterSave={() => desk().back()}
+      />
+    </>
+  );
+}
 export function Projects() {
-  const { id } = useDesk((s) => s.place);
+  const { id, tab } = useDesk((s) => s.place);
   const [q, set] = useState(""),
     [status, pick] = useState("");
   const res = usePages("projects", { q: useDelay(q) || undefined, status: status || undefined });
@@ -130,46 +159,55 @@ export function Projects() {
       </section>
       <More res={res} />
       {id && (
-        <Detail>
+        <Detail key={id}>
           <Result res={read}>
-            {p && (
-              <>
-                <small>
-                  {statuses[p.status]} · {mirrors[p.mirror]}
-                </small>
-                <h2>{p.name}</h2>
-                <p>{p.description}</p>
-                {(
-                  ["goals", "plan_summary", "progress_summary", "technical_notes", "retrospective"] as const
-                ).map(
-                  (k, i) =>
-                    p[k] && (
-                      <section key={k}>
-                        <h4>{["目标", "计划", "进展", "技术笔记", "复盘"][i]}</h4>
-                        <p>{p[k]}</p>
-                      </section>
-                    ),
-                )}
-                <InlineEdit
-                  fields={[
-                    ...projectFields,
-                    ["goals", "目标", "area"],
-                    ["plan_summary", "计划", "area"],
-                    ["progress_summary", "进展", "area"],
-                    ["technical_notes", "技术笔记", "area"],
-                    ["retrospective", "复盘", "area"],
-                  ]}
-                  initial={p}
-                  revision={p.rev}
-                  onSave={(b, rev) => change("edit_project", b, { project_id: id }, rev)}
-                />
-                <h4>在这里用过</h4>
-                <Hits items={p.related} />
-                <button className="text" onClick={() => desk().go("asset", undefined, "project", [id])}>
-                  查看项目标本 <ArrowRight size={15} />
-                </button>
-              </>
-            )}
+            {p &&
+              (tab === "progress" ? (
+                <Progress project={p} />
+              ) : (
+                <>
+                  <small>
+                    {statuses[p.status]} · {mirrors[p.mirror]}
+                  </small>
+                  <h2>{p.name}</h2>
+                  <p>{p.description}</p>
+                  {(
+                    [
+                      "goals",
+                      "plan_summary",
+                      "progress_summary",
+                      "technical_notes",
+                      "retrospective",
+                    ] as const
+                  ).map(
+                    (k, i) =>
+                      p[k] && (
+                        <section key={k}>
+                          <h4>{["目标", "计划", "进展", "技术笔记", "复盘"][i]}</h4>
+                          <p>{p[k]}</p>
+                        </section>
+                      ),
+                  )}
+                  <InlineEdit
+                    fields={[
+                      ...projectFields,
+                      ["goals", "目标", "area"],
+                      ["plan_summary", "计划", "area"],
+                      ["progress_summary", "进展", "area"],
+                      ["technical_notes", "技术笔记", "area"],
+                      ["retrospective", "复盘", "area"],
+                    ]}
+                    initial={p}
+                    revision={p.rev}
+                    onSave={(b, rev) => change("edit_project", b, { project_id: id }, rev)}
+                  />
+                  <h4>在这里用过</h4>
+                  <Hits items={p.related} />
+                  <button className="text" onClick={() => desk().go("asset", undefined, "project", [id])}>
+                    查看项目标本 <ArrowRight size={15} />
+                  </button>
+                </>
+              ))}
           </Result>
         </Detail>
       )}
@@ -186,7 +224,7 @@ function Approvals() {
   }
   return (
     <section className="paper">
-      <Result res={res} hint="没有待你确认的改动">
+      <Result res={res} hint="暂时没有待审批的修改。">
         {res.items.map((a) => (
           <button className="line" key={a.id} onClick={() => pick(a.id)}>
             <b>{a.summary}</b>
@@ -233,9 +271,9 @@ function Approvals() {
     </section>
   );
 }
-export function History({ item, kind }) {
+export function History({ item, kind }: { item: Row; kind: "article" | "memory" }) {
   const [v, set] = useState(0),
-    path = { [kind + "_id"]: item.id };
+    path = kind === "article" ? { knowledge_id: item.id } : { memory_id: item.id };
   const res = useRead(kind + "_revision", { ...path, number: v }, {}, !!v);
   return (
     <>
@@ -258,17 +296,19 @@ export function History({ item, kind }) {
               {v !== item.rev && (
                 <button
                   className="key"
-                  onClick={async () => {
-                    if (
-                      await change(
-                        "rollback_" + kind,
-                        { target_revision: v, reason: "恢复第 " + v + " 版" },
-                        path,
-                        item.rev,
+                  onClick={() =>
+                    protect(async () => {
+                      if (
+                        await change(
+                          "rollback_" + kind,
+                          { target_revision: v, reason: "恢复第 " + v + " 版" },
+                          path,
+                          item.rev,
+                        )
                       )
-                    )
-                      set(0);
-                  }}
+                        set(0);
+                    })
+                  }
                 >
                   恢复这一版
                 </button>
@@ -326,8 +366,8 @@ function MemoryFile({ id }) {
               <p>{m.content}</p>
             </div>
             <Source value={m.source} />
-            {m.verification_grade !== "A" && m.expiration_status === "active" && (
-              <button className="key blue full" onClick={confirm}>
+            {m.verification_grade !== "A" && ["active", "expiring_soon"].includes(m.expiration_status) && (
+              <button className="key blue full" onClick={() => protect(confirm)}>
                 <Stamp size={18} />
                 我确认这句话 · 盖为 A 级
               </button>
@@ -347,12 +387,14 @@ function MemoryFile({ id }) {
               {m.expiration_status === "active" && (
                 <button
                   className="key"
-                  onClick={async () => {
-                    if (
-                      await change("retire_memory", { mode: "archived", reason: "手动归档" }, path, m.rev)
-                    )
-                      desk().back();
-                  }}
+                  onClick={() =>
+                    protect(async () => {
+                      if (
+                        await change("retire_memory", { mode: "archived", reason: "手动归档" }, path, m.rev)
+                      )
+                        desk().back();
+                    })
+                  }
                 >
                   <Archive size={14} />
                   归档
@@ -431,11 +473,13 @@ export function Memories() {
   const [q, set] = useState(""),
     [tab, pick] = useState(place.tab || "");
   const list = tab !== "review" && tab !== "reports";
+  const counts = useRead("memory_counts").data;
   const res = usePages(
     "memories",
     {
       query: useDelay(q) || undefined,
       category: tab in categories ? tab : undefined,
+      needs_verification: tab === "verify" || undefined,
       include_inactive: tab === "all",
     },
     {},
@@ -444,20 +488,44 @@ export function Memories() {
   return (
     <main>
       <Head title="记忆显影" kicker="03 / 个人档案">
-        <Filter value={q} set={set} />
+        {list && <Filter value={q} set={set} />}
         <Add onClick={() => desk().modal("memory")}>记一笔</Add>
       </Head>
       <Tabs
-        items={{ "": "最近", ...categories, review: "待确认", reports: "复盘", all: "含归档" }}
+        items={{
+          "": "最近",
+          verify: "待核实 · " + (counts?.unverified ?? "…"),
+          review: "修改审批 · " + (counts?.approvals ?? "…"),
+          ...categories,
+          reports: "复盘",
+          all: "含归档",
+        }}
         value={tab}
         set={pick}
       />
+      {tab === "verify" && (
+        <p className="queue-hint">这里是 AI 推测和还没核实的记忆。读过来源后，逐条确认。</p>
+      )}
+      {tab === "review" && <p className="queue-hint">这里是等待你同意的修改。审批前，本机原文保持不变。</p>}
       {list ? (
         <>
           <section className="folders">
-            <Result res={res} hint="还没有这类记忆，写下你想记住的话。">
+            <Result
+              res={res}
+              hint={
+                q
+                  ? "没有匹配的记忆。"
+                  : tab === "verify"
+                    ? "暂时没有需要核实的记忆。"
+                    : "还没有这类记忆，写下你想记住的话。"
+              }
+            >
               {res.items.map((m) => (
-                <button className={"folio grade" + m.verification_grade} key={m.id} onClick={() => desk().go("memory", m.id)}>
+                <button
+                  className={"folio grade" + m.verification_grade}
+                  key={m.id}
+                  onClick={() => desk().go("memory", m.id)}
+                >
                   <div className="seal">{m.verification_grade}</div>
                   <small>
                     {categories[m.category]} ·{" "}
@@ -490,6 +558,7 @@ const meeting: Field[] = [
 ];
 function Card({ id }) {
   const path = { person_id: id };
+  const card = useRef<HTMLDivElement>(null);
   const res = useRead("person", path),
     p = res.data;
   const [flip, turn] = useState(false),
@@ -508,13 +577,21 @@ function Card({ id }) {
   return (
     <Result res={res}>
       {p && (
-        <>
+        <div ref={card}>
           <div className={"rolodex " + (flip ? "reverse" : "")} key={String(flip)}>
             <div className="row">
               <small>
                 {relationships[p.relationship_type]} · {p.closeness} / 5
               </small>
-              <button className="text" onClick={() => turn(!flip)}>
+              <button
+                className="text"
+                onClick={() =>
+                  protect(() => {
+                    show("");
+                    turn(!flip);
+                  }, card.current)
+                }
+              >
                 <RotateCw size={15} />
                 {flip ? "看正面" : "翻到背面"}
               </button>
@@ -566,7 +643,12 @@ function Card({ id }) {
             />
             <button
               className="key"
-              onClick={() => change("archive_person", { archived: p.status === "active" }, path, p.rev)}
+              onClick={() =>
+                protect(
+                  () => change("archive_person", { archived: p.status === "active" }, path, p.rev),
+                  card.current,
+                )
+              }
             >
               {p.status === "active" ? "归档" : "恢复"}
             </button>
@@ -582,9 +664,8 @@ function Card({ id }) {
                   fields={meeting}
                   cancel={() => create(false)}
                   initial={{ interaction_date: new Date().toLocaleDateString("sv-SE") }}
-                  onSave={async (b) => {
-                    if (await change("add_interaction", b, path, p.rev)) create(false);
-                  }}
+                  onSave={(b, key) => change("add_interaction", b, path, p.rev, undefined, key)}
+                  afterSave={() => create(false)}
                 />
               )}
               {log.items.map((i) => (
@@ -624,37 +705,168 @@ function Card({ id }) {
               <More res={log} />
             </>
           )}
-        </>
+        </div>
       )}
     </Result>
   );
 }
+type Cluster = { id: string; name: string; members: Row[]; x: number; y: number };
+function Compass({ items, mode, selected, opened, onOpen }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const size = useDiameter(ref);
+  const step = size / 11.8;
+  const keySize = Math.min(40, Math.floor(step - 5));
+  const rings = [5, 4, 3, 2, 1].map((v) => (6.22 - v) * step);
+  const clusters: Cluster[] = [];
+  function add(id: string, name: string, members: Row[], radius: number, angle: number) {
+    clusters.push({ id, name, members, x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
+  }
+  if (mode === "group") {
+    const groups = Object.keys(relationships);
+    groups.forEach((type, i) => {
+      const members = items.filter((p) => p.relationship_type === type);
+      if (members.length)
+        add(type, relationships[type], members, size * 0.34, Math.PI * ((2 * i) / groups.length - 0.5));
+    });
+  } else {
+    rings.forEach((radius, i) => {
+      const level = 5 - i;
+      const ring = items.filter((p) => p.closeness === level);
+      // Chord length must fit one key. Integer boundaries partition the whole ring, no discarded tail.
+      const capacity = Math.max(1, Math.floor(Math.PI / Math.asin((keySize + 5) / (2 * radius))));
+      const slots = Math.min(ring.length, capacity);
+      for (let j = 0; j < slots; j++) {
+        const members = ring.slice(
+          Math.floor((j * ring.length) / slots),
+          Math.floor(((j + 1) * ring.length) / slots),
+        );
+        add(
+          level + "-" + j,
+          "亲密度 " + level + " · 第 " + (j + 1) + " 组",
+          members,
+          radius,
+          Math.PI * ((2 * j) / slots - 0.5) + i * 0.73,
+        );
+      }
+    });
+  }
+  return (
+    <div
+      ref={ref}
+      className={"compass " + mode}
+      style={{ "--pin": keySize + "px" } as any}
+      role="group"
+      aria-label={"关系罗盘，共 " + items.length + " 人"}
+    >
+      <strong>我</strong>
+      {(mode === "group" ? [size * 0.34] : rings).map((r) => (
+        <i key={r} style={{ width: 2 * r }} />
+      ))}
+      {clusters.map(({ id, name, members, x, y }) => {
+        const stack = members.length > 1;
+        const label = stack ? name + "，" + members.length + " 人" : members[0].display_name;
+        return (
+          <button
+            key={id}
+            title={label}
+            aria-label={label}
+            data-members={members.length}
+            className={(stack ? "stack " : "") + (mode === "group" ? "circle-key" : "")}
+            aria-expanded={stack ? opened === id : undefined}
+            aria-pressed={opened ? opened === id : members.some((p) => p.id === selected)}
+            style={{ left: size / 2 + x, top: size / 2 + y }}
+            onClick={() => onOpen(id, name, members)}
+          >
+            {mode === "group" ? (
+              <>
+                {name}
+                <b>{members.length}</b>
+              </>
+            ) : stack ? (
+              <b>{members.length}</b>
+            ) : (
+              Array.from(String(members[0].display_name)).slice(0, 2).join("")
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function People() {
   const { id, filters } = useDesk((s) => s.place);
   const [q, set] = useState(""),
     [mode, pick] = useState("ring"),
     [current, choose] = useState(id),
     [types, filter] = useState(filters);
+  const [group, expand] = useState<{ id: string; name: string; ids: string[] }>();
+  const panel = useRef<HTMLDivElement>(null);
   const res = usePages("people", {
     q: useDelay(q) || undefined,
     relationship_type: types,
     include_archived: mode === "list",
+    limit: 100,
   });
-  useEffect(() => choose(id), [id]);
+  useEffect(() => {
+    choose(id);
+    filter(filters);
+    expand(undefined);
+    set("");
+  }, [id, filters]);
   const key = current || res.items[0]?.id;
-  const occupied: number[][] = [];
+  function reset() {
+    expand(undefined);
+    choose(undefined);
+  }
+  function select(person: string) {
+    protect(() => {
+      choose(person);
+      panel.current?.scrollTo({ top: 0 });
+    });
+  }
+  const open = (ref: string, name: string, members: Row[]) =>
+    protect(() => {
+      if (members.length > 1 && group?.id === ref) return expand(undefined);
+      expand(members.length > 1 ? { id: ref, name, ids: members.map((p) => p.id) } : undefined);
+      choose(members[0].id);
+      panel.current?.scrollTo({ top: 0 });
+    });
+  const roster = res.items.filter((p) => group?.ids.includes(p.id));
   return (
     <main>
       <Head title="关系罗盘" kicker="06 / 朋友与合作者">
-        <Filter value={q} set={set} placeholder="称呼、单位或角色" />
+        <Filter
+          value={q}
+          set={(v) =>
+            protect(() => {
+              reset();
+              set(v);
+            })
+          }
+          placeholder="称呼、单位或角色"
+        />
         <Add onClick={() => desk().modal("person")}>新建名片</Add>
       </Head>
       <div className="row">
-        <Tabs items={{ ring: "按亲密度", group: "按圈子", list: "名册与归档" }} value={mode} set={pick} />
+        <Tabs
+          items={{ ring: "按亲密度", group: "按圈子", list: "名册与归档" }}
+          value={mode}
+          set={(m) => {
+            reset();
+            pick(m);
+          }}
+        />
         <select
           aria-label="关系"
-          value={types?.[0] || ""}
-          onChange={(e) => filter(e.target.value ? [e.target.value] : undefined)}
+          value={types?.length === 1 ? types[0] : ""}
+          onChange={(e) => {
+            const value = e.target.value;
+            protect(() => {
+              reset();
+              filter(value ? [value] : undefined);
+            });
+          }}
         >
           <option value="">所有关系</option>
           {Object.entries(relationships).map(([k, v]) => (
@@ -664,45 +876,48 @@ export function People() {
           ))}
         </select>
       </div>
-      <div className="split">
+      <div className="split people">
         <div>
-          <Result res={res} hint="从一张新名片开始。">
-            {mode !== "list" && (
-              <div className="compass">
-                <strong>我</strong>
-                {[24, 40, 56, 72, 88].map((r) => (
-                  <i key={r} style={{ width: r + "%" }} />
-                ))}
-                {res.items.map((p, i) => {
-                  const r = 44 - (p.closeness - 1) * 8,
-                    group = Object.keys(relationships).indexOf(p.relationship_type);
-                  let a = mode === "group" ? (group * Math.PI) / 4 - 1.57 : i * 2.4 - 1.57,
-                    x = 0,
-                    y = 0;
-                  for (let n = 0; n < 60; n++) {
-                    x = 50 + r * Math.cos(a);
-                    y = 50 + r * Math.sin(a);
-                    if (occupied.every(([xx, yy]) => Math.hypot(x - xx, y - yy) > 9)) break;
-                    if (n === 59) return null;
-                    a += 0.17;
+          <Result res={res} hint="还没有匹配的名片。">
+            <div className="row compass-guide">
+              <small>
+                {res.items.length < res.total ? "已载入 " + res.items.length + " / " : "共 "}
+                {res.total} 人
+              </small>
+              {mode !== "list" && (
+                <small>{mode === "ring" ? "越近越亲密 · 点数字展开" : "点圈子查看名片"}</small>
+              )}
+              {res.hasNextPage && (
+                <button
+                  className="text"
+                  onClick={() =>
+                    protect(() => {
+                      expand(undefined);
+                      void res.fetchNextPage();
+                    })
                   }
-                  occupied.push([x, y]);
-                  return (
-                    <button
-                      key={p.id}
-                      title={p.display_name}
-                      aria-pressed={key === p.id}
-                      style={{ left: x + "%", top: y + "%" }}
-                      onClick={() => choose(p.id)}
-                    >
-                      {p.display_name.slice(0, 2)}
-                    </button>
-                  );
-                })}
-              </div>
+                  disabled={res.isFetchingNextPage}
+                >
+                  再载入一页
+                </button>
+              )}
+            </div>
+            {mode !== "list" && (
+              <Compass items={res.items} mode={mode} selected={key} opened={group?.id} onOpen={open} />
             )}
             {res.items.map((p) => (
-              <button className="line" key={p.id} onClick={() => choose(p.id)}>
+              <button
+                className="line"
+                key={p.id}
+                aria-pressed={key === p.id}
+                onClick={() =>
+                  protect(() => {
+                    expand(undefined);
+                    choose(p.id);
+                    panel.current?.scrollTo({ top: 0 });
+                  })
+                }
+              >
                 <b>{p.display_name}</b>
                 {p.status === "archived" ? "已归档" : relationships[p.relationship_type]}
                 <small>{p.closeness} / 5</small>
@@ -711,7 +926,26 @@ export function People() {
           </Result>
           <More res={res} />
         </div>
-        <div className="paper side">
+        <div className="paper side" ref={panel}>
+          {group && roster.length > 0 && (
+            <div className="group-roster">
+              <div className="row">
+                <small>
+                  {group.name} · {roster.length} 人
+                </small>
+                <button className="text" onClick={() => expand(undefined)}>
+                  收起
+                </button>
+              </div>
+              <div>
+                {roster.map((p) => (
+                  <button key={p.id} aria-pressed={key === p.id} onClick={() => select(p.id)}>
+                    {p.display_name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {key ? <Card key={key} id={key} /> : <p>选一张名片，翻面查看喜好与手账。</p>}
         </div>
       </div>

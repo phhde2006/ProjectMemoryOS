@@ -72,13 +72,28 @@ def test_migration_idempotency_incremental_and_checksum_guard(tmp_path: Path) ->
     with DatabaseManager(db_path) as db:
         runner = MigrationRunner(db, mig_dir)
         first = runner.apply_pending()
-        assert [m.version for m in first] == ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011"]
+        assert [m.version for m in first] == [
+            "001",
+            "002",
+            "003",
+            "004",
+            "005",
+            "006",
+            "007",
+            "008",
+            "009",
+            "010",
+            "011",
+            "012",
+            "013",
+            "014",
+        ]
 
         # 重复执行应幂等，不重复应用
         second = runner.apply_pending()
         assert second == []
 
-        # 写入一行数据，再增量应用 012 迁移，验证非破坏性保留旧数据
+        # 写入一行数据，再增量应用 015 迁移，验证非破坏性保留旧数据
         db.write_transaction(
             lambda conn: conn.execute(
                 """
@@ -87,22 +102,82 @@ def test_migration_idempotency_incremental_and_checksum_guard(tmp_path: Path) ->
                 """
             )
         )
-        (mig_dir / "012_add_project_origin_index.sql").write_text(
+        (mig_dir / "015_add_project_origin_index.sql").write_text(
             "CREATE INDEX IF NOT EXISTS idx_projects_origin ON projects(origin);\n",
             encoding="utf-8",
         )
         third = runner.apply_pending()
-        assert [m.version for m in third] == ["012"]
+        assert [m.version for m in third] == ["015"]
         kept = db.query_one("SELECT name FROM projects WHERE id = 'p-keep'")
         assert kept is not None and kept["name"] == "KeepMe"
 
         # 篡改已应用的迁移脚本必须被校验拦截
-        (mig_dir / "012_add_project_origin_index.sql").write_text(
+        (mig_dir / "015_add_project_origin_index.sql").write_text(
             "-- tampered\nCREATE INDEX IF NOT EXISTS idx_projects_origin ON projects(origin);\n",
             encoding="utf-8",
         )
         with pytest.raises(MigrationError):
             runner.apply_pending()
+
+
+@pytest.mark.parametrize("previous", [7, 11])
+def test_workbench_upgrade_preserves_previous_rows_and_snapshot(tmp_path, previous):
+    scripts = sorted((PROJECT_ROOT / "migrations").glob("*.sql"))
+    subset = tmp_path / "previous"
+    subset.mkdir()
+    for sql in scripts[:previous]:
+        shutil.copy2(sql, subset / sql.name)
+    original = tmp_path / "example.db"
+    control = tmp_path / "control.db"
+
+    def seed(conn):
+        conn.execute(
+            """INSERT INTO projects(id,name,technical_notes,created_at,updated_at)
+                        VALUES ('p','纸样',?,datetime('now'),datetime('now'))""",
+            (r"D:\demo\proof",),
+        )
+        conn.execute("""INSERT INTO personal_memories(memory_id,title,content,category,verification_status,
+                        created_at,updated_at) VALUES ('m','记录','测试','goals','ai_inferred',
+                        datetime('now'),datetime('now'))""")
+        conn.execute("""INSERT INTO vault_sync_state(id,relative_path,entity_type,entity_id,last_synced_at)
+                        VALUES ('v','05-Goals/note.md','memory','m',datetime('now'))""")
+        conn.execute("""INSERT INTO ai_usage_records(id,provider,model,task_type,status,actual_cost_usd,created_at)
+                        VALUES ('a','openai','test','classify','success',0.012,datetime('now'))""")
+        conn.execute("""INSERT INTO backup_records(id,backup_type,backup_path,created_at)
+                        VALUES ('b','full_encrypted','test.pmosbak.enc',datetime('now'))""")
+
+    with DatabaseManager(original) as db:
+        assert len(MigrationRunner(db, subset).apply_pending()) == previous
+        db.write_transaction(seed)
+        rows = {
+            table: dict(db.query_one(f"SELECT * FROM {table}"))
+            for table in (
+                "projects",
+                "personal_memories",
+                "vault_sync_state",
+                "ai_usage_records",
+                "backup_records",
+            )
+        }
+        db.backup_to(control)
+    with DatabaseManager(original) as db:
+        runner = MigrationRunner(db, PROJECT_ROOT / "migrations")
+        assert len(runner.apply_pending()) == len(scripts) - previous
+        assert not runner.apply_pending()
+        assert db.query_one("PRAGMA integrity_check")[0] == "ok"
+        assert not db.query_all("PRAGMA foreign_key_check")
+        for table, before in rows.items():
+            records = db.query_all(f"SELECT * FROM {table}")
+            assert len(records) == 1
+            assert {col: records[0][col] for col in before} == before
+        assert db.query_one("SELECT base_revision FROM vault_sync_state")[0] is None
+        assert db.query_one("SELECT billing_state FROM ai_usage_records")[0] == "legacy"
+        assert db.query_one("SELECT includes_inbox FROM backup_records")[0] == 0
+        assert not db.query_all("SELECT * FROM backup_preferences")
+    with DatabaseManager(control) as db:
+        assert db.query_one("SELECT count(*) FROM schema_migrations")[0] == previous
+        for table, before in rows.items():
+            assert dict(db.query_one(f"SELECT * FROM {table}")) == before
 
 
 def test_concurrent_writes_and_reads_via_serialized_queue(runtime: MemoryOSRuntime) -> None:

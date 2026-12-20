@@ -286,7 +286,9 @@ class MemoryOSRuntime:
             self.audit,
             people=self.people,
             logger=self.logger.getChild("vault"),
+            screener=self.screener,
         )
+        self.memories.check_mirror_proposal = self.vault.versions.approval_current
         self.wiki = LLMWikiEngine(
             self.db,
             self.ai_gateway,
@@ -483,11 +485,14 @@ class MemoryOSRuntime:
                     encrypt=payload.get("encrypt"),
                     include_cas=payload.get("include_cas"),
                     include_configs=payload.get("include_configs"),
+                    include_inbox=payload.get("include_inbox"),
                     secondary_dir=payload.get("secondary_dir"),
                     offsite_dir=payload.get("offsite_dir"),
                     verify_after_create=bool(payload.get("verify_after_create", True)),
                     actor=str(payload.get("actor", "job_worker")),
                 )
+                if rec.verification_status == "failed":
+                    raise NonRetryableJobError("生成的恢复点没有通过校验")
             except Exception as exc:
                 self.automation.mark_rule_outcome("rule-encrypted-backup", "error", str(exc))
                 raise
@@ -529,6 +534,13 @@ class MemoryOSRuntime:
             return res
 
         def _handle_vault_sync(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+            if "sync_id" in payload:
+                ctx.report_progress(0.3, "正在重新核对本机与 Obsidian 对照")
+                result = self.vault.versions.resolve(**payload)
+                ctx.report_progress(
+                    1.0, "已提交本人审批" if result["decision"] == "request_approval" else "已处理这份镜像"
+                )
+                return result
             ctx.report_progress(0.3, "正在执行 SQLite <-> Obsidian Vault 双向同步")
             try:
                 imp = self.vault.sync_from_vault(actor=str(payload.get("actor", "obsidian_sync")))
@@ -536,11 +548,12 @@ class MemoryOSRuntime:
             except Exception as exc:
                 self.automation.mark_rule_outcome("rule-vault-sync", "error", str(exc))
                 raise
-            self.automation.mark_rule_outcome("rule-vault-sync", "warn_conflict" if imp.conflicts_detected else "ok", "")
+            conflicts = len(set(imp.conflict_paths) | set(exp.conflict_paths))
+            self.automation.mark_rule_outcome("rule-vault-sync", "warn_conflict" if conflicts else "ok", "")
             ctx.report_progress(1.0, "Obsidian Vault 同步与主页刷新完成")
             return {
                 "imported_from_vault": imp.imported_from_vault,
-                "conflicts_detected": imp.conflicts_detected,
+                "conflicts_detected": conflicts,
                 "exported_knowledge": exp.exported_knowledge,
                 "exported_memories": exp.exported_memories,
                 "exported_projects": exp.exported_projects,

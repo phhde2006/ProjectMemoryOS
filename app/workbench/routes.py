@@ -24,7 +24,8 @@ GET /projects projects None Page[Hit] 200 status,q,limit,cursor
 POST /projects create_project ProjectIn Book 201 -
 GET /projects/{project_id} project None Book 200 -
 PATCH /projects/{project_id} edit_project ProjectPatch Book 200 -
-GET /memories memories None Page[MemoryCard] 200 query,category,verification_status,expiration_status,min_confidence,include_inactive,limit,cursor
+GET /memories/counts memory_counts None MemoryCounts 200 -
+GET /memories memories None Page[MemoryCard] 200 query,category,verification_status,expiration_status,min_confidence,include_inactive,needs_verification,limit,cursor
 POST /memories add_memory MemoryIn MemoryFile 201 -
 GET /memories/{memory_id} memory None MemoryFile 200 -
 GET /memories/{memory_id}/revisions/{number} memory_revision None Snapshot 200 -
@@ -82,6 +83,12 @@ GET /sync/status notion None SyncStatusResponse 200 -
 POST /sync/notion/pull pull Empty Ticket 202 -
 GET /sync/conflicts mirror_conflicts None Page[MirrorClash] 200 provider,limit,cursor
 POST /sync/conflicts/{conflict_id}/resolve resolve_mirror ChooseSide Ticket 202 -
+GET /vault/resolutions vault_history None Page[VaultDecision] 200 limit,cursor
+GET /vault/resolutions/{resolution_id} vault_record None VaultRecord 200 -
+GET /vault/conflicts/{conflict_id} vault_comparison None VaultComparison 200 -
+POST /vault/conflicts/{conflict_id}/resolve resolve_vault VaultChoice Ticket 202 -
+GET /backups/scope backup_scope None BackupScope 200 -
+PATCH /backups/scope set_backup_scope BackupOption BackupScope 200 -
 GET /backups backups None Page[Backup] 200 limit,cursor
 POST /backups/{backup_id}/verify verify Empty Ticket 202 -
 GET /jobs jobs None Page[Job] 200 status,job_type,limit,cursor

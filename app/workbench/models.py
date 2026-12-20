@@ -138,14 +138,27 @@ class Mark(Data):
     filter_keys: list[Id] = []
 
 
-class Orrery(Data):
+class MemoryCounts(Data):
+    unverified: Count
+    approvals: Count
+
+
+class RecentWork(Data):
+    id: Id
+    label: str
+    updated_at: Time
+    progress: str
+    next_action: str
+
+
+class Orrery(MemoryCounts):
     as_of: Time
     watermark: Count
     identity: Hit | None
     goal: Hit | None
     marks: list[Mark] = Field(max_length=36)
     recent: Hit | None
-    approvals: Count
+    recent_work: list[RecentWork] = Field(max_length=4)
     conflicts: Count
     inbox: Count | None
 
@@ -178,6 +191,7 @@ class ProjectPatch(Patch):
 
 
 class Book(ProjectIn, Item):
+    protected_fields: list[str] = []
     goals: str
     plan_summary: str
     progress_summary: str
@@ -721,7 +735,52 @@ class ChooseSide(Data):
     resolution: Literal["keep_local", "accept_remote"]
 
 
+class VaultChoice(ChooseSide):
+    comparison: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+class VaultComparison(Item):
+    local_revision: Rev
+    base_revision: Rev | None
+    comparison: str
+    label: str
+    reason: str
+    local: str
+    remote: str
+    can_keep_local: bool
+    can_accept_remote: bool
+    needs_approval: bool
+    awaiting_approval: bool
+    body_only: bool
+
+
+class VaultDecision(Data):
+    id: Id
+    label: str
+    local_revision: Rev
+    decision: Literal["keep_local", "accept_remote", "request_approval"]
+    decided_at: Time
+
+
+class VaultRecord(VaultDecision):
+    local: str
+    remote: str
+
+
+class BackupOption(Data):
+    include_inbox: Annotated[bool, Field(strict=True)]
+
+
+class BackupScope(BackupOption):
+    rev: Rev
+    secondary: bool
+    offsite: bool
+
+
 class Backup(Data):
+    includes_inbox: bool
+    inbox_file_count: Count
+    inbox_skipped_count: Count
     id: Id
     created_at: Time
     verified_at: Time | None
@@ -844,6 +903,9 @@ class Usage(Budget):
     monthly_actual_usd: float
     monthly_estimated_usd: float
     total_calls: Count
+    retry_calls: Count
+    failed_calls: Count
+    unconfirmed_calls: Count
     total_tokens: Count
     budget_paused: bool
     timezone: Literal["UTC"]

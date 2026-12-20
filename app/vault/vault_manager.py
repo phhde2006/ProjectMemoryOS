@@ -40,6 +40,7 @@ from app.memory.models import (
     VERIFICATION_GRADE_MAP,
 )
 from app.storage.database import DatabaseManager
+from app.vault.versions import END, VaultVersions, _hash, _read, _regular, _replace_checked
 from app.vault.markdown_io import (
     compute_body_checksum,
     parse_markdown_note,
@@ -114,6 +115,7 @@ class VaultManager:
         audit: AuditManager,
         people: PeopleManager | None = None,
         logger: logging.Logger | None = None,
+        screener=None,
     ) -> None:
         self._vault_dir = Path(vault_dir).expanduser().resolve()
         self._db = db
@@ -124,6 +126,7 @@ class VaultManager:
         self._audit = audit
         self._people = people
         self._logger = logger or logging.getLogger("pmos.vault")
+        self.versions = VaultVersions(self, screener)
 
     @property
     def vault_dir(self) -> Path:
@@ -250,6 +253,7 @@ class VaultManager:
         entity_id: str,
         file_checksum: str,
         db_checksum: str,
+        file_digest: str,
         sync_status: str = "synced",
         conflict_note: str = "",
     ) -> None:
@@ -260,9 +264,9 @@ class VaultManager:
                 """
                 INSERT INTO vault_sync_state (
                     id, relative_path, entity_type, entity_id,
-                    file_checksum, db_checksum, last_synced_at, sync_status, conflict_note
+                    file_checksum, db_checksum, last_synced_at, sync_status, conflict_note, file_digest
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(relative_path) DO UPDATE SET
                     entity_type = excluded.entity_type,
                     entity_id = excluded.entity_id,
@@ -270,7 +274,8 @@ class VaultManager:
                     db_checksum = excluded.db_checksum,
                     last_synced_at = excluded.last_synced_at,
                     sync_status = excluded.sync_status,
-                    conflict_note = excluded.conflict_note
+                    conflict_note = excluded.conflict_note,
+                    file_digest = excluded.file_digest
                 """,
                 (
                     str(uuid.uuid4()),
@@ -282,6 +287,7 @@ class VaultManager:
                     now,
                     sync_status,
                     conflict_note[:500],
+                    file_digest,
                 ),
             )
 
@@ -292,24 +298,40 @@ class VaultManager:
     # ------------------------------------------------------------------
     def _write_managed(self, rel, fm, text):
         path = self._vault_dir / rel
-        if not path.resolve().is_relative_to(self._vault_dir.resolve()) or any(
-            p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in [path, *path.parents]
-        ):
+        if not _regular(path, self._vault_dir.resolve()):
             raise FileExistsError("镜像目标不安全")
         row = self._db.query_one("SELECT * FROM vault_sync_state WHERE relative_path=?", (rel,))
         if row and row["sync_status"] == "conflict":
             return False
-        if path.exists():
-            old = parse_markdown_note(path.read_text(encoding="utf-8"))
-            if (not row or old.body_checksum != row["file_checksum"] or
-                    old.frontmatter.get("pmos_id") != fm["pmos_id"] or
-                    row["entity_id"] != fm["pmos_id"]):
-                if row:
-                    self._db.write_transaction(lambda db: db.execute(
-                        "UPDATE vault_sync_state SET sync_status='conflict' WHERE relative_path=?", (rel,)))
-                return False
-        _atomic_write_text(path, text)
-        return True
+        try:
+            raw = _read(path)
+            text = text.replace("\r\n", "\n")
+            if not row and raw is None:
+                return _replace_checked(path, None, text)
+            if raw is not None and row and row["entity_id"] == fm["pmos_id"]:
+                old = parse_markdown_note(raw)
+                matches = (
+                    _hash(raw) == row["file_digest"]
+                    if row["file_digest"]
+                    else old.body_checksum == row["file_checksum"]
+                )
+                if (
+                    matches
+                    and old.frontmatter.get("pmos_id") == fm["pmos_id"]
+                    and old.frontmatter.get("pmos_entity") == fm["pmos_entity"]
+                    and (raw == text or _replace_checked(path, raw, text))
+                ):
+                    return True
+        except (OSError, ValueError):
+            if not row:
+                raise
+        if row:
+            self._db.write_transaction(
+                lambda db: db.execute(
+                    "UPDATE vault_sync_state SET sync_status='conflict' WHERE relative_path=?", (rel,)
+                )
+            )
+        return False
 
     def write_source_note(
         self,
@@ -356,6 +378,7 @@ class VaultManager:
             entity_id=source_id,
             file_checksum=csum,
             db_checksum=csum,
+            file_digest=_hash(full_md.replace("\r\n", "\n")),
         )
         return rel_path
 
@@ -384,6 +407,7 @@ class VaultManager:
             "## 核心内容与摘要",
             "",
             record.content,
+            END.format(record.id),
             "",
         ]
         if record.core_concepts:
@@ -459,23 +483,9 @@ class VaultManager:
             "revision": record.current_revision,
             "pmos_checksum": csum,
         }
-        if not self._write_managed(rel_path, fm, render_markdown_note(fm, body)):
-            return ""
-        # 更新知识表中的 vault_note_path 与 checksum（不递增版本号）
-        self._db.write_transaction(
-            lambda conn: conn.execute(
-                "UPDATE knowledge SET vault_note_path = ?, vault_checksum = ? WHERE id = ?",
-                (rel_path, csum, record.id),
-            )
+        return self.versions.publish(
+            rel_path, "knowledge", record.id, record, render_markdown_note(fm, body)
         )
-        self._record_sync_state(
-            relative_path=rel_path,
-            entity_type="knowledge",
-            entity_id=record.id,
-            file_checksum=csum,
-            db_checksum=csum,
-        )
-        return rel_path
 
     def write_memory_note(self, memory: PersonalMemoryRecord) -> str:
         self.initialize_vault()
@@ -496,6 +506,7 @@ class VaultManager:
             f"# {memory.title or memory.category.value}",
             "",
             memory.content,
+            END.format(memory.memory_id),
             "",
             "## 记忆元数据与来源追溯",
             f"- **模块分类**：`{memory.category.value}`",
@@ -532,22 +543,9 @@ class VaultManager:
             "revision": memory.current_revision,
             "pmos_checksum": csum,
         }
-        if not self._write_managed(rel_path, fm, render_markdown_note(fm, body)):
-            return ""
-        self._db.write_transaction(
-            lambda conn: conn.execute(
-                "UPDATE personal_memories SET vault_note_path = ?, vault_checksum = ? WHERE memory_id = ?",
-                (rel_path, csum, memory.memory_id),
-            )
+        return self.versions.publish(
+            rel_path, "memory", memory.memory_id, memory, render_markdown_note(fm, body)
         )
-        self._record_sync_state(
-            relative_path=rel_path,
-            entity_type="memory",
-            entity_id=memory.memory_id,
-            file_checksum=csum,
-            db_checksum=csum,
-        )
-        return rel_path
 
     def write_project_note(self, project: Project) -> str:
         self.initialize_vault()
@@ -597,7 +595,8 @@ class VaultManager:
             "updated_at": project.updated_at,
             "pmos_checksum": csum,
         }
-        if not self._write_managed(rel_path, fm, render_markdown_note(fm, body)):
+        full_md = render_markdown_note(fm, body)
+        if not self._write_managed(rel_path, fm, full_md):
             return ""
         self._db.write_transaction(
             lambda conn: conn.execute(
@@ -611,6 +610,7 @@ class VaultManager:
             entity_id=project.id,
             file_checksum=csum,
             db_checksum=csum,
+            file_digest=_hash(full_md.replace("\r\n", "\n")),
         )
         return rel_path
 
@@ -712,7 +712,8 @@ class VaultManager:
             "updated_at": person.updated_at,
             "pmos_checksum": csum,
         }
-        if not self._write_managed(rel_path, fm, render_markdown_note(fm, body)):
+        full_md = render_markdown_note(fm, body)
+        if not self._write_managed(rel_path, fm, full_md):
             return ""
         self._db.write_transaction(
             lambda conn: conn.execute(
@@ -726,6 +727,7 @@ class VaultManager:
             entity_id=person.id,
             file_checksum=csum,
             db_checksum=csum,
+            file_digest=_hash(full_md.replace("\r\n", "\n")),
         )
         return rel_path
 
@@ -1008,30 +1010,33 @@ class VaultManager:
         self.initialize_vault()
         k_items = self._knowledge.list_knowledge(limit=1000)
         title_map = {k.id: k.title for k in k_items}
-        for k in k_items:
-            self.write_knowledge_note(k, title_lookup=title_map)
+        k_written = sum(bool(self.write_knowledge_note(k, title_lookup=title_map)) for k in k_items)
 
         m_items = self._memories.list_memories(include_inactive=False, limit=1000)
-        for m in m_items:
-            self.write_memory_note(m)
+        m_written = sum(bool(self.write_memory_note(m)) for m in m_items)
 
         p_items = self._projects.list_projects(limit=500)
-        for p in p_items:
-            self.write_project_note(p)
+        p_written = sum(bool(self.write_project_note(p)) for p in p_items)
 
         people_count = 0
         if self._people is not None:
             people_items = self._people.list_people(include_archived=False, limit=500)
-            for person in people_items:
-                self.write_person_note(person)
-            people_count = len(people_items)
+            people_count = sum(bool(self.write_person_note(person)) for person in people_items)
 
         self.refresh_knowledge_map()
         self.refresh_homepage()
+        pending = [
+            r["relative_path"]
+            for r in self._db.query_all(
+                "SELECT relative_path FROM vault_sync_state WHERE sync_status='conflict' ORDER BY relative_path"
+            )
+        ]
         return VaultSyncReport(
-            exported_knowledge=len(k_items),
-            exported_memories=len(m_items),
-            exported_projects=len(p_items),
+            conflicts_detected=len(pending),
+            conflict_paths=pending,
+            exported_knowledge=k_written,
+            exported_memories=m_written,
+            exported_projects=p_written,
             exported_people=people_count,
             homepage_updated=True,
             knowledge_map_updated=True,
@@ -1043,123 +1048,18 @@ class VaultManager:
         imported = 0
         conflict_paths: list[str] = []
 
-        for folder in ("02-Knowledge", "05-Goals", "06-Experiences", "99-System"):
-            base = self._vault_dir / folder
-            if not base.is_dir():
-                continue
-            for md_file in sorted(base.glob("*.md")):
-                rel = md_file.relative_to(self._vault_dir).as_posix()
-                if (not md_file.resolve().is_relative_to(self._vault_dir.resolve())
-                        or md_file.is_symlink() or base.is_symlink() or getattr(base,"is_junction",lambda:False)()):
-                    continue
-                parsed = parse_markdown_note(md_file.read_text(encoding="utf-8", errors="replace"))
-                entity = str(parsed.frontmatter.get("pmos_entity") or "").strip().lower()
-                pmos_id = str(parsed.frontmatter.get("pmos_id") or "").strip()
-                if not entity or not pmos_id:
-                    continue
-
-                state_row = self._db.query_one(
-                    "SELECT * FROM vault_sync_state WHERE relative_path = ?", (rel,)
-                )
-                if (not state_row or state_row["entity_id"] != pmos_id or state_row["entity_type"] != entity
-                        or state_row["sync_status"] == "conflict" or md_file.is_symlink()):
-                    conflict_paths.append(rel)
-                    continue
-                last_file_csum = state_row["file_checksum"] if state_row is not None else ""
-                last_db_csum = state_row["db_checksum"] if state_row is not None else ""
-                if parsed.body_checksum == last_file_csum:
-                    continue
-
-                if entity == "knowledge":
-                    rec = self._knowledge.get_knowledge(pmos_id)
-                    if rec is None:
-                        continue
-                    # 若数据库端自上次同步后也被改动，则报冲突不覆盖
-                    if last_db_csum and rec.vault_checksum and rec.vault_checksum != last_db_csum:
-                        conflict_paths.append(rel)
-                        self._record_sync_state(
-                            relative_path=rel,
-                            entity_type="knowledge",
-                            entity_id=pmos_id,
-                            file_checksum=parsed.body_checksum,
-                            db_checksum=rec.vault_checksum,
-                            sync_status="conflict",
-                            conflict_note="SQLite 与 Obsidian 文件双向均已修改，已保留双方版本待人工裁决",
-                        )
-                        continue
-                    new_title = str(parsed.frontmatter.get("title") or rec.title).strip()
-                    self._knowledge.update_knowledge(
-                        pmos_id,
-                        title=new_title,
-                        content=parsed.body,
-                        vault_note_path=rel,
-                        vault_checksum=parsed.body_checksum,
-                        change_reason=f"同步自 Obsidian 手动编辑 ({rel})",
-                        actor=actor,
-                        operation="vault_sync",
-                    )
-                    self._record_sync_state(
-                        relative_path=rel,
-                        entity_type="knowledge",
-                        entity_id=pmos_id,
-                        file_checksum=parsed.body_checksum,
-                        db_checksum=parsed.body_checksum,
-                        sync_status="synced",
-                    )
-                    imported += 1
-
-                elif entity == "memory":
-                    mem = self._memories.get_memory(pmos_id)
-                    if mem is None:
-                        continue
-                    if last_db_csum and mem.vault_checksum and mem.vault_checksum != last_db_csum:
-                        conflict_paths.append(rel)
-                        self._record_sync_state(
-                            relative_path=rel,
-                            entity_type="memory",
-                            entity_id=pmos_id,
-                            file_checksum=parsed.body_checksum,
-                            db_checksum=mem.vault_checksum,
-                            sync_status="conflict",
-                            conflict_note="SQLite 记忆与 Obsidian 文件双向均已修改，拒绝静默覆盖",
-                        )
-                        continue
-                    # 提取正文第一段（去掉末尾“## 记忆元数据与来源追溯”）
-                    clean_body = parsed.body.split("## 记忆元数据与来源追溯")[0].strip()
-                    lines = clean_body.splitlines()
-                    if lines and lines[0].startswith("# "):
-                        clean_body = "\n".join(lines[1:]).strip()
-                    if clean_body and mem.verification_grade == "A":
-                        self._memories.create_pending_approval(
-                            action_type="memory_update_user_stated", target_type="personal_memory",
-                            target_id=pmos_id, summary="Obsidian 提议修改已确认记忆",
-                            payload={"memory_id":pmos_id,"content":clean_body,"change_reason":"镜像编辑"},
-                            requested_by="obsidian_sync",
-                        )
-                        self._db.write_transaction(lambda db: db.execute(
-                            "UPDATE vault_sync_state SET sync_status='conflict' WHERE relative_path=?", (rel,)))
-                        conflict_paths.append(rel)
-                        continue
-                    if clean_body:
-                        self._memories.update_memory(
-                            pmos_id,
-                            content=clean_body,
-                            vault_note_path=rel,
-                            vault_checksum=parsed.body_checksum,
-                            change_reason=f"同步自 Obsidian 手动编辑 ({rel})",
-                            explicit_user_confirmation=False,
-                            actor="obsidian_sync",
-                            operation="update",
-                        )
-                        self._record_sync_state(
-                            relative_path=rel,
-                            entity_type="memory",
-                            entity_id=pmos_id,
-                            file_checksum=parsed.body_checksum,
-                            db_checksum=parsed.body_checksum,
-                            sync_status="synced",
-                        )
-                        imported += 1
+        # Only SQLite-registered paths are allowed to address a local entity.
+        rows = self._db.query_all(
+            """SELECT relative_path FROM vault_sync_state
+            WHERE entity_type IN ('knowledge','memory') ORDER BY relative_path"""
+        )
+        for row in rows:
+            rel = row["relative_path"]
+            state = self.versions.pull(rel, actor)
+            if state == "imported":
+                imported += 1
+            elif state == "conflict":
+                conflict_paths.append(rel)
 
         return VaultSyncReport(
             imported_from_vault=imported,

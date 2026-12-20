@@ -16,6 +16,7 @@ type State = {
   msg: string;
   busy: boolean;
   locked: boolean;
+  leave: (() => void) | null;
   simple: boolean;
   angle: number;
   go: (space: string, id?: string, tab?: string, filters?: string[]) => void;
@@ -29,28 +30,37 @@ export const useDesk = create<State>((set, get) => ({
   msg: "",
   busy: false,
   locked: true,
+  leave: null,
   simple: false,
   angle: 0,
-  go: (space, id, tab, filters) => {
-    const { place, trail } = get();
-    if (!space) return;
-    const preserve = id && place.space === space;
-    set({
-      place: {
-        space,
-        id,
-        tab: tab ?? (preserve ? place.tab : undefined),
-        filters: filters ?? (preserve ? place.filters : undefined),
-      },
-      trail: [...trail.slice(-11), place],
-      pop: "",
-    });
+  go: (space, id, tab, filters) =>
+    protect(() => {
+      const { place, trail } = get();
+      if (!space) return;
+      const preserve = id && place.space === space;
+      set({
+        place: {
+          space,
+          id,
+          tab: tab ?? (preserve ? place.tab : undefined),
+          filters: filters ?? (preserve ? place.filters : undefined),
+        },
+        trail: [...trail.slice(-11), place],
+        pop: "",
+      });
+    }),
+  back: () => {
+    if (["quick", "search"].includes(get().pop)) return set({ pop: "" });
+    protect(() =>
+      set((s) =>
+        s.pop ? { pop: "" } : { place: s.trail.at(-1) || { space: "home" }, trail: s.trail.slice(0, -1) },
+      ),
+    );
   },
-  back: () =>
-    set((s) =>
-      s.pop ? { pop: "" } : { place: s.trail.at(-1) || { space: "home" }, trail: s.trail.slice(0, -1) },
-    ),
-  modal: (pop) => set({ pop }),
+  modal: (pop) => {
+    if (pop === "search" && (!get().pop || get().pop === "quick")) set({ pop });
+    else protect(() => set({ pop }));
+  },
 }));
 export const desk = useDesk.getState;
 let timer = 0;
@@ -62,7 +72,31 @@ export function say(msg: string) {
 let channel: any;
 const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; t: number }>();
 export const native = (action: string) => channel?.native(action);
+// Only the presence of unsaved work crosses the native boundary. Never persist a draft.
+const drafts = new Map<HTMLFormElement, () => void>();
+export function markDraft(form: HTMLFormElement, discard?: () => void) {
+  const before = drafts.size;
+  if (discard) drafts.set(form, discard);
+  else drafts.delete(form);
+  if (!!before !== !!drafts.size) native(drafts.size ? "dirty" : "clean");
+}
+export function protect(next: () => void, scope?: Element | null) {
+  const targets = [...drafts.keys()].filter((form) => !scope || scope.contains(form));
+  if (!targets.length) return next();
+  if (desk().busy) return say("正在保存，请稍等");
+  useDesk.setState({
+    leave: () => {
+      useDesk.setState({ leave: null });
+      for (const form of targets) {
+        drafts.get(form)?.();
+        markDraft(form);
+      }
+      next();
+    },
+  });
+}
 export function lock() {
+  drafts.clear();
   for (const p of pending.values()) {
     clearTimeout(p.t);
     p.reject(new Error("工作台已锁定"));
@@ -71,6 +105,7 @@ export function lock() {
   db.clear();
   useDesk.setState({
     locked: true,
+    leave: null,
     place: { space: "home" },
     trail: [],
     pop: "",
@@ -132,6 +167,10 @@ export function connect() {
               "activity",
               "agents",
               "mirror_conflicts",
+              "vault_comparison",
+              "vault_history",
+              "vault",
+              "backup_scope",
               "inbox",
             ].includes(String(q.queryKey[0]))),
       });
@@ -139,14 +178,17 @@ export function connect() {
     void open();
   });
 }
-export function call(op: string, args: Row = {}): Promise<any> {
-  if (!channel) return Promise.reject(new Error("需要本机桌面连接"));
-  const requestId =
+export function requestNumber(): string {
+  return (
     crypto.randomUUID?.() ||
     "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
       const x = crypto.getRandomValues(new Uint8Array(1))[0] & 15;
       return (c === "x" ? x : (x & 3) | 8).toString(16);
-    });
+    })
+  );
+}
+export function call(op: string, args: Row = {}, requestId = requestNumber()): Promise<any> {
+  if (!channel) return Promise.reject(new Error("需要本机桌面连接"));
   return new Promise((resolve, reject) => {
     const t = window.setTimeout(() => {
       pending.delete(requestId);
@@ -162,12 +204,13 @@ export async function change(
   path: Row = {},
   rev?: number,
   msg = "已保存到本机",
+  requestId?: string,
 ) {
   if (desk().busy) return;
   useDesk.setState({ busy: true });
   try {
-    const result = await call(op, { body, path, rev });
-    say(result.approval_id ? "已放进待确认，原文保留" : msg);
+    const result = await call(op, { body, path, rev }, requestId);
+    say(result.approval_id ? "已送到修改审批，原文保留" : msg);
     void db.invalidateQueries({
       predicate: (q) => !["thumbnail", "preview"].includes(String(q.queryKey[0])),
     });

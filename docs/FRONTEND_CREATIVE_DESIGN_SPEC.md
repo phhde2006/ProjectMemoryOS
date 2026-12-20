@@ -559,6 +559,48 @@ flowchart LR
 
 ## 7. 给 GPT 的后端实现契约与接口增量规格
 
+### 7.0 工作台实现补记 · 迁移 012–014
+
+以下补记对应 v2.1.0 之后的未发布源码。其余章节保留 v2.0.0 基线审计和原始设计目标。开发时以 [工作台路由表](../app/workbench/routes.py)、[响应模型](../app/workbench/models.py) 和自动化用例为准。下列地址共用 `/api/v1` 前缀，仅通过 Qt WebChannel 交给私有 ASGI 应用。不能把这些操作挂在外部客户端使用的服务器上。
+
+| 界面与操作 | 请求和成功响应 | 状态与约束 |
+| --- | --- | --- |
+| 最近工作 | `GET /spatial/orrery` → 200 `Orrery`，新增 `recent_work: list[RecentWork]`、`unverified: int` | 在选入星仪的进行中项目中按 `updated_at DESC,id DESC` 取前四项。`RecentWork` 有 `id,label,updated_at,progress,next_action`。进展和计划先脱敏再截至 140 字。续写必须读完整 `Book` 及 `rev`，不能把截断文案写回去 |
+| 保存项目 | `PATCH /projects/{project_id}`，如 `{"description":"第二次打样"}` → 200 `Book` | `protected_fields` 列出不能编辑的字段。对比打开编辑器时的原值，只发送改变的键。未传值保留，未遮罩文本可显式清空。空变更或 null 返回 422，伪造受保护值返回 403。缺版本为 428，版本过期为 412 |
+| 分开计数 | `GET /memories/counts` → 200 `{"unverified":7,"approvals":1}`，示例值 | `GET /memories?needs_verification=true` 与第一项共用有效期、可信度条件。`GET /approvals?status=pending` 对应第二项。前者是仍有效的 C/D 级记忆，后者是待处理申请 |
+| 录入与恢复笔记 | `POST /knowledge` → 201 `Article`。`GET /knowledge/{knowledge_id}/revisions/{number}` → 200 `Snapshot`。`POST /knowledge/{knowledge_id}/rollback`，如 `{"target_revision":1,"reason":"找回原稿"}` → 200 `Article` | 路径键为 `knowledge_id`。同一未改动草稿重试复用操作编号。保存成功关闭编辑器。恢复需当前版本及本人确认，结果追加修订 |
+| 同步对照 | `GET /vault/conflicts/{conflict_id}` → 200 `VaultComparison` | 只读已登记的知识与记忆。包含 `rev,base_revision,local_revision,local,remote,body_only,can_keep_local,can_accept_remote,needs_approval,awaiting_approval,comparison` 等字段。不可读取的正文不允许确认 |
+| 单条裁决 | `POST /vault/conflicts/{conflict_id}/resolve`，提交 `resolution` 及对照返回的 64 位小写十六进制 `comparison` → 202 `Ticket` | `resolution` 仅允许 `keep_local` 或 `accept_remote`。本机逐条确认。失效的对照返回 409，排队后有变动则任务失败，刷新对照后再操作。选择 A 级记忆的新正文后先送交审批 |
+| 裁决回看 | `GET /vault/resolutions?limit=8` → 200 `Page[VaultDecision]`，`GET /vault/resolutions/{resolution_id}` → 200 `VaultRecord` | 列表仅含编号、标题、本机版本、决定与时间。按需读取裁决时脱敏后的两份正文，不下发 Markdown 文件头。`request_approval` 仅表示送审 |
+| 原稿范围 | `GET /backups/scope` 或 `PATCH /backups/scope`，如 `{"include_inbox":true}` → 200 `BackupScope` | 返回 `rev,include_inbox,secondary,offsite`。修改需要当前版本和本机确认。`GET /backups` 的每个恢复点新增 `includes_inbox,inbox_file_count,inbox_skipped_count`。范围以备份执行时的设置为准 |
+| 费用 | `GET /system/usage` → 200 `Usage` | 新增 `retry_calls,failed_calls,unconfirmed_calls`，按 UTC 本月统计。相同请求组的每次尝试使用独立行，可能同时属于重试和失败，不可相加推算请求总数 |
+
+Qt 桥用 `requestId` 传递 UUID，由宿主映射至 `Idempotency-Key`，`rev` 则映射至 `If-Match: "r3"` 这样的强版本条件。写入和回执落在同一 SQLite 事务内。重复编号与不同请求体组合返回 409。回执已经持久化、原响应已从内存淘汰时先刷新核对。分页沿用有界、不透明的 `cursor`，每页 1–100 条。锁屏撤销会话，未保存草稿和正文缓存不跨会话保留。
+
+```mermaid
+flowchart TD
+    A[读取已登记笔记和 SQLite 修订] --> B{能否核对共同基线}
+    B -->|否| C[冻结自动覆盖，保留双方]
+    B -->|是| D{哪一端发生变化}
+    D -->|两端| C
+    D -->|仅本机| E[写入前再次核对磁盘原稿]
+    D -->|仅镜像且正文边界可靠| F{已确认的记忆}
+    D -->|都没改| Z[保持原样]
+    C --> G[逐条对照，原生确认，后台复核]
+    G -->|已过期| C
+    G -->|保留本机| E
+    G -->|采用镜像| F
+    F -->|是| H[本机逐条审批并复核原稿]
+    F -->|否| I[追加本机修订]
+    H -->|批准且版本一致| I
+    H -->|已变动| C
+    E -->|落盘时又发生编辑| C
+    E -->|成功| J[登记新的共同基线]
+    I --> J
+```
+
+可重复检查见 `tests/test_workbench_safety.py`、`tests/test_inbox_backup.py`、`tests/test_ai_attempts.py`、`tests/test_database_and_migrations.py` 和 `workbench/smoke.py`。界面验收须同时核实名单中的全部姓名、两端原文、表单保存后的抽屉数量与真实数据库记录。
+
 ### 7.1 基线审计与存量路由全表
 
 以下清单来自 `app/api/server.py:create_app` 装饰器的静态扫描，行号指处理函数。共 **53** 个操作，GET 24、POST 25、PATCH 4。除 `/health`，默认通过 `auth_dep`。本章表格的绝对前缀统一为 **`/api/v1`**。无前缀的 `/people` 即 `/api/v1/people`。路由表的「直」可沿用安全返回，「投」复用服务、为新工作面换安全投影，「改」需要领域或事务改造，「留」只保留原生/旧客户端，SPA 无权调用。旧客户端仍看旧契约，涉及安全的强制收紧见 §7.5、§8。

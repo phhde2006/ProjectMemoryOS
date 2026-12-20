@@ -20,6 +20,7 @@
 - `cas/objects/...`（全部不可变 SHA-256 托管资产对象）
 - `config/*.yaml`（全部无密钥运行配置）
 - `manifest.json`（逐文件 SHA-256 摘要、迁移版本与元数据清单）
+- 可选的 `vault/00-Inbox/` 原稿与子目录中的附件。只允许进入加密包，默认关闭。详见[收件箱选项与隔离恢复](RECOVERY_GUIDE.md#inbox)。
 
 ---
 
@@ -38,6 +39,8 @@
   --secondary-dir "D:\PMOS_Backups_Secondary" `
   --offsite-dir "D:\CloudSync\PMOS_Encrypted_Backups"
 ```
+
+需要本次包含收件箱时使用 `.\.venv\Scripts\python.exe scripts\backup_tool.py create --include-inbox`。本次排除使用 `--no-include-inbox`，省略参数沿用工作台或配置。若已配置第二本地或异地目录，这些副本也会包含相同密文。恢复时即便指定 `--overwrite`，也不合并已有的 `vault/00-Inbox/`。
 
 ### 2.2 独立导出 AES-256 主密钥（强烈建议首次备份后立即离线保管）
 ```powershell

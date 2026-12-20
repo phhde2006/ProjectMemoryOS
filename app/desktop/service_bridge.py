@@ -844,8 +844,12 @@ class DesktopServiceBridge:
         )
         return str(updated)
 
-    def trigger_backup_job(self, *, target_dir: str | None = None) -> JobRecord:
-        payload: dict[str, Any] = {"actor": self.ACTOR}
+    def trigger_backup_job(
+        self, *, target_dir: str | None = None, include_inbox: bool | None = None
+    ) -> JobRecord:
+        payload: dict[str, Any] = {"actor": self.ACTOR, "encrypt": True}
+        if include_inbox is not None:
+            payload["include_inbox"] = include_inbox
         if target_dir and target_dir.strip():
             payload["target_dir"] = target_dir.strip()
         return self._runtime.jobs.submit_job(

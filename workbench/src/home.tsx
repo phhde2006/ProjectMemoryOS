@@ -10,13 +10,11 @@ import {
   Layers3,
   UserRound,
   NotebookPen,
-  ScanLine,
   FolderOpen,
   RefreshCw,
-  BookOpen,
 } from "lucide-react";
 import { useRead, desk, useDesk, jump, type Row, change, time } from "./bridge";
-import { Result, kindNames, colors } from "./ui";
+import { Result, kindNames, colors, useDiameter } from "./ui";
 const tau = Math.PI * 2;
 export function Star() {
   return (
@@ -113,6 +111,65 @@ const Porcelain = memo(function Porcelain() {
 });
 const kinds = ["project", "memory", "asset_group", "people_group"];
 const glyphs = [FolderOpen, NotebookPen, Layers3, UserRound];
+// Reserve the core, every bead and each accepted label in screen pixels.
+// Suppressed names stay available through focus, the paper slip and the index.
+function placeLabels(points, size: number, choice?: string) {
+  const used = [
+    { x: 0, y: 0, r: size * 0.114 },
+    ...points.map((p) => ({ x: p.x, y: p.y, r: p.id === choice ? 24 : p.i === 1 ? 10 : 16 })),
+  ];
+  const labels = new Map<string, { dx: number; dy: number; width: number }>();
+  const order = [...points].sort(
+    (a, b) => Number(b.id === choice) - Number(a.id === choice) || a.i - b.i || b.weight - a.weight,
+  );
+  for (const p of order) {
+    if (labels.size >= (size < 490 ? 4 : 7)) break;
+    const space = Math.min(size < 500 ? 82 : 110, 22 + [...p.label].length * 13);
+    const offset = p.id === choice ? 28 : p.i === 1 ? 15 : 21;
+    const sy = p.y >= 0 ? 1 : -1,
+      sx = p.x >= 0 ? 1 : -1;
+    let placed = false;
+    for (const width of p.id === choice ? [space, Math.min(space, 64)] : [space]) {
+      const dy = sy * (offset + 13),
+        dx = sx * (offset + width / 2);
+      for (const [u, v] of [
+        [0, dy],
+        [0, -dy],
+        [dx, 0],
+        [-dx, 0],
+        [dx * 0.66, dy],
+        [-dx * 0.66, -dy],
+      ]) {
+        const x = p.x + u,
+          y = p.y + v;
+        if (Math.abs(x) + width / 2 > size / 2 - 1 || Math.abs(y) + 14 > size / 2) continue;
+        if (
+          used.some(
+            (c) =>
+              Math.hypot(Math.max(0, Math.abs(x - c.x) - width / 2), Math.max(0, Math.abs(y - c.y) - 13)) <
+              c.r + 3,
+          )
+        )
+          continue;
+        if (
+          points.some((q) => {
+            const t = labels.get(q.id);
+            return (
+              t && Math.abs(q.x + t.dx - x) < (width + t.width) / 2 + 5 && Math.abs(q.y + t.dy - y) < 31
+            );
+          })
+        )
+          continue;
+        labels.set(p.id, { dx: u, dy: v, width });
+        placed = true;
+        break;
+      }
+      if (placed) break;
+    }
+  }
+  return labels;
+}
+
 function Wheel({ marks, select, selected, identity }) {
   const ref = useRef<HTMLDivElement>(null),
     drag = useRef<any>(null),
@@ -147,7 +204,12 @@ function Wheel({ marks, select, selected, identity }) {
     [marks],
   );
   const tick = slots.length ? tau / Math.max(8, slots.length) : tau / 12;
-  const taken: number[][] = [];
+  const diameter = useDiameter(ref);
+  const points = slots.map((m) => {
+    const r = ([111, 179, 242, 242][m.i] * diameter) / 640;
+    return { ...m, x: Math.cos(m.t + theta) * r, y: Math.sin(m.t + theta) * r };
+  });
+  const labels = placeLabels(points, diameter, selected?.id);
   return (
     <div className="wheel-wrap">
       <div
@@ -194,45 +256,42 @@ function Wheel({ marks, select, selected, identity }) {
           <Star />
           <span>我</span>
         </button>
-        {[...slots]
-          .sort((a, b) => Number(b.id === selected?.id) - Number(a.id === selected?.id))
-          .map((m) => {
-            const t = m.t + theta,
-              r = [111, 179, 242, 242][m.i],
-              x = Math.cos(t) * r,
-              y = Math.sin(t) * r;
-            const chosen = m.id === selected?.id;
-            const label =
-              (chosen || taken.length < 7) &&
-              taken.every(([a, b]) => Math.abs(a - x) > 146 || Math.abs(b - y) > 78);
-            if (label) taken.push([x, y]);
-            const Icon = glyphs[m.i];
-            return (
-              <button
-                key={m.id}
-                style={{ left: 50 + x / 6.4 + "%", top: 50 + y / 6.4 + "%", "--hue": colors[m.i] } as any}
-                className={"marker m" + m.i + (chosen ? " chosen" : "")}
-                aria-pressed={chosen}
-                title={m.label}
-                onFocus={() => select(m)}
-                onClick={() => select(m)}
-                onDoubleClick={() => jump(m)}
+        {points.map((m) => {
+          const chosen = m.id === selected?.id;
+          const label = labels.get(m.id);
+          const Icon = glyphs[m.i];
+          return (
+            <button
+              key={m.id}
+              style={{ left: diameter / 2 + m.x, top: diameter / 2 + m.y, "--hue": colors[m.i] } as any}
+              aria-label={m.label}
+              className={"marker m" + m.i + (chosen ? " chosen" : "")}
+              aria-pressed={chosen}
+              title={m.label}
+              onFocus={() => select(m)}
+              onClick={() => select(m)}
+              onDoubleClick={() => jump(m)}
+            >
+              <span
+                className="bead"
+                style={{
+                  width: chosen ? 36 : m.i === 1 ? 9 + 6 * m.weight : 18 + 8 * m.weight,
+                  height: chosen ? 36 : m.i === 1 ? 9 + 6 * m.weight : 18 + 8 * m.weight,
+                }}
               >
+                {chosen || m.i !== 1 ? <Icon size={chosen ? 18 : 13} /> : null}
+              </span>
+              {label && (
                 <span
-                  className="bead"
-                  style={{
-                    width: chosen ? 36 : m.i === 1 ? 9 + 6 * m.weight : 18 + 8 * m.weight,
-                    height: chosen ? 36 : m.i === 1 ? 9 + 6 * m.weight : 18 + 8 * m.weight,
-                  }}
+                  className="tag"
+                  style={{ left: 22 + label.dx, top: 22 + label.dy, maxWidth: label.width }}
                 >
-                  {chosen || m.i !== 1 ? <Icon size={chosen ? 18 : 13} /> : null}
-                </span>
-                <span className={"tag " + (y > 175 ? "above " : "") + (label ? "" : "hover-label")}>
                   {m.label}
                 </span>
-              </button>
-            );
-          })}
+              )}
+            </button>
+          );
+        })}
       </div>
       <div className="nudge">
         <button onClick={() => settle(theta - tick)} aria-label="逆时针">
@@ -284,13 +343,20 @@ function Station() {
   const lanes = useRead("suite");
   const rows = lanes.data?.items || [];
   const active = rows.filter((r) => r.enabled);
+  const conflicts = rows.reduce((n, r) => n + r.conflict_count, 0);
   return (
     <section className="station">
       <div className="row">
         <button className="tlink" onClick={() => desk().go("sync")}>
           同步与备份 <ArrowUpRight size={16} />
         </button>
-        <div className="vent" />
+        {conflicts ? (
+          <button className="text mirror-alert" onClick={() => desk().go("sync", undefined, "clash")}>
+            镜像分歧 {conflicts} <ArrowUpRight size={14} />
+          </button>
+        ) : (
+          <div className="vent" />
+        )}
       </div>
       <div className="lanes">
         {rows.map((r) => (
@@ -320,10 +386,22 @@ export function Home() {
   const marks = d?.marks || [];
   const selected =
     marks.find((m) => m.id === pick?.id) || marks.find((m) => m.id === d?.recent?.id) || marks[0];
-  const project = useRead("project", { project_id: selected?.id }, {}, selected?.kind === "project");
+  const recent = d?.recent_work ?? [];
+  const at = recent.findIndex((r) => r.id === selected?.id);
+  const next = (direction: number) =>
+    set(recent[at === -1 ? 0 : (at + direction + recent.length) % recent.length]);
+  const isProject = selected?.kind === "project";
+  const project = useRead("project", { project_id: selected?.id }, {}, isProject && at < 0);
+  const work =
+    recent[at] ??
+    (isProject &&
+      project.data && {
+        progress: project.data.progress_summary,
+        next_action: project.data.plan_summary,
+        updated_at: project.data.updated_at,
+      });
   const memory = useRead("memory", { memory_id: selected?.id }, {}, selected?.kind === "memory");
-  const info =
-    selected?.kind === "project" ? project.data : selected?.kind === "memory" ? memory.data : null;
+  const info = selected?.kind === "memory" ? memory.data : null;
   return (
     <main className="home">
       <div className="stage">
@@ -386,48 +464,93 @@ export function Home() {
       </div>
       <div className="rail">
         <article className="slip">
-          <div className="row">
+          <div className="row recent-head">
             <small>
-              {selected ? kindNames[selected.kind] + "读签" : "第一张读签"}{" "}
-              {selected &&
-                " / " + String(marks.findIndex((m) => m.id === selected.id) + 1).padStart(2, "0")}
+              {at >= 0 ? "最近工作" : selected ? kindNames[selected.kind] + "读签" : "第一张读签"}
             </small>
-            <div className="punched" />
+            {at >= 0 && recent.length > 1 ? (
+              <div className="recent-choice">
+                <button
+                  aria-label="上一个项目"
+                  title={recent[(at - 1 + recent.length) % recent.length].label}
+                  onClick={() => next(-1)}
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                <span>
+                  {at + 1} / {recent.length}
+                </span>
+                <button
+                  aria-label="下一个项目"
+                  title={recent[(at + 1) % recent.length].label}
+                  onClick={() => next(1)}
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            ) : at < 0 && recent.length ? (
+              <button className="text" onClick={() => next(1)}>
+                回到最近工作
+              </button>
+            ) : (
+              <div className="punched" />
+            )}
           </div>
-          <div className="slip-body" key={selected?.id}>
-            <h2>{selected?.label || "从你自己开始"}</h2>
-            <p>
-              {!selected
-                ? "写下一件最近想做的事。确认后，它会留在星仪中心。"
-                : selected.kind.endsWith("group")
-                  ? "这一组收着 " +
-                    selected.n +
-                    (selected.kind === "people_group" ? " 位联系人" : " 件标本") +
-                    "。"
-                  : info?.progress_summary ||
-                    info?.goals ||
-                    info?.description ||
-                    info?.content ||
-                    "翻开档案，接着记录你的进展。"}
-            </p>
-            {info?.updated_at && <small>更新于 {time(info.updated_at)}</small>}
+          <div className="slip-body" key={selected?.id} aria-live="polite">
+            <h2 title={selected?.label}>{selected?.label || "从你自己开始"}</h2>
+            {isProject ? (
+              <div className="work-note">
+                <small>上次进展{work?.updated_at && <span>{time(work.updated_at)}</span>}</small>
+                <p title={work?.progress}>
+                  {work
+                    ? work.progress || "还没写下进展"
+                    : project.isError
+                      ? "读取失败，请打开项目核对"
+                      : "正在读取…"}
+                </p>
+                <small>下一步</small>
+                <p title={work?.next_action}>{work ? work.next_action || "写下接下来要做的事" : "—"}</p>
+              </div>
+            ) : (
+              <>
+                <p>
+                  {!selected
+                    ? "写下一件最近想做的事。确认后，它会留在星仪中心。"
+                    : selected.kind.endsWith("group")
+                      ? "这一组收着 " +
+                        selected.n +
+                        (selected.kind === "people_group" ? " 位联系人" : " 件标本") +
+                        "。"
+                      : info?.content || "翻开档案，接着记录你的进展。"}
+                </p>
+                {info?.updated_at && <small>更新于 {time(info.updated_at)}</small>}
+              </>
+            )}
           </div>
-          <button
-            className="key blue full"
-            onClick={() => (selected ? jump(selected) : desk().modal("goal"))}
-          >
-            {selected ? "打开" + kindNames[selected.kind] : "记下第一个目标"}
-            <ArrowRight size={17} />
-          </button>
+          <div className="actions slip-actions">
+            {isProject && (
+              <button className="key" onClick={() => desk().go("project", selected.id, "progress")}>
+                <NotebookPen size={15} /> 续写进展
+              </button>
+            )}
+            <button
+              className="key blue full"
+              onClick={() => (selected ? jump(selected) : desk().modal("goal"))}
+            >
+              {selected ? "打开" + kindNames[selected.kind] : "记下第一个目标"}
+              <ArrowRight size={16} />
+            </button>
+          </div>
         </article>
         <div className="pending">
+          <button onClick={() => desk().go("memory", undefined, "verify")}>
+            待核实 <b>{d?.unverified ?? "·"}</b>
+          </button>
           <button onClick={() => desk().go("memory", undefined, "review")}>
-            <ScanLine size={17} />
-            待确认 <b>{d?.approvals ?? "·"}</b>
+            修改审批 <b>{d?.approvals ?? "·"}</b>
           </button>
           <button onClick={() => desk().go("knowledge", undefined, "clash")}>
-            <BookOpen size={17} />
-            分歧 <b>{d?.conflicts ?? "·"}</b>
+            知识分歧 <b>{d?.conflicts ?? "·"}</b>
           </button>
         </div>
         <Station />

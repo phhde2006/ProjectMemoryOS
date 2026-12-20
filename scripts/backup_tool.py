@@ -26,6 +26,12 @@ def main() -> int:
         help="自定义主备份输出目录（可选，默认 D:\\ProjectMemoryOSBackups 或 settings.yaml 配置）",
     )
     p_create.add_argument("--no-encrypt", action="store_true", help="禁用加密（不允许与 --offsite-dir 同用）")
+    p_create.add_argument(
+        "--include-inbox",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="本次加密备份包含收件箱原稿，默认沿用本机设置",
+    )
     p_create.add_argument("--secondary-dir", default=None, help="第二本地盘或外接盘副本目录")
     p_create.add_argument("--offsite-dir", default=None, help="异地/云盘加密副本目录")
 
@@ -50,6 +56,7 @@ def main() -> int:
             rec = rt.backups.create_backup(
                 target_dir=args.output_dir,
                 encrypt=not args.no_encrypt,
+                include_inbox=args.include_inbox,
                 secondary_dir=args.secondary_dir,
                 offsite_dir=args.offsite_dir,
                 actor="cli_backup_tool",

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, NotebookPen, BookOpenCheck, ChevronRight } from "lucide-react";
-import { useRead, useDesk, usePages, desk, jump, change, useDelay, time } from "./bridge";
+import { useRead, useDesk, usePages, desk, jump, change, protect, useDelay, time } from "./bridge";
 import {
   Result,
   Head,
@@ -60,6 +60,7 @@ function Wiki() {
       "手稿已入槽",
     );
     if (r) set(r.job_id);
+    return r;
   }
   return (
     <div className="split">
@@ -363,7 +364,7 @@ function Article({ id }) {
                 revision={p.rev}
                 onSave={(b, r) => change("edit_article", b, path, r)}
               />
-              <button className="key" onClick={() => form(!link)}>
+              <button className="key" onClick={() => (link ? protect(() => form(false)) : form(true))}>
                 连到另一份笔记
               </button>
             </div>
@@ -382,9 +383,8 @@ function Article({ id }) {
                     ["relation_type", "关系", relations, true],
                     ["evidence", "具体依据，至少四个字", "area", true],
                   ]}
-                  onSave={async (b) => {
-                    if (await change("link", { ...b, source_knowledge_id: id })) form(false);
-                  }}
+                  onSave={(b) => change("link", { ...b, source_knowledge_id: id })}
+                  afterSave={() => form(false)}
                 />
                 <More res={notes} />
               </>
@@ -468,16 +468,17 @@ export function Atlas() {
             </Result>
           </Detail>
         ) : (
-          <Article id={id} />
+          <Article key={id} id={id} />
         ))}
       {add && (
         <Detail close={() => form(false)}>
           <h2>写一份有出处的笔记</h2>
           <Form
             fields={writing}
-            onSave={async (b) => {
-              const r = await change("write_article", b);
-              if (r) desk().go("knowledge", r.id);
+            onSave={(b, key) => change("write_article", b, {}, undefined, "已保存笔记", key)}
+            afterSave={(r) => {
+              form(false);
+              desk().go("knowledge", r.id);
             }}
           />
         </Detail>

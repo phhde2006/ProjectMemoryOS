@@ -18,7 +18,7 @@ import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from app.core.audit import AuditManager
 from app.core.exceptions import (
@@ -83,6 +83,7 @@ class MemoryManager:
         self._screener = screener
         self._require_confirm_user_stated = require_confirmation_for_user_stated
         self._logger = logger or logging.getLogger("pmos.memory")
+        self.check_mirror_proposal: Callable[[str, str], bool] | None = None
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> PersonalMemoryRecord:
@@ -1037,6 +1038,11 @@ class MemoryManager:
                     or row["base_rev"] != current.current_revision or rec.payload.get("memory_id") != rec.target_id):
                 raise PermissionDeniedError("依据已变化，请重新申请")
             p = rec.payload
+            if p.get("file_digest") and (
+                not self.check_mirror_proposal
+                or not self.check_mirror_proposal(approval_id, p["file_digest"])
+            ):
+                raise PermissionDeniedError("镜像原稿已变动，请在镜像分歧中重新对照")
             self.update_memory(
                 str(p["memory_id"]),
                 title=p.get("title"),

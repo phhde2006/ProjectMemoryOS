@@ -327,6 +327,8 @@ class AutomationManager:
                     exp = self._vault.sync_all_to_vault()
                     res = {
                         **back.model_dump(),
+                        "conflict_paths": sorted(set(back.conflict_paths) | set(exp.conflict_paths)),
+                        "conflicts_detected": len(set(back.conflict_paths) | set(exp.conflict_paths)),
                         "exported_knowledge": exp.exported_knowledge,
                         "exported_memories": exp.exported_memories,
                         "exported_projects": exp.exported_projects,

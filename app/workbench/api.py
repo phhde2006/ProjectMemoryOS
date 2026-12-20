@@ -44,6 +44,8 @@ CONFIRM = {
     "retry",
     "scan",
     "resolve_mirror",
+    "resolve_vault",
+    "set_backup_scope",
     "validate_asset",
 }
 
@@ -227,7 +229,15 @@ def create_workbench_app(rt, *, debug_errors=False):
                     return safe(rt, validator.dump_python(valid, mode="json"))
 
                 if not writing:
-                    if op in ("preview", "thumbnail", "logs", "inbox", "vault", "diagnostics"):
+                    if op in (
+                        "preview",
+                        "thumbnail",
+                        "logs",
+                        "inbox",
+                        "vault",
+                        "vault_comparison",
+                        "diagnostics",
+                    ):
                         result = handle()
                     else:
                         with rt.db.read_snapshot():
@@ -275,6 +285,10 @@ def create_workbench_app(rt, *, debug_errors=False):
                         and not ctx.one("SELECT 1 FROM operation_receipts WHERE id=?", rid)
                     ):
                         _, ctx.inbox_hash = steps.origin(rt, body["inbox_id"])
+                    if op == "resolve_vault" and not ctx.one(
+                        "SELECT 1 FROM operation_receipts WHERE id=?", rid
+                    ):
+                        ctx.observed = system.vault_comparison(ctx)
                     result = rt.db.atomic(commit)
                     if state.valid:
                         state.responses[rid] = (ctx.status, result)

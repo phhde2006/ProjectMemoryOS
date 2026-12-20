@@ -16,6 +16,7 @@ import asyncio
 import functools
 import logging
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
@@ -28,13 +29,14 @@ from app.ai_gateway.base import (
     AITaskType,
     EmbeddingResponse,
     ProviderError,
-    ProviderResponse,
+    MissingCredentialsError,
 )
 from app.ai_gateway.cost_control import (
     CostController,
     TokenTracker,
     UsageSummary,
     estimate_tokens_from_text,
+    estimate_cost_usd,
 )
 from app.ai_gateway.retry import RetryManager
 from app.ai_gateway.router import ModelRouter, ProviderRegistry
@@ -253,6 +255,99 @@ class AIGateway:
             for row in rows
         ]
 
+    async def _run_metered(self, provider, task_type, content, send, validate, target_ref=""):
+        """Reserve and settle each actual attempt, including unusable responses, before retrying."""
+        group = str(uuid.uuid4())
+        attempts = 0
+        embedding = task_type == AITaskType.EMBEDDING
+        estimate = estimate_tokens_from_text(content)
+        output = 0 if embedding else 1024
+
+        async def attempt():
+            nonlocal attempts
+            if not self._ai_consent_granted:
+                raise AIConsentRequiredError("外部 AI 授权已关闭")
+            model = provider.embedding_model() if embedding else provider.default_model()
+            planned = self._cost.enforce_before_call(
+                provider=provider.provider_name,
+                model=model,
+                estimated_input_tokens=estimate,
+                expected_output_tokens=output,
+            )
+            if not provider.is_configured():
+                raise MissingCredentialsError("尚未配置服务凭据", provider=provider.provider_name)
+            attempts += 1
+            reservation = self._tracker.record_usage(
+                provider=provider.provider_name,
+                model=model,
+                task_type=task_type.value,
+                request_group=group,
+                attempt_number=attempts,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=planned,
+                status="pending",
+                billing_state="reserved",
+            )
+            started = time.monotonic()
+            response = usage = None
+            error = "interrupted"
+            try:
+                response = usage = await send()
+                parsed = validate(response)
+                error = ""
+                return response, parsed
+            except ProviderError as exc:
+                error = exc.error_code
+                usage = response or exc.usage
+                raise
+            finally:
+                actual = usage.actual_cost_usd if usage else None
+                inp = usage.input_tokens if usage else 0
+                out = getattr(usage, "output_tokens", 0)
+                known = actual is not None or inp or out or (usage and usage.estimated_cost_usd)
+                if known:
+                    amount = usage.estimated_cost_usd or estimate_cost_usd(model, inp, out)
+                    state = "settled"
+                elif error in {
+                    "invalid_api_key",
+                    "missing_credentials",
+                    "rate_limit",
+                    "quota_exhausted",
+                    "context_length_exceeded",
+                }:
+                    amount, state = 0.0, "rejected"
+                else:
+                    # No receipt is not evidence of free processing. Retain a conservative
+                    # estimate, explicitly labelled as such, never invent a reported charge.
+                    amount, state = planned, "unconfirmed"
+                self._tracker.settle_attempt(
+                    reservation,
+                    status="failed" if error else "success",
+                    error_code=error,
+                    billing_state=state,
+                    model=usage.model if usage else model,
+                    input_tokens=inp,
+                    output_tokens=out,
+                    estimated_cost_usd=amount,
+                    actual_cost_usd=actual,
+                    latency_ms=(usage.latency_ms if usage else int((time.monotonic() - started) * 1000)),
+                )
+
+        try:
+            return await self._retry.run(attempt)
+        except ProviderError as exc:
+            if attempts:
+                self._record_failed_analysis(
+                    provider=provider.provider_name,
+                    model=provider.embedding_model() if embedding else provider.default_model(),
+                    task_type=task_type.value,
+                    target_ref=target_ref,
+                    exc=exc,
+                    retry_count=attempts - 1,
+                )
+            raise
+
     @_serialize_budget
     async def _invoke_structured(
         self,
@@ -264,55 +359,17 @@ class AIGateway:
         context: dict[str, Any] | None = None,
         target_ref: str = "",
     ) -> GatewayResult[TOut]:
-        est_in_tokens = estimate_tokens_from_text(content)
-        self._cost.enforce_before_call(
-            provider=provider.provider_name,
-            model=provider.default_model(),
-            estimated_input_tokens=est_in_tokens,
-        )
-
-        async def _call_and_validate() -> tuple[ProviderResponse, TOut]:
-            resp = await provider.analyze(task_type.value, content, context=context)
-            validated = ResultValidator.validate(
-                resp.raw_text,
+        (resp, parsed), retries_used = await self._run_metered(
+            provider,
+            task_type,
+            content,
+            lambda: provider.analyze(task_type.value, content, context=context),
+            lambda response: ResultValidator.validate(
+                response.raw_text,
                 schema_cls,
                 provider_name=provider.provider_name,
-            )
-            return resp, validated
-
-        try:
-            (resp, parsed), retries_used = await self._retry.run(_call_and_validate)
-        except ProviderError as exc:
-            self._tracker.record_usage(
-                provider=provider.provider_name,
-                model=provider.default_model(),
-                task_type=task_type.value,
-                input_tokens=0,
-                output_tokens=0,
-                estimated_cost_usd=0.0,
-                status="failed",
-                error_code=exc.error_code,
-            )
-            self._record_failed_analysis(
-                provider=provider.provider_name,
-                model=provider.default_model(),
-                task_type=task_type.value,
-                target_ref=target_ref,
-                exc=exc,
-                retry_count=0,
-            )
-            raise
-
-        self._tracker.record_usage(
-            provider=resp.provider_name,
-            model=resp.model,
-            task_type=task_type.value,
-            input_tokens=resp.input_tokens,
-            output_tokens=resp.output_tokens,
-            estimated_cost_usd=resp.estimated_cost_usd,
-            actual_cost_usd=resp.actual_cost_usd,
-            status="success",
-            latency_ms=resp.latency_ms,
+            ),
+            target_ref,
         )
         return GatewayResult[TOut](
             data=parsed,
@@ -595,22 +652,11 @@ class AIGateway:
             raise MemoryOSError(f"敏感内容禁止发送至外部 Embedding API: {screen.findings}")
 
         provider = self._registry.get(preferred_provider)
-        self._cost.enforce_before_call(
-            provider=provider.provider_name,
-            model=provider.default_model(),
-            estimated_input_tokens=estimate_tokens_from_text(content),
-            expected_output_tokens=0,
+        (result, _), _retries = await self._run_metered(
+            provider,
+            AITaskType.EMBEDDING,
+            content,
+            lambda: provider.generate_embeddings(content),
+            lambda _response: None,
         )
-        resp, _ = await self._retry.run(lambda: provider.generate_embeddings(content))
-        self._tracker.record_usage(
-            provider=resp.provider_name,
-            model=resp.model,
-            task_type=AITaskType.EMBEDDING.value,
-            input_tokens=resp.input_tokens,
-            output_tokens=0,
-            estimated_cost_usd=resp.estimated_cost_usd,
-            actual_cost_usd=resp.actual_cost_usd,
-            status="success",
-            latency_ms=resp.latency_ms,
-        )
-        return resp
+        return result

@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -69,6 +70,11 @@ class BackupCenterView(QWidget):
         dir_bar.addWidget(self.btn_change_dir)
         dir_bar.addWidget(self.btn_open)
         root.addLayout(dir_bar)
+        self.inbox_choice = QComboBox()
+        self.inbox_choice.addItem("原稿备份 · 沿用工作台设置", None)
+        self.inbox_choice.addItem("仅本次包含收件箱原稿（含已配置的异地加密副本）", True)
+        self.inbox_choice.addItem("仅本次不含收件箱原稿", False)
+        root.addWidget(self.inbox_choice)
 
         action_bar = QHBoxLayout()
         hint = QLabel("提示：默认加密备份到 D 盘；也可点击右侧「备份到指定位置...」临时存往 U 盘或任意目录。")
@@ -174,7 +180,8 @@ class BackupCenterView(QWidget):
 
     def _trigger_backup(self) -> None:
         try:
-            job = self._bridge.trigger_backup_job()
+            job = self._bridge.trigger_backup_job(include_inbox=self.inbox_choice.currentData())
+            self.inbox_choice.setCurrentIndex(0)
             QMessageBox.information(
                 self,
                 "备份任务已提交",
@@ -196,7 +203,10 @@ class BackupCenterView(QWidget):
         if not selected:
             return
         try:
-            job = self._bridge.trigger_backup_job(target_dir=selected)
+            job = self._bridge.trigger_backup_job(
+                target_dir=selected, include_inbox=self.inbox_choice.currentData()
+            )
+            self.inbox_choice.setCurrentIndex(0)
             QMessageBox.information(
                 self,
                 "定向备份任务已提交",

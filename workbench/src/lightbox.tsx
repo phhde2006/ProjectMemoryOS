@@ -10,6 +10,7 @@ import {
   jump,
   call,
   change,
+  protect,
   say,
   native,
   date,
@@ -129,10 +130,13 @@ function Editions({ item }) {
           <button
             key={e.id}
             className={"key " + (v === e.id ? "blue" : "")}
-            onClick={() => {
-              set(e.id);
-              add(false);
-            }}
+            onClick={() =>
+              e.id !== v &&
+              protect(() => {
+                set(e.id);
+                add(false);
+              })
+            }
           >
             V{e.version_number} · {e.evidence_count} 条依据
           </button>
@@ -171,7 +175,7 @@ function Editions({ item }) {
           revision={item.rev}
           onSave={(b, r) => change("edit_asset", b, path, r)}
         />
-        <button className="key" onClick={() => add(!adding)}>
+        <button className="key" onClick={() => (adding ? protect(() => add(false)) : add(true))}>
           <ScanEye size={16} />
           添加这版的验证依据
         </button>
@@ -194,9 +198,8 @@ function Editions({ item }) {
             ["result", "结果", { partial: "部分通过", passed: "通过", failed: "未通过" }],
             ["details", "观察到什么", "area", true],
           ]}
-          onSave={async (b) => {
-            if (await change("validate_asset", { ...b, asset_version_id: v }, path, item.rev)) add(false);
-          }}
+          onSave={(b) => change("validate_asset", { ...b, asset_version_id: v }, path, item.rev)}
+          afterSave={() => add(false)}
         />
       )}
       {proof.items.map((p) => (

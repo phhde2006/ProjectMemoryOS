@@ -66,6 +66,9 @@ class AIUsageRecord(BaseModel):
     estimated_cost_usd: float
     actual_cost_usd: float | None = None
     cost_source: Literal["actual", "estimated"]
+    request_group: str = ""
+    attempt_number: int = 1
+    billing_state: str = "legacy"
     status: str
     error_code: str = ""
     latency_ms: int = 0
@@ -88,6 +91,9 @@ class UsageSummary(BaseModel):
     monthly_actual_usd: float
     monthly_estimated_usd: float
     total_calls: int
+    retry_calls: int = 0
+    failed_calls: int = 0
+    unconfirmed_calls: int = 0
     total_tokens: int
     by_provider: dict[str, dict[str, Any]] = Field(default_factory=dict)
     budget_paused: bool = False
@@ -112,6 +118,9 @@ class TokenTracker:
         status: str = "success",
         error_code: str = "",
         latency_ms: int = 0,
+        request_group: str = "",
+        attempt_number: int = 1,
+        billing_state: str = "settled",
     ) -> AIUsageRecord:
         record_id = str(uuid.uuid4())
         total_tokens = max(0, int(input_tokens)) + max(0, int(output_tokens))
@@ -126,9 +135,9 @@ class TokenTracker:
                 INSERT INTO ai_usage_records (
                     id, provider, model, task_type, input_tokens, output_tokens,
                     total_tokens, estimated_cost_usd, actual_cost_usd, cost_source,
-                    status, error_code, latency_ms, created_at
+                    status, error_code, latency_ms, created_at, request_group, attempt_number, billing_state
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record_id,
@@ -145,6 +154,9 @@ class TokenTracker:
                     error_code,
                     int(latency_ms),
                     created_at,
+                    request_group,
+                    attempt_number,
+                    billing_state,
                 ),
             )
             return AIUsageRecord(
@@ -161,10 +173,54 @@ class TokenTracker:
                 status=status,
                 error_code=error_code,
                 latency_ms=int(latency_ms),
+                request_group=request_group,
+                attempt_number=attempt_number,
+                billing_state=billing_state,
                 created_at=created_at,
             )
 
         return self._db.write_transaction(_insert)
+
+    def settle_attempt(
+        self,
+        reservation: AIUsageRecord,
+        *,
+        status: str,
+        error_code: str,
+        billing_state: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_cost_usd: float,
+        actual_cost_usd: float | None,
+        latency_ms: int,
+    ) -> None:
+        """Replace a reservation exactly once. An interrupted call stays visible in the budget."""
+
+        def settle(conn):
+            applied = conn.execute(
+                """UPDATE ai_usage_records SET model=?,input_tokens=?,output_tokens=?,total_tokens=?,
+                estimated_cost_usd=?,actual_cost_usd=?,cost_source=?,status=?,error_code=?,latency_ms=?,
+                billing_state=? WHERE id=? AND billing_state='reserved'""",
+                (
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    input_tokens + output_tokens,
+                    estimated_cost_usd,
+                    actual_cost_usd,
+                    "actual" if actual_cost_usd is not None else "estimated",
+                    status,
+                    error_code,
+                    latency_ms,
+                    billing_state,
+                    reservation.id,
+                ),
+            )
+            if applied.rowcount != 1:
+                raise ValidationError("请求已结算或没有匹配的预算记录")
+
+        self._db.write_transaction(settle)
 
     def list_history(
         self,
@@ -197,13 +253,14 @@ class TokenTracker:
                 output_tokens=int(row["output_tokens"]),
                 total_tokens=int(row["total_tokens"]),
                 estimated_cost_usd=float(row["estimated_cost_usd"]),
-                actual_cost_usd=(
-                    None if row["actual_cost_usd"] is None else float(row["actual_cost_usd"])
-                ),
+                actual_cost_usd=(None if row["actual_cost_usd"] is None else float(row["actual_cost_usd"])),
                 cost_source=row["cost_source"],
                 status=row["status"],
                 error_code=row["error_code"],
                 latency_ms=int(row["latency_ms"]),
+                request_group=row["request_group"],
+                attempt_number=row["attempt_number"],
+                billing_state=row["billing_state"],
                 created_at=row["created_at"],
             )
             for row in rows
@@ -341,6 +398,9 @@ class CostController:
             SELECT
                 provider,
                 COUNT(*) AS calls,
+                SUM(attempt_number > 1) AS retries,
+                SUM(status='failed') AS failures,
+                SUM(billing_state IN ('reserved','unconfirmed')) AS unconfirmed,
                 COALESCE(SUM(total_tokens), 0) AS tokens,
                 COALESCE(SUM(COALESCE(actual_cost_usd, estimated_cost_usd)), 0.0) AS spend_usd,
                 COALESCE(SUM(CASE WHEN actual_cost_usd IS NOT NULL THEN actual_cost_usd ELSE 0.0 END), 0.0) AS actual_usd,
@@ -361,6 +421,9 @@ class CostController:
             total_tokens += tokens
             by_provider[row["provider"]] = {
                 "calls": calls,
+                "retries": int(row["retries"]),
+                "failures": int(row["failures"]),
+                "unconfirmed": int(row["unconfirmed"]),
                 "total_tokens": tokens,
                 "spend_usd": round(float(row["spend_usd"]), 8),
                 "actual_usd": round(float(row["actual_usd"]), 8),
@@ -381,6 +444,9 @@ class CostController:
             monthly_actual_usd=monthly_act,
             monthly_estimated_usd=monthly_est,
             total_calls=total_calls,
+            retry_calls=sum(p["retries"] for p in by_provider.values()),
+            failed_calls=sum(p["failures"] for p in by_provider.values()),
+            unconfirmed_calls=sum(p["unconfirmed"] for p in by_provider.values()),
             total_tokens=total_tokens,
             by_provider=by_provider,
             budget_paused=paused,

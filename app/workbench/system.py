@@ -6,7 +6,7 @@ import uuid
 from app.core.job_manager import JobType
 from app.core.logging_config import redact_text
 from app.mcp.permissions import TOOL_REQUIRED_PERMISSION
-from .common import Fault, conflict, flag, need, now, ticket
+from .common import Fault, conflict, flag, need, now, ticket, safe
 
 LANES = {
     "rule-vault-sync": "vault_sync",
@@ -15,7 +15,50 @@ LANES = {
 }
 
 
+def vault_comparison(c):
+    preview = c.rt.vault.versions.preview(c.ident)
+    for field in ("local", "remote"):
+        text = preview[field]
+        if text == "内容已隐藏" or safe(c.rt, text) != text:
+            preview[field] = "内容已隐藏"
+            preview["can_keep_local"] = preview["can_accept_remote"] = False
+            preview["reason"] = "包含受保护内容，请在原端核对"
+    return preview
+
+
 def conflicts(c):
+    if c.op == "vault_history":
+        return c.page(
+            c.all("""SELECT id,label,local_revision,decision,decided_at
+            FROM vault_resolution_history ORDER BY decided_at DESC,id DESC""")
+        )
+    if c.op == "vault_record":
+        # Never stream the original Markdown envelope, identifiers or embedded metadata.
+        return need(
+            c.one(
+                """SELECT id,label,local_revision,decision,decided_at,
+            local_body AS local, reviewed_body AS remote FROM vault_resolution_history WHERE id=?""",
+                c.ident,
+            )
+        )
+    if c.op == "vault_comparison":
+        return vault_comparison(c)
+    if c.op == "resolve_vault":
+        c.check(c.rev("vault", c.ident))
+        view = c.observed
+        if view["rev"] != c.expected or view["comparison"] != c.body["comparison"]:
+            raise Fault(409, "stale_comparison", "对照后有改动，请重新读取双方版本")
+        if not view["can_" + c.body["resolution"]]:
+            raise Fault(403, "manual_resolution", "暂不能应用这项裁决")
+        return ticket(
+            c.rt.jobs.submit_job(
+                JobType.VAULT_SYNC,
+                {"sync_id": c.ident, "expected_rev": c.expected, **c.body},
+                actor=c.author,
+                max_retries=0,
+            )
+        )
+
     if c.op == "resolve_mirror":
         row = c.one(
             """SELECT m.entity_type,m.entity_id,n.changes FROM notion_sync_mappings m JOIN notion_comparisons n ON m.id=n.id
@@ -45,7 +88,16 @@ def conflicts(c):
         for r in c.all(
             f"SELECT id,entity_type,entity_id FROM {table} WHERE sync_status='conflict' ORDER BY id"
         ):
-            label = next((x for x in [r["entity_type"]] if x), "记录")
+            label = f"{r['entity_type']} · {r['entity_id'][-8:]}"
+            if provider == "vault" and r["entity_type"] in ("memory", "knowledge"):
+                memory = r["entity_type"] == "memory"
+                query = (
+                    "SELECT title FROM personal_memories WHERE memory_id=?"
+                    if memory
+                    else "SELECT title FROM knowledge WHERE id=?"
+                )
+                title = (c.one(query, r["entity_id"]) or {}).get("title")
+                label = title or ("未命名记忆" if memory else "未命名笔记")
             snapshot = (
                 c.one("SELECT changes FROM notion_comparisons WHERE id=?", r["id"])
                 if provider == "notion"
@@ -57,7 +109,7 @@ def conflicts(c):
                     **r,
                     provider=provider,
                     rev=c.rev(provider, r["id"]),
-                    label=f"{label} · {r['entity_id'][-8:]}",
+                    label=label,
                     can_accept_remote=bool(changes),
                     can_keep_local=bool(changes),
                     changes=changes,
@@ -145,9 +197,37 @@ def suite(c):
 
 def jobs(c):
     rt = c.rt
+    if c.op in ("backup_scope", "set_backup_scope"):
+        rev = c.rev("backup_scope", "inbox")
+        if c.op == "set_backup_scope":
+            c.check(rev)
+            enabled = c.body["include_inbox"]
+            rt.db.write_transaction(
+                lambda conn: conn.execute(
+                    """INSERT INTO backup_preferences(id,include_inbox) VALUES(1,?)
+                   ON CONFLICT(id) DO UPDATE SET include_inbox=excluded.include_inbox""",
+                    (int(enabled),),
+                )
+            )
+            rev = c.bump("backup_scope", "inbox")
+            rt.audit.record(
+                actor=c.author,
+                action="backup.scope",
+                target_type="backup",
+                target_id="inbox",
+                details={"include_inbox": enabled, "rev": rev},
+            )
+        settings = rt.config.settings.backup
+        return dict(
+            include_inbox=rt.backups.include_inbox,
+            rev=rev,
+            secondary=bool(settings.secondary_backup_dir),
+            offsite=bool(settings.offsite_encrypted_dir),
+        )
     if c.op == "backups":
         return c.page(
             c.all("""SELECT id,created_at,verified_at,encrypted,verification_status,status,total_size_bytes,
+            includes_inbox,inbox_file_count,inbox_skipped_count,
             '本机加密归档' location_label,NULL secondary_verified,NULL offsite_verified
             FROM backup_records ORDER BY created_at DESC,id""")
         )
@@ -408,8 +488,11 @@ HANDLERS = {
     op: f
     for f, names in [
         (suite, "notion suite run_suite schedule"),
-        (conflicts, "mirror_conflicts resolve_mirror"),
-        (jobs, "jobs job retry cancel verify backups scan pull"),
+        (
+            conflicts,
+            "mirror_conflicts resolve_mirror vault_comparison resolve_vault vault_history vault_record",
+        ),
+        (jobs, "jobs job retry cancel verify backups backup_scope set_backup_scope scan pull"),
         (sources, "sources rules toggle"),
         (activity, "activity agents tools"),
         (system, "health system switch budget usage"),

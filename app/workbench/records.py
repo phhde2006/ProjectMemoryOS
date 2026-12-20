@@ -4,7 +4,17 @@ from datetime import datetime, date
 import json
 from app.memory.models import VERIFICATION_GRADE_MAP
 from app.memory.people_manager import RelationshipType
-from app.workbench.common import Fault, conflict, flag, hit, need, number, now
+from app.workbench.common import (
+    Fault,
+    conflict,
+    flag,
+    hit,
+    need,
+    number,
+    now,
+    PENDING_MEMORY,
+    memory_counts,
+)
 
 
 def card(m):
@@ -28,7 +38,9 @@ def memories(c):
         if k in q:
             filters.append(k + "=?")
             args.append(q[k])
-    if not flag(q, "include_inactive") and "expiration_status" not in q:
+    if flag(q, "needs_verification"):
+        filters.append(PENDING_MEMORY)
+    elif not flag(q, "include_inactive") and "expiration_status" not in q:
         filters.append("expiration_status IN ('active','expiring_soon')")
     if "query" in q:
         filters.append("instr(lower(title||content||tags),?)")
@@ -181,6 +193,8 @@ def review(c, r, detail=False):
     out.update(rev=c.rev("approval", r["id"]), can_approve=can)
     if detail:
         b = json.loads(r["payload_json"])
+        if can and b.get("file_digest"):
+            out["can_approve"] = c.rt.vault.versions.approval_current(r["id"], b["file_digest"])
         out.update(
             changes=[
                 dict(field=k, before=str(getattr(m, k, "")), after=str(v))
@@ -413,11 +427,10 @@ def interactions(c):
 
 HANDLERS = {
     "memories": memories,
+    "memory_counts": memory_counts,
     "people": people,
     **dict.fromkeys(("memory", "memory_revision", "add_memory"), memory),
-    **dict.fromkeys(
-        ("edit_memory", "retire_memory", "rollback_memory", "confirm_memory", "merge"), update
-    ),
+    **dict.fromkeys(("edit_memory", "retire_memory", "rollback_memory", "confirm_memory", "merge"), update),
     **dict.fromkeys(("approvals", "approval", "decide"), approvals),
     **dict.fromkeys(("person", "add_person", "edit_person", "archive_person", "contact"), person),
     **dict.fromkeys(

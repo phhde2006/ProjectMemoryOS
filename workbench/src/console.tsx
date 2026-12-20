@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw, ShieldCheck, BookOpen, Cloud, Radio, LockKeyhole } from "lucide-react";
 import { desk, useDesk, useRead, usePages, change, time, date, say } from "./bridge";
 import { Head, Tabs, Result, More, InlineEdit, Classic, statuses, colors } from "./ui";
@@ -144,10 +144,204 @@ function Lane({ r }) {
     </div>
   );
 }
+function VaultChoice({ row }) {
+  const [opened, setOpen] = useState(false);
+  const [submitted, job] = useState("");
+  const path = { conflict_id: row.id };
+  const review = useRead("vault_comparison", path, {}, opened);
+  const ticket = useRead("job", { job_id: submitted }, {}, !!submitted);
+  const entry = review.data;
+  const panel = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (opened && entry) panel.current?.scrollIntoView({ block: "nearest" });
+  }, [opened, entry?.id]);
+  const active = submitted && !["failed", "cancelled", "completed"].includes(ticket.data?.status);
+  async function resolve(resolution: string) {
+    const result = await change(
+      "resolve_vault",
+      { resolution, comparison: entry.comparison },
+      path,
+      entry.rev,
+      "已交给本机重新核对双方版本",
+    );
+    if (result) job(result.job_id);
+    else void review.refetch();
+  }
+  return (
+    <details
+      ref={panel}
+      className="vault-conflict"
+      onToggle={(e) => {
+        const value = e.currentTarget.open;
+        setOpen(value);
+        if (value && review.data) void review.refetch();
+      }}
+    >
+      <summary>Obsidian · {entry?.label || row.label}</summary>
+      {opened && (
+        <Result res={review}>
+          {entry && (
+            <>
+              <div className="row">
+                <p>
+                  {entry.reason}。
+                  {entry.base_revision
+                    ? "上次同步为第 " + entry.base_revision + " 版。"
+                    : "旧笔记缺少共同版本。"}
+                </p>
+                <button className="text" onClick={() => review.refetch()}>
+                  重新对照
+                </button>
+              </div>
+              <div className="compare">
+                <div>
+                  <h4>本机 · 第 {entry.local_revision} 版</h4>
+                  <p>{entry.local}</p>
+                </div>
+                <div>
+                  <h4>Obsidian · {entry.body_only ? "正文" : "原始文件"}</h4>
+                  <p>{entry.remote}</p>
+                </div>
+              </div>
+              {entry.awaiting_approval && (
+                <button className="text" onClick={() => desk().go("memory", undefined, "review")}>
+                  这条已送审，去核对修改
+                </button>
+              )}
+              {!entry.body_only && <p>正文边界或自动生成的部分有改动。需要保留片段时，请先在原端整理。</p>}
+              {submitted && (
+                <p>
+                  {active
+                    ? "正在核对版本…"
+                    : ticket.data?.status === "completed"
+                      ? "这次选择已处理。"
+                      : "未能应用，请重新对照，两份内容都保留了。"}
+                </p>
+              )}
+              <div className="actions">
+                <button
+                  className="key"
+                  disabled={!!active || review.isFetching || !entry.can_keep_local}
+                  onClick={() => resolve("keep_local")}
+                >
+                  保留本机，更新这一页
+                </button>
+                <button
+                  className="key"
+                  disabled={!!active || review.isFetching || !entry.can_accept_remote}
+                  onClick={() => resolve("accept_remote")}
+                >
+                  {entry.needs_approval ? "将这次修改送审" : "采用 Obsidian 正文"}
+                </button>
+              </div>
+            </>
+          )}
+        </Result>
+      )}
+    </details>
+  );
+}
+
+function VaultHistory() {
+  const [open, toggle] = useState(false);
+  const [id, show] = useState("");
+  const rows = usePages("vault_history", { limit: 8 }, {}, open);
+  const detail = useRead("vault_record", { resolution_id: id }, {}, open && !!id);
+  const decision = { keep_local: "保留本机", accept_remote: "采用手稿", request_approval: "送交审批" };
+  return (
+    <details
+      className="vault-history"
+      onToggle={(e) => {
+        toggle(e.currentTarget.open);
+        if (!e.currentTarget.open) show("");
+      }}
+    >
+      <summary>查看 Obsidian 裁决记录</summary>
+      {open && (
+        <>
+          <p>这里保留了做选择时的两份原文。送交审批的修改仍需本人同意。</p>
+          <Result res={rows} hint="还没有裁决记录。">
+            {rows.items.map((r) => (
+              <div key={r.id}>
+                <button
+                  className="line"
+                  aria-expanded={id === r.id}
+                  onClick={() => show(id === r.id ? "" : r.id)}
+                >
+                  <b>{r.label}</b>
+                  <span>{decision[r.decision]}</span>
+                  <small>{time(r.decided_at)}</small>
+                </button>
+                {id === r.id && (
+                  <Result res={detail}>
+                    {detail.data && (
+                      <div className="compare">
+                        <div>
+                          <h4>当时的本机稿 · 第 {r.local_revision} 版</h4>
+                          <p>{detail.data.local}</p>
+                        </div>
+                        <div>
+                          <h4>当时的 Obsidian 手稿</h4>
+                          <p>{detail.data.remote}</p>
+                        </div>
+                      </div>
+                    )}
+                  </Result>
+                )}
+              </div>
+            ))}
+          </Result>
+          <More res={rows} />
+        </>
+      )}
+    </details>
+  );
+}
+
+function BackupScope() {
+  const scope = useRead("backup_scope");
+  const v = scope.data;
+  return (
+    <Result res={scope}>
+      {v && (
+        <div className="line backup-scope">
+          <div>
+            <b>备份收件箱原稿</b>
+            <p>手动和定时加密备份{v.include_inbox ? "会" : "不会"}包含 00-Inbox 里的原稿和附件。</p>
+            <small>
+              跳过隐藏项、链接、密钥文件和临时文件。
+              {v.secondary && "另有第二份副本。"}
+              {v.offsite && "已配置异地加密副本。"}
+            </small>
+          </div>
+          <button
+            className="lever"
+            role="switch"
+            aria-label="备份收件箱原稿"
+            aria-checked={v.include_inbox}
+            disabled={scope.isFetching}
+            onClick={() =>
+              change(
+                "set_backup_scope",
+                { include_inbox: !v.include_inbox },
+                {},
+                v.rev,
+                v.include_inbox ? "后续备份不再包含原稿" : "下次加密备份会带上收件箱原稿",
+              )
+            }
+          >
+            <i />
+          </button>
+        </div>
+      )}
+    </Result>
+  );
+}
+
 export function Sync() {
   const res = useRead("suite"),
     s = res.data;
-  const [tab, pick] = useState("jobs");
+  const [tab, pick] = useState(desk().place.tab || "jobs");
   const vault = useRead("vault"),
     notion = useRead("notion");
   const backups = usePages("backups", {}, {}, tab === "backups");
@@ -181,12 +375,17 @@ export function Sync() {
           <Jobs />
         ) : tab === "backups" ? (
           <>
+            <BackupScope />
             <Classic area="backups" label="在原生窗口核对目录与恢复" />
             <Result res={backups}>
               {backups.items.map((b) => (
                 <div className="line" key={b.id}>
                   <b>
                     {time(b.created_at)} · {b.encrypted ? "已加密" : "未加密"}
+                    <small>
+                      {b.includes_inbox ? "原稿 " + b.inbox_file_count + " 份" : "未收录原稿"}
+                      {b.inbox_skipped_count > 0 && " · 跳过 " + b.inbox_skipped_count + " 项"}
+                    </small>
                   </b>
                   <small>
                     {b.verification_status === "verified"
@@ -209,48 +408,53 @@ export function Sync() {
           </>
         ) : tab === "clash" ? (
           <>
-            <p>保留双方版本。未能核对单条变更范围时，暂停自动覆盖。</p>
+            <p>点开逐条核对。做决定之前，本机与镜像各自保留。</p>
             <Result res={clash} hint="没有需要核对的分歧。">
-              {clash.items.map((r) => (
-                <details key={r.id}>
-                  <summary>
-                    {r.provider} · {r.label}
-                  </summary>
-                  {r.changes.map((d) => (
-                    <blockquote key={d.field}>
-                      <small>本机 · {d.field}</small>
-                      <p>{d.before}</p>
-                      <small>镜像</small>
-                      <p>{d.after}</p>
-                    </blockquote>
-                  ))}
-                  {r.can_keep_local ? (
-                    <div className="actions">
-                      {["keep_local", "accept_remote"].map((resolution, i) => (
-                        <button
-                          className="key"
-                          key={i}
-                          onClick={() =>
-                            change(
-                              "resolve_mirror",
-                              { resolution },
-                              { conflict_id: r.id },
-                              r.rev,
-                              "已提交单条核对",
-                            )
-                          }
-                        >
-                          {i ? "合入镜像改动" : "保留本机，更新此页"}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <p>需要在原端手动核对，暂不覆盖。</p>
-                  )}
-                </details>
-              ))}
+              {clash.items.map((r) =>
+                r.provider === "vault" && ["memory", "knowledge"].includes(r.entity_type) ? (
+                  <VaultChoice key={r.id} row={r} />
+                ) : (
+                  <details key={r.id}>
+                    <summary>
+                      {r.provider} · {r.label}
+                    </summary>
+                    {r.changes.map((d) => (
+                      <blockquote key={d.field}>
+                        <small>本机 · {d.field}</small>
+                        <p>{d.before}</p>
+                        <small>镜像</small>
+                        <p>{d.after}</p>
+                      </blockquote>
+                    ))}
+                    {r.can_keep_local ? (
+                      <div className="actions">
+                        {["keep_local", "accept_remote"].map((resolution, i) => (
+                          <button
+                            className="key"
+                            key={i}
+                            onClick={() =>
+                              change(
+                                "resolve_mirror",
+                                { resolution },
+                                { conflict_id: r.id },
+                                r.rev,
+                                "已提交单条核对",
+                              )
+                            }
+                          >
+                            {i ? "合入镜像改动" : "保留本机，更新此页"}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <p>需要在原端手动核对，暂不覆盖。</p>
+                    )}
+                  </details>
+                ),
+              )}
             </Result>
             <More res={clash} />
+            <VaultHistory />
           </>
         ) : (
           <>
@@ -401,11 +605,17 @@ function Costs({ system }) {
             </div>
           ))}
           <p>
+            本月请求 {d.total_calls} 次，其中重试 {d.retry_calls} 次，失败 {d.failed_calls} 次。 实际报告 $
+            {d.monthly_actual_usd.toFixed(4)} · 估算 ${d.monthly_estimated_usd.toFixed(4)}
+          </p>
+          {!!d.unconfirmed_calls && <p>有 {d.unconfirmed_calls} 次没有明确账单，暂按估算占用预算。</p>}
+          <p>
             单次上限 {d.per_task_max_tokens} 个词元。{d.budget_paused ? "预算已暂停。" : ""}
             限额和模型选择在本进程内生效。
           </p>
           <InlineEdit
             label="调整限额"
+            fullPayload
             initial={d}
             fields={[
               ["daily_limit_usd", "每天 · 美元", "number", true],
