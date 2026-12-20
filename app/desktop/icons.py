@@ -9,7 +9,20 @@ from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-RESOURCES_DIR = Path(__file__).resolve().parent / "resources"
+from app.core.config import get_bundle_root
+
+
+def _resolve_resources_dir() -> Path:
+    local_dir = Path(__file__).resolve().parent / "resources"
+    if local_dir.is_dir():
+        return local_dir
+    bundled_dir = (get_bundle_root() / "app" / "desktop" / "resources").resolve()
+    if bundled_dir.is_dir():
+        return bundled_dir
+    return local_dir
+
+
+RESOURCES_DIR = _resolve_resources_dir()
 ICONS_DIR = RESOURCES_DIR / "icons"
 
 

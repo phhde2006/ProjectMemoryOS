@@ -1,182 +1,287 @@
-# Project Memory OS 2.0 (`v2.0.0`)
+<div align="center">
 
-**个人记忆与认知操作系统（Personal Memory & Cognitive OS）** —— 面向 Windows 11 / Python 3.11+ 的跨项目、跨 AI 统一权威记忆与知识基础设施。
+<img src="app/desktop/resources/pmos_256.png" alt="Project Memory OS Logo" width="108" height="108" />
 
-> **核心定位**：模型是可随时替换的推理引擎，**Project Memory OS 2.0** 才是属于你的持久权威记忆与知识大脑（Local-First System of Record）。通过 **记住（Remember）→ 理解（Understand）→ 召回（Recall）→ 进化（Evolve）** 闭环，让 ChatGPT / OpenAI、Google Gemini、Codex、OpenCode、Antigravity 等不同 AI 共享同一套经过验证的个人长期记忆、项目上下文与结构化知识库。
+# Project Memory OS
+
+**个人记忆与认知操作系统（Personal Memory & Cognitive OS）**  
+面向 Windows 11 的 Local-First 跨项目资产、人脉手账、Obsidian 知识图谱与跨 AI 统一记忆中枢
+
+[![Release](https://img.shields.io/badge/release-v2.1.0-2F4A8A?style=flat-square)](https://github.com/phhde2006/ProjectMemoryOS/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-475569?style=flat-square)](#立即下载与安装)
+[![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3B6B9B?style=flat-square)](#方式二源码安装与开发运行)
+[![UI](https://img.shields.io/badge/PySide6-15%20Views%20·%20Warm%20Paper-8B6F47?style=flat-square)](#桌面端工作站与三端自动守护)
+[![MCP](https://img.shields.io/badge/FastMCP-39%20Tools-2E7D5B?style=flat-square)](#跨-ai-共享记忆协议mcp--rest-api)
+[![Backup](https://img.shields.io/badge/Backup-AES--256--GCM%203--2--1-7C3AED?style=flat-square)](#安全隐私与-3-2-1-加密灾备)
+
+[下载安装包](https://github.com/phhde2006/ProjectMemoryOS/releases) · [更新日志](CHANGELOG.md) · [项目汇报](PROJECT_REPORT.md) · [使用手册](docs/USER_GUIDE.md) · [安全架构](docs/SECURITY.md)
+
+</div>
 
 ---
 
-## 2.0 核心架构与能力总览（Phase 0 – Phase 5 全部交付）
+> **核心理念**：大语言模型是可随时替换的推理引擎，**Project Memory OS** 才是属于你自己的持久权威记忆与认知大脑（Local-First System of Record）。通过 **记住（Remember）→ 理解（Understand）→ 召回（Recall）→ 进化（Evolve）** 闭环，让 Antigravity、Codex、ChatGPT、Gemini、OpenCode 等不同 AI 客户端共享同一套经过验证的个人长期记忆、项目上下文、视觉/技能资产与人际关系档案。
 
-| 架构层 | 核心模块 | 2.0 交付能力与状态 |
+---
+
+## 核心特性（v2.1.0）
+
+- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`007` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
+- **跨 AI 统一记忆与资产中枢**：内置 **FastMCP 2.0（39 个标准化工具，4 级显式权限，零破坏性删除工具）** 与 **FastAPI `/api/v1` 本机回环接口**，实现多 AI 跨对话精准召回与受控沉淀。
+- **「暖灰纸感工作站」原生桌面端（Phase B1 · 15 视图）**：基于 `PySide6-Essentials` 打造的清爽低噪中文工作台——5 组线性 SVG 图标导航（含运维组折叠与实时角标）、4px 语义色边卡片与时间线、非侵入式 Toast 轻提示、交互式矢量知识图谱与高 DPI 资产预览。
+- **三端自动同步与灾备组件**：总览仪表盘内置统一守护面板，支持 **Obsidian Vault 双向同步 / Notion 六库云端镜像 / D 盘 AES-256-GCM 加密备份** 的独立开关、持久化周期、防重入后台排队、60 秒低频巡检与一键全同步。
+- **人际关系表（Personal CRM）**：独立记录遇见的人及其昵称、关系圈子、1–5 星亲密度、喜好、雷区/忌讳、性格特点、工作协作偏好与互动时间线，配套 5 个 MCP 工具与 Obsidian `04-People/` 单向导出。
+- **Obsidian 9 目录 Vault + 3D Galaxy View 星团**：自动生成 `Homepage.md`、`aliases` 防幽灵双链与主题星团索引，支持与 Web Clipper、Homepage、Galaxy View 插件协同。
+- **防幻觉个人记忆治理**：覆盖 `Identity` / `Goals` / `Preferences` / `Experiences` / `Decisions` 五大子模块，强制 **A/B/C/D 四级可信度与严禁 AI 推断自动升格为 `user_stated`** 红线，支持高敏审批队列、版本回滚、来源溯源与日报/周报复盘。
+- **独立 Windows 安装包 & 绿色便携版**：免安装 Python 与环境折腾，提供图形化安装向导（`.exe`）与解压即用便携版（`.zip`），内置无黑框桌面端 `ProjectMemoryOS.exe` 与统一命令行工具 `pmos.exe`。
+
+---
+
+## 立即下载与安装
+
+### 方式一：下载 Windows 发行安装包（推荐 · 免装 Python）
+
+前往 [GitHub Releases](https://github.com/phhde2006/ProjectMemoryOS/releases) 下载 `v2.1.0` 发行包（均纯净打包，不含任何预置个人数据）：
+
+| 发行形态 | 文件名 | 适用场景与数据隔离说明 |
 | :--- | :--- | :--- |
-| **L1 数据摄取层** | `app/discovery/`, `app/github/`, `app/ingestion/` | **Verified**：保留本地目录只读扫描、Watchdog 实时监控、GitHub 公开/私有分层分析、个人视觉资产策展与自建 Skills 导入；新增 **PDF / DOCX / PPTX / XLSX / HTML / Markdown** 文档解析、网页剪藏（Web Clipper）、ChatGPT / 通用聊天记录导入、历史项目只读归档与 `00-Inbox/` 自动摄取 |
-| **L2 权威混合存储层** | `app/storage/`, `app/vault/`, `app/backup/` | **Verified**：**四层各司其职** —— SQLite WAL（结构化权威源，无损升级 `001`–`006`）、SHA-256 CAS（原始证据与不可变版本）、**Obsidian 9 目录 Markdown Vault**（`data/vault/` 人类可读知识表达层，双向同步与冲突检测）、Notion（云端同步展示层）；配合 AES-256-GCM 密钥分离 3-2-1 加密灾备（默认 `D:\ProjectMemoryOSBackups`，支持自定义路径） |
-| **L3 外部 AI 网关层** | `app/ai_gateway/`, `app/security/` | **Verified（线上实连待录入 Key）**：**严格不引入本地大模型**，仅使用官方外部 REST API（OpenAI GPT API、Google Gemini API 及可扩展 OpenAI 兼容抽象）；支持运行时免重启切换模型、2.0 五类认知任务路由、Windows DPAPI 凭据隔离、敏感内容双层拦截、有界重试与 `$10/月` / `$2/日` 预算护栏 |
-| **L4 知识、记忆与认知层** | `app/wiki/`, `app/classification/`, `app/graph/`, `app/memory/`, `app/automation/` | **Verified**：**9 步 LLM Wiki 流水线**（强制溯源引用，严禁将 AI 推断伪装成原始事实）；**7 类带证据知识关系**与冲突检测台；**Personal Knowledge Model**（`Identity` / `Goals` / `Preferences` / `Experiences` / `Decisions` 5 子模块、10 项必填字段、A/B/C/D 四级确信度与**禁止 AI 推断自动升级为 `user_stated`** 红线、高敏修改审批队列、合并/过期/撤销/回滚/来源追踪/纠错联动）；日报/周报复盘引擎与 5 项低风险自动化规则 |
-| **L5 跨 AI 交互与同步层** | `app/mcp/`, `app/api/`, `app/notion/` | **Verified**：**FastMCP 34 个标准化工具**（保留 19 个 v1.0 工具 + 新增 15 个 v2.0 记忆/知识/项目/复盘工具，零破坏性删除工具，4 级权限与审计回滚）；**FastAPI `/api/v1`** 本地回环统一记忆 REST API；**Notion 受控双向同步**（6 库推/拉、字段级冲突检测与人工裁决、断网/缺 Token 零损本地数据） |
-| **L6 桌面展示与交互层** | `app/desktop/` | **Verified**：保留并升级 `PySide6-Essentials` 原生中文桌面端至 **14 大导航视图**（新增个人记忆中心与审批队列、交互式 `QGraphicsView` 知识图谱矢量画布、Agent & MCP / Obsidian Vault / 复盘 / 自动化运维中心，以及系统设置脱敏运行日志查看器），坚持 `DesktopServiceBridge` 零直连 SQL 安全边界 |
+| **Windows 安装向导（推荐）** | `ProjectMemoryOS-v2.1.0-win64-setup.exe` | 图形化安装向导，默认安装至当前用户目录（免管理员 UAC 弹窗），可选创建桌面与开始菜单快捷方式；用户数据与配置自动隔离存放在 `%LOCALAPPDATA%\ProjectMemoryOS`，覆盖升级或卸载程序均**不会丢失个人数据**。 |
+| **绿色免安装便携版** | `ProjectMemoryOS-v2.1.0-win64-portable.zip` | 内置 `PORTABLE_MODE` 标记，解压至任意目录（如 `D:\Tools\ProjectMemoryOS` 或移动硬盘）即可运行；配置、数据库、Vault 与日志全部保存在解压目录内，即拷即走。 |
+| **完整性校验文件** | `SHA256SUMS.txt` | 用于校验下载文件完整性，防止传输损坏或篡改。 |
+
+下载后可执行 PowerShell 哈希核验：
+
+```powershell
+Get-FileHash .\ProjectMemoryOS-v2.1.0-win64-setup.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
+
+安装或解压后目录内包含两个免 Python 独立程序：
+- **`ProjectMemoryOS.exe`**：双击直接启动无黑框 PySide6 原生中文桌面端。
+- **`pmos.exe`**：统一命令行入口，可直接用于终端检索、灾备或接入 AI 客户端 MCP：
+
+```powershell
+# 查看版本与命令帮助
+.\pmos.exe --version
+.\pmos.exe --help
+
+# 系统健康检查与脱敏诊断导出
+.\pmos.exe doctor --json
+
+# 作为 FastMCP Server (stdio, 39 工具) 接入 Antigravity / Codex / Gemini
+.\pmos.exe mcp --transport stdio --client-name codex --permission-level admin
+
+# 启动本机回环 REST API (127.0.0.1:8765)
+.\pmos.exe api --init-token
+
+# 创建并核验 D 盘 AES-256-GCM 加密备份
+.\pmos.exe backup create
+```
 
 ---
 
-## Windows 快速安装与首次启动（PowerShell）
+### 方式二：源码安装与开发运行
 
-### 1. 一键安装与初始化（幂等，国内用户推荐加 `-UseTsinghuaMirror`）
+环境要求：Windows 11（64 位）、Python 3.11 / 3.12（推荐配合 `uv`）。
 
 ```powershell
-cd C:\path\to\ProjectMemoryOS
+git clone https://github.com/phhde2006/ProjectMemoryOS.git
+cd ProjectMemoryOS
 
-# 首次安装或升级（自动创建/复用 .venv、注册 pmos-* CLI、执行 001-006 非破坏性迁移与健康自检）
+# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001-007 迁移与自检
+#    国内网络推荐附加 -UseTsinghuaMirror
 .\scripts\install.ps1 -UseTsinghuaMirror -IncludeDev
+
+# 2. 日常启动（按需选择模式）
+.\scripts\start.ps1 -Mode desktop                # 启动 15 视图原生中文桌面端
+.\scripts\start.ps1 -Mode all -InitToken         # 同时启动本机回环 REST API + 桌面端
+.\scripts\start.ps1 -Mode mcp                    # 启动 FastMCP Server (stdio, 39 工具)
+.\scripts\start.ps1 -Mode doctor -ExportDiagnostics  # 健康体检并导出脱敏诊断包
+
+# 3. 运行全量自动化回归测试（81 项用例）
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-> 若系统提示 PowerShell 脚本执行策略受限，可先执行一次 `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`。
+> 若系统提示 PowerShell 脚本执行策略受限，可先运行一次：`Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`。
 
-### 2. 日常一键启动
+如需从源码自行重新打包 Windows 安装向导与便携包（需要 PyInstaller 与 Inno Setup 6）：
 
 ```powershell
-# 启动 PySide6 原生中文桌面客户端（14 大视图，也可直接双击桌面快捷方式）
-.\scripts\start.ps1 -Mode desktop
-
-# 同时启动本机回环 REST API（含健康探活）+ 桌面客户端（关闭桌面端自动回收 API）
-.\scripts\start.ps1 -Mode all -InitToken
-
-# 仅启动本机受控 REST API（127.0.0.1:8765）
-.\scripts\start.ps1 -Mode api -InitToken
-
-# 启动 MCP Server（stdio 模式，34 工具，供 Codex / OpenCode / Gemini / Antigravity 共享记忆）
-.\scripts\start.ps1 -Mode mcp
-
-# 运行系统健康检查、查看就绪清单并导出脱敏诊断包
-.\scripts\start.ps1 -Mode doctor -ExportDiagnostics
+.\scripts\build_release.ps1
 ```
 
-### 3. 常用命令行快捷工具（安装后位于 `.venv\Scripts\`）
+产物将生成在本地被 `.gitignore` 忽略的 `release\v2.1.0\` 目录中。
 
-```powershell
-# 中文/英文秒搜个人记忆、项目与资产库
-.\.venv\Scripts\pmos-search.exe 品牌海报
-.\.venv\Scripts\pmos-search.exe --tag 高复用
+---
 
-# 一键创建并深度核验 3-2-1 加密备份（默认 D:\ProjectMemoryOSBackups，支持 -o 自定义路径）
-.\.venv\Scripts\pmos-backup.exe create
-.\.venv\Scripts\pmos-backup.exe create -o "E:\MyBackups"
+## 系统六层总体架构
 
-# 将 AES-256 备份主密钥导出至独立离线 U 盘/加密目录（严禁放进备份目录）
-.\.venv\Scripts\pmos-backup.exe export-key --output "E:\OfflineKeyVault\pmos_master.key"
+```mermaid
+flowchart TB
+    subgraph L6["L6 交互展示与分发层"]
+        GUI["PySide6 桌面端（15 视图 · 方案 B1 暖灰纸感 · 三端自动同步组件）"]
+        OBS["Obsidian 客户端（9 目录 Vault + Homepage + 3D Galaxy View）"]
+        CLI["独立打包程序（ProjectMemoryOS.exe / pmos.exe）& 运维脚本"]
+        AI_CLIENTS["跨 AI 客户端（Antigravity / Codex / ChatGPT / Gemini / OpenCode）"]
+    end
 
-# 运行全量 72 项自动化测试
-.\.venv\Scripts\python.exe -m pytest -v
+    subgraph L5["L5 跨 AI 交互与云端镜像层"]
+        BR["DesktopServiceBridge（UI 零直连 SQL · 凭据全脱敏）"]
+        MCP["FastMCP Server 2.0（39 工具 · 4 级权限 · 零破坏删除）"]
+        API["FastAPI REST API（127.0.0.1 /api/v1 · DPAPI 鉴权）"]
+        NOTION["NotionSyncEngine 2.0（6 库双向推拉 · UTC 基准防误判）"]
+    end
+
+    subgraph L4["L4 认知、记忆、人脉与自动化层"]
+        WIKI["9 步 LLM Wiki 流水线 & Inbox 批处理"]
+        PKM["Personal Knowledge Model（5 子模块 · A/B/C/D · 审批/回滚）"]
+        CRM["人际关系表 PeopleManager（画像 · 喜好/雷区 · 互动时间线）"]
+        GRAPH["知识图谱（7 类有据边 · 冲突台）& 日报/周报复盘"]
+        AUTO["AutomationManager（Obsidian / Notion / 备份低风险守护）"]
+    end
+
+    subgraph L3["L3 外部官方 AI 网关与安全层（无本地大模型）"]
+        GW["AI Gateway 2.0（OpenAI / Gemini 官方 API · 运行时切模型 · 预算硬限）"]
+        SEC["Windows DPAPI 凭据隔离 & 双层敏感内容筛查"]
+    end
+
+    subgraph L2["L2 权威混合存储与灾备层"]
+        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001-007）"]
+        CAS["SHA-256 不可变对象存储（CAS）"]
+        VAULT["Obsidian 9 目录 Vault 双向同步"]
+        BKP["AES-256-GCM 密钥分离 3-2-1 加密备份（默认 D 盘）"]
+    end
+
+    subgraph L1["L1 多源只读摄取与发现层"]
+        ING["文档解析（PDF/DOCX/PPTX/XLSX/HTML）· 网页剪藏 · 聊天/项目归档"]
+        DISC["受控目录只读扫描 · Watchdog 监控 · GitHub Level 1-3 只读分析"]
+    end
+
+    GUI --> BR
+    AI_CLIENTS --> MCP
+    AI_CLIENTS --> API
+    OBS <--> VAULT
+    BR & MCP & API --> L4
+    AUTO --> VAULT & NOTION & BKP
+    L4 --> GW & SEC
+    L4 & L1 --> DB & CAS
+    DB & CAS --> VAULT & NOTION & BKP
 ```
 
 ---
 
-## Obsidian 9 目录 Vault 结构（`data/vault/`）
+## 桌面端工作站与三端自动守护
 
-在 Obsidian 中通过 **「打开本地仓库（Open folder as vault）」** 直接选择 `data/vault/`（或由 `PMOS_VAULT_DIR` 指定的目录）即可浏览与编辑，并与 SQLite 保持受控双向同步：
+桌面端采用 **方案 B1「温润笔记感」暖灰纸感视觉体系**（暖底 `#F5F3EF`、实色暖灰侧栏 `#EDEAE4`、纸白浮起卡片 `#FFFDF9`、墨蓝主操作色 `#2F4A8A`），全部 15 个导航视图按 5 组清晰分区，并支持将低频系统运维组一键折叠：
+
+| 导航分组 | 包含视图 | 核心职责 |
+| :--- | :--- | :--- |
+| **日常** | 总览仪表盘、智能检索 | 快捷录入（记记忆 / 记朋友 / 导入资产）、验证覆盖率进展、**三端自动同步与灾备面板**、中英无空格组合词秒搜 |
+| **知识沉淀** | 个人记忆中心、人际关系表、知识库、知识图谱 | A/B/C/D 分布与溯源时间线、高敏审批、人物画像与互动手账、7 类有据关系矢量图谱与冲突裁决 |
+| **项目与资产** | 项目管理、资产中心 | 项目全生命周期档案、类型 Chip 快捷筛选、16:10 高 DPI 图片/SVG/GIF/安全文本预览与版本验证 |
+| **数据接入** | 监控源与扫描、GitHub 仓库、Notion 同步 | 受控目录 Watchdog 监控、GitHub 公私仓只读分析、Notion 六库受控双向同步与冲突处理 |
+| **系统运维（可折叠）** | Agent · MCP · 复盘、AI 模型与成本、后台任务、备份中心、系统设置与日志 | 39 MCP 工具权限概览、OpenAI/Gemini 密钥与预算监控、任务队列、D 盘加密备份与脱敏 JSONL 实时日志 |
+
+---
+
+## 跨 AI 共享记忆协议（MCP + REST API）
+
+- **FastMCP Server（39 工具）**：
+  - 资产与项目检索/登记/复用分析（`search_assets`, `get_asset`, `register_asset`, `find_reusable_components`, `project_search`, `project_read`, `project_update` 等）
+  - 个人长期记忆（`memory_search`, `memory_read`, `memory_create`, `memory_update`, `memory_archive`, `memory_rollback`）
+  - 结构化知识与图谱（`knowledge_search`, `knowledge_read`, `knowledge_create`, `knowledge_link`）
+  - 人际关系表（`people_search`, `people_read`, `people_create`, `people_update`, `people_add_interaction`）
+  - 复盘与同步（`daily_summary`, `weekly_review`, `sync_notion`, `get_job_status`）
+- **4 级权限与零破坏保证**：`read` / `candidate_submission` / `metadata_update` / `admin`，全局刻意不暴露物理删除数据库或覆盖磁盘原文件的工具。
+- 客户端配置模板见 `config/mcp_examples/`（覆盖 Antigravity / Codex / Gemini / OpenCode）与 [docs/MCP_SETUP.md](docs/MCP_SETUP.md)、[docs/CHATGPT_PROMPT_AND_SETUP.md](docs/CHATGPT_PROMPT_AND_SETUP.md)。
+
+---
+
+## Obsidian 9 目录 Vault 结构
+
+在 Obsidian 中通过 **「打开本地仓库（Open folder as vault）」** 指向 `data/vault/`（安装版默认位于 `%LOCALAPPDATA%\ProjectMemoryOS\data\vault`），即可与 SQLite 保持受控双向同步：
 
 ```text
 data/vault/
-├── Homepage.md                 # 认知仪表盘首页（兼容 Obsidian Homepage 插件）
-├── 00-Inbox/                   # 待处理收件箱（兼容 Obsidian Web Clipper 剪藏落盘）
-├── 01-Sources/                 # 原始资料索引（文档 / 网页 / 聊天记录 / 仓库来源卡片）
-├── 02-Knowledge/               # 结构化知识笔记（含来源引用、版本与置信度）
-├── 03-Projects/                # 项目档案（目标、计划、进展、技术笔记、复盘与关联资产）
-├── 04-People/                  # 个人身份（Identity）、人脉与人物实体档案
-├── 05-Goals/                   # 长期目标、偏好与阶段规划（Goals / Preferences）
-├── 06-Experiences/             # 个人经历、决策记录（Experiences / Decisions）与日报/周报复盘
-├── 07-Relations/               # 关系图谱摘要（Knowledge-Map.md，含 Mermaid 视图）
-└── 99-System/                  # 系统模板（Templates）与同步元信息
+├── Homepage.md                 # 认知仪表盘首页（适配 Obsidian Homepage 插件）
+├── 00-Inbox/                   # 待消化剪藏收件箱（适配 Obsidian Web Clipper）
+├── 01-Sources/                 # 原始文档 / 网页 / 聊天 / 仓库来源索引
+├── 02-Knowledge/               # 结构化知识笔记（含来源引用、置信度与 aliases）
+├── 03-Projects/                # 项目档案（目标、计划、进展、技术笔记、复盘）
+├── 04-People/                  # 个人身份与人际关系表（单向导出，含双链与互动时间线）
+├── 05-Goals/                   # 长期目标、原则与稳定偏好
+├── 06-Experiences/             # 个人经历、关键决策与日报/周报复盘
+├── 07-Relations/               # Knowledge-Map.md 与主题星团索引（适配 3D Galaxy View）
+└── 99-System/                  # 模板与同步状态元数据
 ```
 
-> **Obsidian 插件建议**：推荐搭配 **Obsidian Web Clipper**（剪藏直落 `00-Inbox/`）与 **Obsidian Homepage**（启动直达 `Homepage.md`）；**不建议**安装独立维护另一套记忆库的第三方 AI 记忆插件（如 Claudian / Engram），以免与 PMOS 权威记忆层产生双写冲突。详见 [ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md)。
+---
+
+## 安全、隐私与 3-2-1 加密灾备
+
+系统默认**零外部配置即可离线完整运行**本地检索、个人记忆、人际关系表、Obsidian Vault、桌面工作站与加密备份。如需开启云端能力，所有凭据仅经桌面端写入 **Windows DPAPI** 系统加密库，严禁明文落盘：
+
+1. **零明文密钥与日志强脱敏**：`app/core/logging_config.py` 对 `sk-*`、`AIza*`、`gh*`、`ntn_*`、`secret_*`、`pmos_*`、`Bearer` 与私钥头强制脱敏；UI 严禁明文回显任何凭据。
+2. **仅限本机回环**：FastAPI REST API 默认锁定 `127.0.0.1:8765`，默认拒绝非回环监听且强制 Bearer / X-API-Key 鉴权。
+3. **禁止本地大模型 & 预算硬限**：AI 网关仅调用官方 OpenAI / Gemini REST API，受 `$10/月`、`$2/日` 预算硬门禁保护，绝不自动抬高额度。
+4. **3-2-1 AES-256-GCM 加密备份**：默认备份至 `D:\ProjectMemoryOSBackups`（无 D 盘时自动回退可用非系统盘，可在桌面端自由切换），密钥与归档严格分离；支持防篡改深度校验与隔离灾难恢复，强烈建议定期执行 `pmos backup export-key --output <独立U盘路径>` 离线保管主密钥。
 
 ---
 
-## 首次启用外部能力（待用户授权项）
+## 环境变量覆盖
 
-系统遵循本地优先、渐进启用原则——**不配置任何外部 API 即可离线使用全部本地检索、个人记忆、Obsidian Vault、桌面端管理与 3-2-1 加密备份**。如需开启云端 AI 提炼与 Notion 同步，请通过桌面端经 Windows DPAPI 安全录入（绝不写入明文配置文件）：
+所有存储目录均支持环境变量动态覆盖（源码版、安装版与便携版均生效）：
 
-1. **OpenAI GPT API Key**：桌面端 **「AI 模型与成本」** 录入 `openai`（参见 [OPENAI_SETUP.md](docs/OPENAI_SETUP.md) 与 [DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)）
-2. **Google Gemini API Key**：桌面端 **「AI 模型与成本」** 录入 `gemini`（参见 [GEMINI_SETUP.md](docs/GEMINI_SETUP.md)）
-3. **Notion Integration Token**：桌面端 **「Notion 同步」** 录入 `notion` 以启用双向同步（参见 [NOTION_SETUP.md](docs/NOTION_SETUP.md)）
-4. **GitHub 只读 PAT** & **备份加密主密钥**：本地环境已在 DPAPI 就绪；强烈建议尽快执行 `pmos-backup export-key` 将主密钥离线保管至独立 U 盘（参见 [RECOVERY_GUIDE.md](docs/RECOVERY_GUIDE.md)）
+- `PMOS_PROJECT_ROOT`：显式指定可写运行根目录
+- `PMOS_DATA_DIR`：指定数据目录（SQLite、CAS 与默认 Vault）
+- `PMOS_VAULT_DIR`：指定 Obsidian Vault 路径
+- `PMOS_BACKUPS_DIR`：指定主备份目录（默认 `D:\ProjectMemoryOSBackups`）
+- `PMOS_LOGS_DIR`：指定结构化日志与脱敏诊断目录
+- `PMOS_CONFIG_DIR`：指定 YAML 配置目录
+- `PMOS_LOG_LEVEL`：`DEBUG` / `INFO` / `WARNING` / `ERROR`
 
 ---
 
-## 目录结构
+## 仓库目录结构
 
 ```text
 ProjectMemoryOS/
-├── app/                # 核心应用包（v2.0.0）
-│   ├── core/           # 配置、脱敏日志、诊断导出、模型、项目/资产/版本/审计/任务调度与运行时容器
-│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001-006）、SHA-256 哈希与原子 CAS 存储
+├── app/                # 核心应用包（v2.1.0）
+│   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、诊断、项目管理、资产/版本、审计、任务队列与容器
+│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001-007）、SHA-256 CAS
 │   ├── retrieval/      # FTS5 + 中文双字词元联合检索引擎
-│   ├── discovery/      # 目录注册、排除引擎、只读扫描、Watchdog 监控、候选队列与视觉策展器
-│   ├── ingestion/      # v2.0 L1 多源摄取：PDF/DOCX/PPTX/XLSX/HTML 文档解析、网页剪藏、聊天导入、历史项目归档
-│   ├── ai_gateway/     # v2.0 L3 外部官方 API 网关（OpenAI / Gemini）、运行时切模型、2.0 五类任务 Schema 与预算护栏
-│   ├── classification/ # 6 维价值评估、9 类版本级验证、防伪知识库（含版本修订/7 类证据关系/冲突检测）与 7 阶段准入
-│   ├── wiki/           # v2.0 L4 9 步 LLM Wiki 知识提炼流水线与 Inbox 自动处理器
-│   ├── graph/          # v2.0 L4 知识图谱查询、关系路径、局部邻域与 Mermaid 导出
-│   ├── memory/         # v2.0 L4 Personal Knowledge Model（5 子模块/A-D 确信分级/审批/回滚/溯源/复盘）
-│   ├── vault/          # v2.0 L2 Obsidian 9 目录 Markdown Vault 管理器与受控双向同步引擎
-│   ├── automation/     # v2.0 L4 低风险自动化调度器（5 项安全规则 + 高风险硬门禁）
-│   ├── github/         # GitHub REST API Level 1-3 只读选择性分析
-│   ├── notion/         # v2.0 L5 Notion 六库云端双向同步、字段冲突检测、人工裁决与重试队列
-│   ├── backup/         # AES-256-GCM 认证加密、密钥分离、D 盘默认/自定义路径 3-2-1 备份校验与灾难恢复
-│   ├── security/       # Windows DPAPI 凭据隔离库与双层敏感内容筛查器
-│   ├── api/            # v2.0 L5 FastAPI 本地回环统一记忆 REST API（/api/v1）与鉴权守卫
-│   ├── mcp/            # v2.0 L5 FastMCP 34 工具集与 4 级权限矩阵（零破坏性删除工具）
-│   ├── desktop/        # v2.0 L6 PySide6 原生中文桌面客户端（14 大视图 + 交互式知识图谱画布 + DesktopServiceBridge）
-│   └── cli.py          # 统一打包 CLI 入口（pmos-init/doctor/api/mcp/desktop/search/backup）
-├── config/             # 强类型 YAML 配置与 MCP 客户端模板（零明文凭据）
-├── migrations/         # 非破坏性 SQL 迁移脚本（001–006，SHA-256 校验防篡改）
-├── scripts/            # Windows install.ps1 / start.ps1 / 无黑框桌面快捷方式与运维脚本
-├── tests/              # 19 个全隔离自动化测试模块（72 项用例全部通过）
-├── docs/               # 完整 v2.0 架构、迁移、API、MCP、Schema、测试、部署、使用、灾备与历史接入指南
-├── PROJECT_AUDIT.md    # Phase 0 现状深度审计报告
-└── PROJECT_REPORT.md   # 项目中文汇报总览（含六层架构图、调用链、72 项测试与全量修改记录）
+│   ├── discovery/      # 受控目录扫描、Watchdog 实时监控、排除规则与视觉策展器
+│   ├── ingestion/      # 多源文档/网页/聊天/历史项目只读解析
+│   ├── ai_gateway/     # OpenAI / Gemini 官方网关、运行时切模型与预算硬限
+│   ├── classification/ # 6 维价值评估、版本级验证、防伪知识库与 7 阶段准入
+│   ├── wiki/           # 9 步 LLM Wiki 流水线与 Inbox 自动处理
+│   ├── graph/          # 7 类有据知识图谱、最短路径与冲突台
+│   ├── memory/         # Personal Knowledge Model（A/B/C/D + 审批回滚）& 人际关系表 PeopleManager
+│   ├── vault/          # Obsidian 9 目录双向同步、aliases 防幽灵节点与主题星团
+│   ├── automation/     # Obsidian / Notion / 加密备份低风险自动守护调度器
+│   ├── github/         # GitHub REST API Level 1-3 只读分析
+│   ├── notion/         # Notion 六库受控双向同步（含 UTC 时间基准防误判与重试队列）
+│   ├── backup/         # AES-256-GCM 密钥分离 3-2-1 加密备份与隔离恢复
+│   ├── security/       # Windows DPAPI 凭据库与双层敏感内容拦截
+│   ├── api/            # FastAPI 本机回环统一记忆 REST API（/api/v1）
+│   ├── mcp/            # FastMCP 39 工具与 4 级权限矩阵
+│   ├── desktop/        # PySide6 原生中文桌面端（15 视图 · B1 暖灰纸感 · 三端同步组件 · 零直连 SQL）
+│   └── cli.py          # 统一命令入口（pmos + pmos-init/doctor/api/mcp/desktop/search/backup）
+├── config/             # 脱敏默认 YAML 配置与 MCP 客户端模板
+├── migrations/         # 非破坏性 SQL 迁移脚本（001–007，SHA-256 防篡改）
+├── packaging/          # Windows 打包入口、PyInstaller 多入口 spec 与 Inno Setup 6 安装向导脚本
+├── scripts/            # install.ps1 / start.ps1 / build_release.ps1 / doctor.py 等运维与打包脚本
+├── tests/              # 22 个全隔离自动化测试模块（81 项用例 100% 通过）
+├── docs/               # 架构、迁移、API、MCP、部署、使用、灾备与外部接入全套指南
+├── CHANGELOG.md        # 完整版本变更日志（与 docs/CHANGELOG.md 同步）
+└── PROJECT_REPORT.md   # 中文项目汇报总览（含六层架构图、调用链、测试与修改记录）
 ```
-
----
-
-## 环境变量与自定义路径
-
-所有存储路径均支持环境变量覆盖，不硬编码盘符：
-
-- `PMOS_DATA_DIR`：指定数据根目录（例如 `D:\ProjectMemoryOSData`）
-- `PMOS_VAULT_DIR`：指定 Obsidian 9 目录 Vault 路径（默认 `<data_dir>/vault`）
-- `PMOS_LOGS_DIR`：指定日志与诊断导出目录
-- `PMOS_BACKUPS_DIR`：指定本地主备份目录（默认 `D:\ProjectMemoryOSBackups`）
-- `PMOS_CONFIG_DIR`：指定配置目录
-- `PMOS_LOG_LEVEL`：日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`）
 
 ---
 
 ## 完整文档索引
 
-### Project Memory OS 2.0 核心交付文档
-- [项目中文汇报总览（PROJECT_REPORT.md）](PROJECT_REPORT.md)
-- [Phase 0 现有系统深度审计报告（PROJECT_AUDIT.md）](PROJECT_AUDIT.md)
-- [2.0 六层总体架构与插件评估（ARCHITECTURE_V2.md）](docs/ARCHITECTURE_V2.md)
-- [数据库无损迁移方案 001–006（DATABASE_MIGRATION.md）](docs/DATABASE_MIGRATION.md)
-- [统一 Memory REST API 2.0 规范（API_DESIGN.md）](docs/API_DESIGN.md)
-- [跨 AI 共享 MCP Server 2.0（34 工具）设计（MCP_DESIGN.md）](docs/MCP_DESIGN.md)
-- [个人知识模型、Obsidian Vault 与知识图谱 Schema（KNOWLEDGE_SCHEMA.md）](docs/KNOWLEDGE_SCHEMA.md)
-- [自动化测试与真实恢复演练报告（TEST_REPORT.md）](docs/TEST_REPORT.md)
-- [2.0 部署、安全授权与运行指南（DEPLOYMENT_GUIDE.md）](docs/DEPLOYMENT_GUIDE.md)
-- [2.0 日常使用与跨 AI 协作手册（USER_GUIDE.md）](docs/USER_GUIDE.md)
-- [备份、校验与灾难恢复演练指南（RECOVERY_GUIDE.md）](docs/RECOVERY_GUIDE.md)
-- [版本变更日志（CHANGELOG.md）](docs/CHANGELOG.md)
-
-### 外部接入、安全与排障专项指南
-- [ChatGPT 接入与提示词指南（CHATGPT_PROMPT_AND_SETUP.md）](docs/CHATGPT_PROMPT_AND_SETUP.md)
-- [安全架构与合规说明（SECURITY.md）](docs/SECURITY.md)
-- [MCP 多客户端配置指南（MCP_SETUP.md）](docs/MCP_SETUP.md)
-- [OpenAI 官方 API 配置指南（OPENAI_SETUP.md）](docs/OPENAI_SETUP.md)
-- [Google Gemini 官方 API 配置指南（GEMINI_SETUP.md）](docs/GEMINI_SETUP.md)
-- [GitHub 只读集成配置指南（GITHUB_SETUP.md）](docs/GITHUB_SETUP.md)
-- [Notion 云端同步配置指南（NOTION_SETUP.md）](docs/NOTION_SETUP.md)
-- [3-2-1 加密备份底座说明（BACKUP_AND_RECOVERY.md）](docs/BACKUP_AND_RECOVERY.md)
-- [故障排查与诊断运维手册（TROUBLESHOOTING.md）](docs/TROUBLESHOOTING.md)
-- [v1.0 历史架构与实施存档](docs/ARCHITECTURE.md) / [DATABASE_AND_API.md](docs/DATABASE_AND_API.md) / [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
+- **总览与发布**：[版本变更日志（CHANGELOG.md）](CHANGELOG.md) · [项目中文汇报（PROJECT_REPORT.md）](PROJECT_REPORT.md) · [测试与恢复演练报告（TEST_REPORT.md）](docs/TEST_REPORT.md)
+- **架构与协议**：[2.0 六层总体架构](docs/ARCHITECTURE_V2.md) · [数据库无损迁移方案](docs/DATABASE_MIGRATION.md) · [统一 Memory REST API 规范](docs/API_DESIGN.md) · [跨 AI MCP Server 设计](docs/MCP_DESIGN.md) · [个人知识模型与图谱 Schema](docs/KNOWLEDGE_SCHEMA.md)
+- **安装、使用与灾备**：[部署与安全授权指南](docs/DEPLOYMENT_GUIDE.md) · [日常使用与跨 AI 协作手册](docs/USER_GUIDE.md) · [备份校验与灾难恢复指南](docs/RECOVERY_GUIDE.md) · [故障排查与诊断手册](docs/TROUBLESHOOTING.md)
+- **安全与外部接入**：[安全架构与合规说明](docs/SECURITY.md) · [MCP 多客户端配置](docs/MCP_SETUP.md) · [ChatGPT 便携协议与提示词](docs/CHATGPT_PROMPT_AND_SETUP.md) · [OpenAI 配置](docs/OPENAI_SETUP.md) · [Gemini 配置](docs/GEMINI_SETUP.md) · [GitHub 集成](docs/GITHUB_SETUP.md) · [Notion 同步配置](docs/NOTION_SETUP.md)

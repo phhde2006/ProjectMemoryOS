@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-memory-os"
-version = "2.0.0"
+version = "2.1.0"
 description = "Personal Memory & Cognitive OS — cross-project AI asset, Obsidian LLM Wiki, and unified personal memory infrastructure (Windows 11 / Python)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -34,6 +34,7 @@ dev = [
 ]
 
 [project.scripts]
+pmos = "app.cli:unified_main"
 pmos-init = "app.cli:init_main"
 pmos-doctor = "app.cli:doctor_main"
 pmos-api = "app.cli:api_main"

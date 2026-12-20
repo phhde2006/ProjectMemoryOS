@@ -2,7 +2,7 @@
 # 说明：禁止在此文件或任何明文 YAML 中写入 API Key、Token 或密码。
 
 app_name: "Project Memory OS"
-version: "2.0.0"
+version: "2.1.0"
 environment: "production"
 
 paths:

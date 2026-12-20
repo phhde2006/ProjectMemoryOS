@@ -1,0 +1,114 @@
+# 更新日志（CHANGELOG）
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本（SemVer）](https://semver.org/lang/zh-CN/) 规范。
+
+---
+
+## [2.1.0] - 2026-12-20
+
+### 新增（Added）
+- **Windows 独立发行安装包与绿色便携版（免装 Python）**：
+  - 新增 `packaging/` 打包体系（`entry_desktop.py`、`entry_cli.py`、`pmos.spec`、`pmos_installer.iss`）与一键打包脚本 `scripts/build_release.ps1`。
+  - 通过单目录共享依赖多入口方案生成 `ProjectMemoryOS.exe`（无黑框 D1 星盘图标桌面端）与 `pmos.exe`（统一多命令 CLI：`desktop` / `init` / `doctor` / `api` / `mcp` / `search` / `backup` / `--version`）。
+  - 发行 **Windows 图形化安装向导**（`ProjectMemoryOS-v2.1.0-win64-setup.exe`，用户级免 UAC 安装，数据隔离于 `%LOCALAPPDATA%\ProjectMemoryOS`，覆盖升级/卸载不丢数据）、**绿色免安装便携版**（`ProjectMemoryOS-v2.1.0-win64-portable.zip`，内置 `PORTABLE_MODE` 标记随目录便携运行）及 `SHA256SUMS.txt` 完整性校验清单。
+  - 在 `app/core/config.py`、`app/desktop/icons.py` 与 `app/cli.py` 实现冻结运行路径解析、首次启动默认 YAML 自动初始化与只读内置 `migrations/` 无损升级回退，新增 `tests/test_packaging_runtime.py`（3 项专项测试）。
+- **三端自动同步与灾备组件（Obsidian + Notion + D 盘加密备份）**：
+  - 升级 `app/automation/scheduler.py`、`app/core/container.py` 与 `app/desktop/service_bridge.py`，支持三端守护规则的启用开关与周期持久化、后台队列并发防重入、任务完成回调回写及桌面端 60 秒低频温和巡检；修复 `rule-vault-sync` 为完整双向同步（先拉后推）。
+  - 新增 `app/desktop/widgets_autosync.py`（`AutoSyncBackupWidget`），嵌入总览仪表盘右侧，集中呈现三端状态珠、相对时间、独立开关、周期选择、单项立即执行与一键全同步；新增 `tests/test_auto_sync_suite.py`（2 项端到端及离屏测试）。
+- **人际关系表（Personal CRM）与互动时间线**：
+  - 新增非破坏性迁移 `migrations/007_people_crm_and_interactions.sql`，扩展 `people_entities` 并新增 `people_fts` 中文全文索引与 `person_interactions` 互动记录表。
+  - 新增 `app/memory/people_manager.py`（中英文圈子解析、组合检索、互动自动刷新最近联系、明文密钥拦截与软归档）。
+  - 新增 5 个跨 AI FastMCP 工具（`people_search` / `people_read` / `people_create` / `people_update` / `people_add_interaction`，总工具数 `34 → 39`）。
+  - 新增 PySide6 桌面端第 15 个视图「人际关系表」（`app/desktop/views/people.py` + `people_dialogs.py`），并支持 Obsidian `04-People/` 单向导出与 `07-Relations/星团-人际关系网.md` 索引；新增 `tests/test_people_crm.py`（3 项测试）。
+- **Obsidian 3D 星空图谱（Galaxy View）跨实体串联**：
+  - 升级 `app/vault/vault_manager.py`，自动为知识/记忆/项目/人物笔记生成 `aliases` 消除 Obsidian 幽灵节点，将跨实体关联渲染为真实 `[[双向链接]]` 并自动维护主题星团索引页。
+
+### 变更与视觉精修（Changed）
+- **PySide6 桌面端视觉重构 Phase A + Phase B1「暖灰纸感工作站」**：
+  - 引入设计 Token 体系 `app/desktop/tokens.py`（`PALETTE_WARM_PAPER`：暖底 `#F5F3EF`、实色暖灰侧栏 `#EDEAE4`、纸白卡片 `#FFFDF9`、墨蓝主操作 `#2F4A8A`）与 `app/desktop/icons.py` 高 DPI SVG 渲染缓存，全面消除硬编码散落样式与彩虹 KPI 噪音。
+  - 新增 17 枚 20px 线性 SVG 图标与 `app/desktop/nav_delegate.py`：15 个视图重组为 5 大语义分组（日常 / 知识沉淀 / 项目与资产 / 数据接入 / 系统运维），智能检索提至第 2 位，支持运维组独立折叠与待审批/冲突实时角标。
+  - 新增 `app/desktop/rich_text.py`（适配 Qt `QTextBrowser` 的 4px 语义色边卡片与时间线）及通用组件升级（`Avatar`、`ClosenessDots`、`SegmentedControl`、`DistributionBar`、`Toast` + `notify()`、16:10 动态 DPI 资产预览）。
+  - 全面精修总览仪表盘、人际关系表、个人记忆中心与资产中心四大高频视图，补齐 `Ctrl+K` / `Ctrl+R` 全局快捷键。
+- **专属应用图标升级（D1「瓷白四色流光星盘」）**：
+  - 新增 `scripts/generate_desktop_icon.py`，输出矢量母版 `pmos.svg`、256px 预览图 `pmos_256.png` 及 7 档光学调优多分辨率 `pmos.ico`；增强桌面快捷方式脚本支持即时刷新图标缓存。
+- **全仓库脱敏与通用化**：
+  - 强化 `.gitignore`（全面拦截 `*.db*`、`*.pmosbak.enc`、`*.manifest.json`、`release/` 及本地个人脚本草稿），全面脱敏示例配置、文档与测试用例中的个人路径与模拟凭据字面量。
+  - 重写根目录 `README.md` 与 `CHANGELOG.md`，更新 `PROJECT_REPORT.md` 与测试矩阵（**22 个测试模块、81 项用例 100% 通过**）。
+
+### 修复（Fixed）
+- **修复 Notion 假性冲突误判 Bug**：在 `app/notion/sync_engine.py` 新增 `_parse_iso_utc()` 与 `_is_remote_edited_after_baseline()`，采用 UTC `datetime` 解析与 60 秒整分钟截断容差替代原有字符串 `!=` 比对，彻底根治 Notion 整分钟截断时间戳与本地微秒同步基准误判冲突的问题（新增回归单测）。
+- **修复 `app.storage.cas` 独立导入循环依赖**：将 `app/core/__init__.py` 重构为 PEP 562 `__getattr__` 延迟导出并调整 `app/storage/cas.py` 常量定义顺序，消除跨模块循环导入。
+- **修复 Windows 微软雅黑字体符号兼容与渲染细节**：替换离屏环境下会渲染成方块字符的特殊箭头符号，修复卡片内 `QTabBar` 透明底继承与表格角落白块问题。
+
+---
+
+## [2.0.0] - 2026-12-16
+
+### 重大升级：从数字资产管理系统升级为个人记忆与认知操作系统（Personal Memory OS 2.0）
+- **六层架构演进与无损迁移（`migrations/006_personal_memory_os_v2.sql`）**：
+  - 完全保留 `001`–`005` 历史结构与生产数据零丢失，增量新增 `source_materials`、`personal_memories`、`personal_memories_fts`、`memory_revisions`、`knowledge_revisions`、`knowledge_conflicts`、`people_entities`、`review_reports`、`vault_sync_state`、`pending_approvals`、`automation_rules`，并兼容扩展 `projects`、`knowledge`、`knowledge_relations`。
+- **L1 多源数据采集解析层（`app/ingestion/`）**：
+  - 新增 `DocumentParser`（严格只读解析 `.docx` / `.pptx` / `.xlsx` / `.pdf` / `.html` / `.md` / `.txt` / `.json`）、`WebClipper`（URL 抓取与正文提取）、`ChatImporter`（ChatGPT `conversations.json` / 通用 JSON / Markdown 聊天导入）、`HistoricalProjectImporter`（历史项目只读建档）。
+- **L3 AI 理解层 2.0 升级（`app/ai_gateway/`）**：
+  - 新增 `WIKI_EXTRACT`、`RELATION_IDENTIFY`、`CONFLICT_DETECT`、`MEMORY_EXTRACT`、`PERIODIC_REVIEW` 五类版本化 `v2.0` Schema 与防注入 Prompt；支持运行时动态切换模型及未配 Key 时的透明离线确定性提取。
+- **L4 Obsidian Vault、LLM Wiki、知识图谱与 Personal Knowledge Model（`app/vault/`、`app/wiki/`、`app/graph/`、`app/memory/`）**：
+  - 实现 Obsidian 标准 9 目录 Vault（`00-Inbox/` ~ `99-System/`）、`Homepage.md`、`07-Relations/Knowledge-Map.md` 及 YAML Frontmatter 受控双向同步与冲突保护。
+  - 实现完整 9 步 `LLMWikiEngine` 知识提炼流水线（强制来源引用、区分源事实与 AI 推断、7 类有据关系识别与矛盾检测）。
+  - 实现 `KnowledgeGraphEngine` 多实体关系图谱、`MemoryManager`（5 大子模块、A/B/C/D 四级可信度与防自动升格红线、合并/回滚/溯源/高敏审批队列）与 `ReviewService`（日报/周报复盘）。
+- **L5 跨 AI 记忆共享（`app/mcp/`、`app/api/`）**：
+  - FastMCP Server 2.0 扩展至 **34 工具**（零破坏性删除工具）；REST API `/api/v1` 新增 25+ 统一 Memory / Knowledge / Graph / Conflicts / Wiki / Vault / Reviews / Approvals / Automation 端点。
+- **L6 桌面端、Notion 双向同步与自动化（`app/desktop/`、`app/notion/`、`app/automation/`）**：
+  - PySide6 桌面端扩展至 14 视图（新增个人记忆中心、交互式矢量图谱画布、Agent/MCP/Vault/复盘/自动化面板与脱敏日志面板）；Notion 同步升级支持受控双向拉取与冲突裁决；默认主备份路径调整至 D 盘（`D:\ProjectMemoryOSBackups`）并支持自定义位置。
+- **交付与验收**：全量 72 项自动化测试通过，完成生产库无损升级、Obsidian Vault 落地与隔离灾难恢复演练，补齐 2.0 全套架构、迁移、API、MCP、部署与灾备文档。
+
+---
+
+## [1.0.0] - 2026-12-16
+
+### 新增与加固（Milestone 8: Hardening & Release）
+- **可观测性与首次运行体验**：新增 `app/core/diagnostics.py`（健康诊断、12 步首次运行就绪清单与二次脱敏 JSON 诊断包导出），并接入 REST API 与桌面端。
+- **日志脱敏安全加固**：增强 `app/core/logging_config.py`，覆盖 `pmos_*`、`Bearer`、PEM 私钥头与 `authorization` 脱敏，消除计数元数据误伤。
+- **CLI 与 Windows 运维脚本**：新增统一命令行入口 `app/cli.py`（`pmos-init/doctor/api/mcp/desktop/search/backup`）、`scripts/doctor.py`、`scripts/install.ps1`、`scripts/start.ps1` 与无黑框桌面启动脚本 `scripts/launch_desktop.vbs`。
+- **加固测试与文档**：新增 `tests/test_integration_security_perf_m8.py`（10 阶段端到端集成、全介质零泄露扫描、500 资产检索基准与新装测试），交付 `SECURITY.md`、`TROUBLESHOOTING.md` 及各外部接入指南。
+
+---
+
+## [0.7.0-m7] - 2026-12-16
+
+### 新增
+- 完成 **Milestone 7（Notion 云端镜像同步 & 3-2-1 加密备份恢复）**：迁移 `005`、`app/notion/*`（6 库幂等增量、敏感拦截、冲突保护、重试队列）、`app/backup/*`（SQLite 在线热备 + CAS 打包 + AES-256-GCM 密钥分离加密 + 3-2-1 副本与防篡改隔离恢复）及专项测试。
+
+---
+
+## [0.6.0-m6] - 2026-12-16
+
+### 新增
+- 完成 **Milestone 6（PySide6 Windows 桌面客户端）**：引入精简版 `PySide6-Essentials`，实现 `DesktopServiceBridge` 零直连 SQL 边界、11 大中文视图、位图/SVG/GIF/安全文本预览及离屏渲染验收。
+
+---
+
+## [0.5.0-m5] - 2026-12-16
+
+### 新增
+- 完成 **Milestone 5（MCP Server、本地 REST API 与持久化后台任务系统）**：迁移 `004`、`BackgroundJobManager`、FastAPI `/api/v1` 回环鉴权接口、FastMCP 19 工具与 4 级权限矩阵，以及 SQLite 跨进程锁重试保护。
+
+---
+
+## [0.4.0-m3-m4] - 2026-12-16
+
+### 新增
+- 完成 **Milestone 3（AI Gateway）** 与 **Milestone 4（Automatic Archiving）**：迁移 `003`、Windows DPAPI 凭据隔离、OpenAI/Gemini 网关、预算硬限与重试队列、双层敏感内容拦截、6 维价值评估、版本级验证、防伪知识库与 7 阶段准入流水线。
+
+---
+
+## [0.2.0-m2] - 2026-12-16
+
+### 新增
+- 完成 **Milestone 2（Discovery 资产发现）**：迁移 `002`、排除规则引擎、受控目录只读扫描与 Watchdog 实时监控、GitHub Level 1–3 只读分析、中文无空格组合词检索增强与视觉资产中文策展引擎。
+
+---
+
+## [0.1.0-m1] - 2026-12-16
+
+### 新增
+- 初始化 `ProjectMemoryOS` 独立仓库与 Python 3.12 隔离虚拟环境，完成 Milestone 1（SQLite WAL 核心底座、防篡改迁移、SHA-256 CAS、不可变版本与 Phase 1 检索引擎）。

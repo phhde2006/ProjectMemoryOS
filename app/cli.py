@@ -9,13 +9,17 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from app.core.config import suggest_default_data_dir
+from app import __version__
+from app.core.config import get_frozen_runtime_root, is_frozen_bundle, suggest_default_data_dir
 from app.core.container import MemoryOSRuntime
 from app.core.models import SearchQuery
 
 
 def resolve_project_root() -> Path:
-    """按优先级解析 Project Memory OS 项目根目录。"""
+    """按优先级解析 Project Memory OS 项目根目录（兼容源码模式、安装版与便携版）。"""
+    if is_frozen_bundle():
+        return get_frozen_runtime_root()
+
     env_root = os.environ.get("PMOS_PROJECT_ROOT", "").strip()
     if env_root:
         candidate = Path(env_root).expanduser().resolve()
@@ -230,39 +234,64 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
 def desktop_main(argv: Sequence[str] | None = None) -> int:
     """`pmos-desktop`：启动 PySide6 Windows 桌面客户端。"""
     import ctypes
-
-    from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication
-
-    from app.desktop.main_window import ProjectMemoryMainWindow
-    from app.desktop.service_bridge import DesktopServiceBridge
-
-    if sys.platform == "win32":
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ProjectMemoryOS.Desktop.1.0")
-        except Exception:  # noqa: BLE001
-            pass
-
-    qt_args = [sys.argv[0], *(list(argv) if argv is not None else sys.argv[1:])]
-    app = QApplication(qt_args)
-    app.setApplicationName("Project Memory OS")
+    import traceback
+    from datetime import datetime, timezone
 
     root = resolve_project_root()
-    icon_path = root / "app" / "desktop" / "resources" / "pmos.ico"
-    app_icon = QIcon(str(icon_path)) if icon_path.is_file() else None
-    if app_icon is not None:
-        app.setWindowIcon(app_icon)
-
-    runtime = MemoryOSRuntime.from_root(root, start_jobs=True)
     try:
-        bridge = DesktopServiceBridge(runtime)
-        window = ProjectMemoryMainWindow(bridge, enable_auto_refresh=True)
+        from PySide6.QtGui import QIcon
+        from PySide6.QtWidgets import QApplication
+
+        from app.desktop.icons import RESOURCES_DIR
+        from app.desktop.main_window import ProjectMemoryMainWindow
+        from app.desktop.service_bridge import DesktopServiceBridge
+
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ProjectMemoryOS.Desktop.2.1")
+            except Exception:  # noqa: BLE001
+                pass
+
+        qt_args = [sys.argv[0], *(list(argv) if argv is not None else sys.argv[1:])]
+        app = QApplication(qt_args)
+        app.setApplicationName("Project Memory OS")
+
+        icon_path = RESOURCES_DIR / "pmos.ico"
+        if not icon_path.is_file():
+            icon_path = root / "app" / "desktop" / "resources" / "pmos.ico"
+        app_icon = QIcon(str(icon_path)) if icon_path.is_file() else None
         if app_icon is not None:
-            window.setWindowIcon(app_icon)
-        window.show()
-        return int(app.exec())
-    finally:
-        runtime.close()
+            app.setWindowIcon(app_icon)
+
+        runtime = MemoryOSRuntime.from_root(root, start_jobs=True)
+        try:
+            bridge = DesktopServiceBridge(runtime)
+            window = ProjectMemoryMainWindow(bridge, enable_auto_refresh=True)
+            if app_icon is not None:
+                window.setWindowIcon(app_icon)
+            window.show()
+            return int(app.exec())
+        finally:
+            runtime.close()
+    except Exception as exc:  # noqa: BLE001
+        log_dir = root / "logs"
+        log_file = log_dir / "desktop_launch_error.log"
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).isoformat()
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n[{stamp}] 桌面端启动异常:\n{traceback.format_exc()}\n")
+        except Exception:  # noqa: BLE001
+            pass
+        msg = f"Project Memory OS 桌面端启动失败：\n{exc}\n\n详细堆栈已记录至：\n{log_file}"
+        if sys.platform == "win32" and is_frozen_bundle():
+            try:
+                ctypes.windll.user32.MessageBoxW(0, msg, "Project Memory OS 启动失败", 0x10)
+            except Exception:  # noqa: BLE001
+                pass
+        if sys.stderr is not None:
+            sys.stderr.write(msg + "\n")
+        return 1
 
 
 def search_main(argv: Sequence[str] | None = None) -> int:
@@ -382,3 +411,40 @@ def backup_main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
     return 0
+
+
+def unified_main(argv: Sequence[str] | None = None) -> int:
+    """`pmos` 统一多命令分发入口（供独立打包二进制 `pmos.exe` 使用）。"""
+    _ensure_utf8_stdout()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    commands = {
+        "desktop": desktop_main,
+        "init": init_main,
+        "doctor": doctor_main,
+        "api": api_main,
+        "mcp": mcp_main,
+        "search": search_main,
+        "backup": backup_main,
+    }
+    if not raw or raw[0] in {"-h", "--help"}:
+        print(f"Project Memory OS CLI v{__version__}")
+        print("用法：pmos <command> [args...]")
+        print("可用命令：")
+        print("  desktop   启动 PySide6 原生中文桌面端")
+        print("  init      初始化数据目录与 SQLite 数据库迁移")
+        print("  doctor    运行系统健康检查与脱敏诊断导出")
+        print("  api       启动本机受控 REST API（127.0.0.1:8765）")
+        print("  mcp       启动 FastMCP Server（39 工具，默认 stdio）")
+        print("  search    中文/英文快速检索本地记忆与资产")
+        print("  backup    创建/核验/恢复 AES-256-GCM 加密备份与导出离线密钥")
+        print("  --version 显示当前版本号")
+        return 0
+    if raw[0] in {"-V", "--version", "version"}:
+        print(__version__)
+        return 0
+    cmd = raw[0].lower()
+    handler = commands.get(cmd)
+    if handler is None:
+        print(f"未知命令：{raw[0]}。请运行 `pmos --help` 查看可用命令。", file=sys.stderr)
+        return 2
+    return int(handler(raw[1:]))

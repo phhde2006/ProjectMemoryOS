@@ -591,7 +591,7 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
     rc1 = init_main([])
     assert rc1 == 0
     out1 = json.loads(capsys.readouterr().out)
-    assert out1["version"] == "2.0.0"
+    assert out1["version"] == "2.1.0"
     assert [m["version"] for m in out1["applied_migrations"]] == ["001", "002", "003", "004", "005", "006", "007"]
     assert out1["pragmas"]["journal_mode"].lower() == "wal"
     assert int(out1["pragmas"]["foreign_keys"]) == 1
@@ -611,4 +611,4 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
     assert len(doc["first_run_checklist"]) == 12
     assert diag_out.is_file()
     exported_payload = json.loads(diag_out.read_text(encoding="utf-8"))
-    assert exported_payload["health_report"]["version"] == "2.0.0"
+    assert exported_payload["health_report"]["version"] == "2.1.0"

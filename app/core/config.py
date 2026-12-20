@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import string
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -147,7 +149,7 @@ class SettingsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     app_name: str = "Project Memory OS"
-    version: str = "2.0.0"
+    version: str = "2.1.0"
     environment: str = "development"
     paths: PathsConfig = Field(default_factory=PathsConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -291,7 +293,13 @@ class AppConfig(BaseModel):
 
     @property
     def migrations_dir(self) -> Path:
-        return self._resolve_path(self.settings.paths.migrations_dir)
+        candidate = self._resolve_path(self.settings.paths.migrations_dir)
+        if candidate.is_dir():
+            return candidate
+        bundled = (get_bundle_root() / "migrations").resolve()
+        if bundled.is_dir():
+            return bundled
+        return candidate
 
     @property
     def database_dir(self) -> Path:
@@ -404,11 +412,62 @@ def suggest_default_backups_dir(
     return (project_root / "backups").resolve()
 
 
+PORTABLE_MARKER_FILENAME = "PORTABLE_MODE"
+
+
+def is_frozen_bundle() -> bool:
+    """判断当前是否运行在 PyInstaller 等冻结打包二进制中。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_bundle_root() -> Path:
+    """返回只读程序资源根目录（冻结模式指向 _MEIPASS/程序目录，源码模式指向项目根目录）。"""
+    if is_frozen_bundle():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def get_frozen_runtime_root(env: dict[str, str] | None = None) -> Path:
+    """解析冻结二进制模式下的可写运行根目录（优先 PMOS_PROJECT_ROOT -> 便携模式 -> %LOCALAPPDATA%）。"""
+    environ = os.environ if env is None else env
+    env_root = (environ.get("PMOS_PROJECT_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / PORTABLE_MARKER_FILENAME).is_file():
+        return exe_dir
+
+    if os.name == "nt":
+        local_app_data = (environ.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        return (base / "ProjectMemoryOS").resolve()
+
+    return (Path.home() / ".local" / "share" / "ProjectMemoryOS").resolve()
+
+
+def seed_default_configs_if_missing(target_config_dir: Path, bundle_root: Path | None = None) -> None:
+    """冻结版首次启动时，将只读默认 YAML 配置模板复制到可写配置目录（绝不覆盖已有配置）。"""
+    source_dir = ((bundle_root or get_bundle_root()) / "config").resolve()
+    if not source_dir.is_dir():
+        return
+    target_config_dir.mkdir(parents=True, exist_ok=True)
+    for yaml_file in sorted(source_dir.glob("*.yaml")):
+        dest = target_config_dir / yaml_file.name
+        if not dest.exists():
+            shutil.copy2(yaml_file, dest)
+
+
 class ConfigManager:
     """负责加载、校验并解析 Project Memory OS 配置。"""
 
     @staticmethod
     def default_project_root() -> Path:
+        if is_frozen_bundle():
+            return get_frozen_runtime_root()
         return Path(__file__).resolve().parents[2]
 
     @classmethod
@@ -418,12 +477,13 @@ class ConfigManager:
         config_dir: Path | str | None = None,
         env: dict[str, str] | None = None,
     ) -> AppConfig:
-        root = (
-            Path(project_root).expanduser().resolve()
-            if project_root is not None
-            else cls.default_project_root()
-        )
         environ = dict(os.environ) if env is None else dict(env)
+        if project_root is not None:
+            root = Path(project_root).expanduser().resolve()
+        elif is_frozen_bundle():
+            root = get_frozen_runtime_root(environ)
+        else:
+            root = cls.default_project_root()
 
         if config_dir is not None:
             resolved_config_dir = Path(config_dir).expanduser().resolve()
@@ -431,6 +491,9 @@ class ConfigManager:
             resolved_config_dir = Path(environ["PMOS_CONFIG_DIR"]).expanduser().resolve()
         else:
             resolved_config_dir = (root / "config").resolve()
+
+        if is_frozen_bundle() and not (resolved_config_dir / "settings.yaml").is_file():
+            seed_default_configs_if_missing(resolved_config_dir)
 
         settings_data = _read_yaml_file(resolved_config_dir / "settings.yaml", required=False)
         sources_data = _read_yaml_file(resolved_config_dir / "sources.yaml", required=False)
