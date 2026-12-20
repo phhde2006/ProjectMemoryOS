@@ -42,7 +42,7 @@ from app.security.screening import SensitiveContentScreener
 from app.storage.database import DatabaseManager
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}")
-_AUTOMATED_ACTOR_PREFIXES = ("ai", "llm", "auto", "mcp:", "job_", "wiki")
+_AUTOMATED_ACTOR_PREFIXES = ("ai", "llm", "auto", "mcp:", "job_", "wiki", "api_", "obsidian", "agent")
 
 
 def _utc_iso() -> str:
@@ -212,7 +212,6 @@ class MemoryManager:
         if (
             ver == MemoryVerificationStatus.USER_STATED
             and _is_automated_actor(actor)
-            and not explicit_user_confirmation
         ):
             raise PermissionDeniedError(
                 "外部 Agent 或自动化流程未经用户显式确认，不可直接写入 user_stated (A 级) 记忆；"
@@ -550,7 +549,7 @@ class MemoryManager:
 
         # 红线 1：AI 推断绝不能自动升级为用户明确事实 (user_stated)
         if (
-            existing.verification_status == MemoryVerificationStatus.AI_INFERRED
+            existing.verification_status != MemoryVerificationStatus.USER_STATED
             and new_ver == MemoryVerificationStatus.USER_STATED
             and (not explicit_user_confirmation or _is_automated_actor(actor))
         ):
@@ -560,7 +559,10 @@ class MemoryManager:
 
         # 红线 2：高风险保护 — 自动化/外部 Agent 修改 user_stated 核心记忆需用户显式授权
         is_substantive_edit = (
-            (content is not None and content.strip() != existing.content)
+            (title is not None and title.strip() != existing.title)
+            or new_ver != existing.verification_status
+            or any(value is not None for value in (confidence, related_memory_ids, tags, source_id))
+            or (content is not None and content.strip() != existing.content)
             or (new_exp != existing.expiration_status)
             or (new_cat != existing.category)
         )
@@ -569,9 +571,13 @@ class MemoryManager:
             and existing.verification_status == MemoryVerificationStatus.USER_STATED
             and is_substantive_edit
             and _is_automated_actor(actor)
-            and not explicit_user_confirmation
         ):
             if queue_approval_if_protected:
+                self._check_sensitive_for_approval(title, content, change_reason)
+                if new_ver != existing.verification_status or any(
+                    value is not None for value in (related_memory_ids, tags, source_id)
+                ):
+                    raise PermissionDeniedError("此项更改需本人在桌面端操作")
                 approval = self.create_pending_approval(
                     action_type="memory_update_user_stated",
                     target_type="personal_memory",
@@ -688,6 +694,10 @@ class MemoryManager:
         elif new_exp in (MemoryExpirationStatus.REVOKED, MemoryExpirationStatus.EXPIRED):
             impact = self.check_correction_impact(memory_id, existing.content, existing.content)
         return MemoryUpdateResult(memory=updated_rec, revision_number=next_rev, impact=impact)
+
+    def _check_sensitive_for_approval(self, *fields: str | None) -> None:
+        if self._screener.screen_text("\n".join(s for s in fields if s)).is_blocked:
+            raise SecurityPolicyError("请求中包含敏感内容")
 
     def confirm_memory(
         self,
@@ -933,6 +943,15 @@ class MemoryManager:
         pjson = json.dumps(payload or {}, ensure_ascii=False, default=str)
 
         def _insert(conn: sqlite3.Connection) -> PendingApprovalRecord:
+            prior = conn.execute(
+                """SELECT p.* FROM pending_approvals p JOIN personal_memories m
+                   ON m.memory_id=p.target_id AND m.current_revision=p.base_rev
+                   WHERE p.target_id=? AND p.action_type=? AND p.status='pending'
+                   AND p.payload_json=? AND p.requested_by=?""",
+                (target_id, action_type, pjson, requested_by),
+            ).fetchone()
+            if prior:
+                return self._row_to_approval(prior)
             conn.execute(
                 """
                 INSERT INTO pending_approvals (
@@ -996,6 +1015,9 @@ class MemoryManager:
         note: str = "",
         actor: str = "user",
     ) -> PendingApprovalRecord:
+        return self._db.atomic(lambda _: self._decide(approval_id, decision, note, actor))
+
+    def _decide(self, approval_id: str, decision: str, note: str, actor: str) -> PendingApprovalRecord:
         cleaned_dec = decision.strip().lower()
         if cleaned_dec not in {"approved", "rejected"}:
             raise ValidationError("审批决定必须为 approved 或 rejected")
@@ -1009,7 +1031,11 @@ class MemoryManager:
         if rec.status != "pending":
             raise ValidationError(f"该审批已处理 ({rec.status})，不可重复操作")
 
-        if cleaned_dec == "approved" and rec.action_type == "memory_update_user_stated":
+        if cleaned_dec == "approved":
+            current = self.get_memory(rec.target_id)
+            if (rec.action_type != "memory_update_user_stated" or not current
+                    or row["base_rev"] != current.current_revision or rec.payload.get("memory_id") != rec.target_id):
+                raise PermissionDeniedError("依据已变化，请重新申请")
             p = rec.payload
             self.update_memory(
                 str(p["memory_id"]),

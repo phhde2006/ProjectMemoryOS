@@ -150,6 +150,12 @@ def test_unified_memory_rest_api_v2_endpoints(runtime: MemoryOSRuntime) -> None:
             "actor": "user",
         },
     )
+    # 外部请求即使伪造用户标记也没有本机确认能力。
+    assert r_create.status_code == 403
+    r_create = client.post("/api/v1/memories", headers=headers, json={
+        "title": "科研写作规范", "content": "学术论文图表优先遵循 Nature 排版与清晰配色规范。",
+        "category": "preferences", "verification_status": "unconfirmed",
+    })
     assert r_create.status_code == 201
     mid = r_create.json()["memory_id"]
 

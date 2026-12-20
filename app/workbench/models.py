@@ -1,0 +1,894 @@
+"""工作面 HTTP 契约，字段收紧参见 FRONTEND_CREATIVE_DESIGN_SPEC §7。"""
+
+from datetime import date
+from app.api.schemas import HealthResponse as HealthResponse, SyncStatusResponse as SyncStatusResponse
+from typing import Annotated, Generic, Literal, TypeVar
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from app.core.models import AssetType, ProjectStatus, ValidationStatus
+from app.core.job_manager import JobStatus, JobType
+from app.memory.models import MemoryCategory, MemoryExpirationStatus, MemoryVerificationStatus
+from app.memory.people_manager import RelationshipType
+from app.classification.validation_manager import ValidationEvidenceType, ValidationOutcome
+from app.classification.knowledge_manager import KnowledgeRelationType
+from app.mcp.permissions import MCPPermissionLevel
+
+
+class Empty(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Data(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_strip_whitespace=True)
+
+
+class Patch(Data):
+    @model_validator(mode="after")
+    def verify_delta(self):
+        fields = self.model_fields_set - {"reason"}
+        if not fields or any(getattr(self, k) is None for k in fields):
+            raise ValueError("请提供至少一项有效改动，不能传 null")
+        return self
+
+
+Id = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,96}$")]
+Name = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+Note = Annotated[str, StringConstraints(min_length=1, max_length=1000)]
+Unit = Annotated[float, Field(ge=0, le=1)]
+Count = Annotated[int, Field(ge=0)]
+Rev = Annotated[int, Field(ge=1)]
+Time = AwareDatetime
+Kind = Literal["project", "asset", "memory", "knowledge", "person", "source"]
+Provider = Literal["openai", "gemini"]
+Mirror = Literal["pending", "synced", "conflict", "failed", "off"]
+T = TypeVar("T")
+
+
+class Page(Data, Generic[T]):
+    items: list[T]
+    total: Count
+    next_cursor: str | None
+    as_of: Time
+
+
+class Item(Data):
+    id: Id
+    rev: Rev
+
+
+class Fault(Data):
+    code: Id
+    message: str
+    request_id: Id
+    retryable: bool
+    field: str | None = None
+    current_rev: Rev | None = None
+
+
+class Receipt(Data):
+    request_id: Id
+    state: Literal["pending", "committed", "rejected", "unknown"]
+    target_id: Id | None = None
+    result_rev: Rev | None = None
+    job_ids: list[Id] = []
+    code: Id | None = None
+
+
+class Change(Data):
+    target_id: Id
+    rev: Rev
+    mirror: Mirror
+    affected_ids: list[Id] = []
+
+
+class Ticket(Data):
+    job_id: Id
+    job_type: JobType
+    status: JobStatus
+
+
+class Revision(Data):
+    number: Rev
+    at: Time
+    author: str
+    reason: str
+    operation: str
+
+
+class Excerpt(Data):
+    source_id: Id | None
+    label: str
+    locator: str
+    quote: str | None
+    state: Literal["available", "missing", "redacted"]
+
+
+class Hello(Data):
+    protocol: Literal[1]
+    build: Name
+
+
+class Session(Data):
+    protocol: Literal[1]
+    expires_at: Time
+    app_version: str
+    capabilities: list[Id]
+    event_watermark: Count
+    worker_ready: bool
+
+
+class Closed(Data):
+    closed: Literal[True]
+
+
+class Hit(Data):
+    kind: Kind
+    id: Id
+    label: str
+    hint: str
+    version_id: Id | None = None
+
+
+class Mark(Data):
+    id: Id
+    kind: Literal["project", "memory", "asset_group", "people_group"]
+    label: str
+    n: Rev
+    weight: Unit
+    slot: Count
+    filter_keys: list[Id] = []
+
+
+class Orrery(Data):
+    as_of: Time
+    watermark: Count
+    identity: Hit | None
+    goal: Hit | None
+    marks: list[Mark] = Field(max_length=36)
+    recent: Hit | None
+    approvals: Count
+    conflicts: Count
+    inbox: Count | None
+
+
+class Find(Data):
+    text: Annotated[str, StringConstraints(min_length=1, max_length=120)]
+    kinds: list[Kind] = []
+    limit: int = Field(7, ge=1, le=20)
+
+
+class ProjectIn(Data):
+    name: Name
+    description: str = ""
+    project_type: Name = "general"
+    tech_stack: list[Name] = []
+    status: ProjectStatus = ProjectStatus.ACTIVE
+
+
+class ProjectPatch(Patch):
+    name: Name | None = None
+    description: str | None = None
+    status: ProjectStatus | None = None
+    tech_stack: list[Name] | None = None
+    project_type: Name | None = None
+    goals: str | None = None
+    plan_summary: str | None = None
+    progress_summary: str | None = None
+    technical_notes: str | None = None
+    retrospective: str | None = None
+
+
+class Book(ProjectIn, Item):
+    goals: str
+    plan_summary: str
+    progress_summary: str
+    technical_notes: str
+    retrospective: str
+    updated_at: Time
+    related: list[Hit]
+    mirror: Mirror
+
+
+class MemoryIn(Data):
+    title: str = Field("", max_length=200)
+    content: str = Field(min_length=1, max_length=8000)
+    category: MemoryCategory
+    source_id: Id | None = None
+    verification_status: Literal["unconfirmed", "source_backed"] = "unconfirmed"
+    confidence: Unit = 0.7
+    related_memory_ids: list[Id] = []
+    tags: list[Name] = []
+    expires_at: Time | None = None
+
+    @model_validator(mode="after")
+    def check_source(self):
+        if self.verification_status == "source_backed" and not self.source_id:
+            raise ValueError("有材料支持的记忆必须关联来源")
+        return self
+
+
+class MemoryPatch(Patch):
+    title: str | None = Field(None, max_length=200)
+    content: str | None = Field(None, min_length=1, max_length=8000)
+    category: MemoryCategory | None = None
+    tags: list[Name] | None = None
+    related_memory_ids: list[Id] | None = None
+    reason: Note
+
+
+class MemoryCard(Item):
+    title: str
+    category: MemoryCategory
+    verification_status: MemoryVerificationStatus
+    verification_grade: Literal["A", "B", "C", "D"]
+    expiration_status: MemoryExpirationStatus
+    confidence: Unit
+    updated_at: Time
+
+
+class MemoryFile(MemoryCard):
+    content: str
+    source: Excerpt
+    tags: list[str]
+    expires_at: Time | None
+    related: list[Hit]
+    revisions: list[Revision]
+    impacted: list[Hit]
+
+
+class Confirm(Data):
+    intent: Literal["confirm_this_memory"]
+    reason: Note
+
+
+class Retire(Data):
+    mode: Literal["archived", "expired", "revoked"]
+    reason: Note
+
+
+class Rollback(Data):
+    target_revision: Rev
+    reason: Note
+
+
+class Compare(Data):
+    id: Id
+    rev: Rev
+
+
+class Merge(Data):
+    primary_id: Id
+    duplicates: list[Compare] = Field(min_length=1, max_length=10)
+    reason: Note
+
+
+class Applied(Change):
+    grade: Literal["A", "B", "C", "D"]
+    operation: str
+
+
+class Waiting(Data):
+    approval_id: Id
+    target_id: Id
+    status: Literal["pending"]
+    base_rev: Rev
+
+
+class ReviewItem(Item):
+    target_id: Id
+    base_rev: Rev | None
+    status: Literal["pending", "approved", "rejected"]
+    action_type: str
+    summary: str
+    requested_by: str
+    created_at: Time
+    can_approve: bool
+
+
+class Diff(Data):
+    field: str
+    before: str
+    after: str
+
+
+class ReviewDetail(ReviewItem):
+    changes: list[Diff]
+    source: Excerpt
+
+
+class Decision(Data):
+    decision: Literal["approved", "rejected"]
+    note: str = Field("", max_length=1000)
+
+
+class Decided(Data):
+    approval: ReviewItem
+    applied: Applied | None
+
+
+class Snapshot(Data):
+    revision: Revision
+    title: str
+    content: str
+    source: Excerpt
+    grade: Literal["A", "B", "C", "D"] | None
+
+
+Facet = Literal["image", "svg", "slides", "model", "skill", "other"]
+PreviewKind = Literal["raster", "excerpt", "none"]
+
+
+class Tile(Item):
+    name: str
+    asset_type: AssetType
+    facet: Facet
+    project_id: Id | None
+    version_id: Id
+    version_number: Rev
+    validation_status: ValidationStatus
+    preview: PreviewKind
+    updated_at: Time
+
+
+class Specimen(Tile):
+    description: str
+    tags: list[str]
+    usage_instructions: str
+    related: list[Hit]
+
+
+class AssetPatch(Patch):
+    name: Name | None = None
+    description: str | None = None
+    usage_instructions: str | None = None
+    add_tags: list[Name] | None = None
+
+
+class Edition(Data):
+    id: Id
+    version_number: Rev
+    file_size: Count
+    created_at: Time
+    change_description: str
+    validation_status: ValidationStatus
+    evidence_count: Count
+    archived_copy: bool
+    preview: PreviewKind
+    views: Count
+
+
+class ProofIn(Data):
+    asset_version_id: Id
+    validation_type: ValidationEvidenceType
+    result: ValidationOutcome
+    details: Note
+    environment: str = Field("", max_length=200)
+
+
+class Proof(ProofIn):
+    id: Id
+    created_at: Time
+
+
+class Proven(Data):
+    record: Proof
+    asset_id: Id
+    computed_status: ValidationStatus
+    rev: Rev
+
+
+class Reference(Data):
+    asset_id: Id
+    version_id: Id
+    version_number: Rev
+    text: str
+
+
+class PreviewText(Data):
+    version_id: Id
+    text: str
+    truncated: bool
+
+
+class Preparing(Data):
+    state: Literal["rendering"]
+    retry_ms: int = Field(ge=250, le=5000)
+
+
+Closeness = Annotated[int, Field(ge=1, le=5)]
+
+
+class ProfileFields(Data):
+    name: Name
+    nickname: str = ""
+    organization: str = ""
+    role: str = ""
+    relationship: str = ""
+    relationship_type: RelationshipType = RelationshipType.OTHER
+    closeness: Closeness = 3
+    how_met: str = ""
+    first_met_date: str = ""
+    last_contact_date: str = ""
+    birthday: str = ""
+    contact_info: str = ""
+    likes: str = ""
+    dislikes: str = ""
+    traits: str = ""
+    work_preferences: str = ""
+    communication_style: str = ""
+    notes: str = ""
+    tags: list[Name] = []
+    related_project_ids: list[Id] = []
+    related_memory_ids: list[Id] = []
+
+
+from pydantic import create_model
+
+
+def partial_model(source: type[Data]) -> type[Data]:
+    return create_model(
+        source.__name__ + "Patch",
+        __base__=Patch,
+        **{
+            n: (Annotated[f.annotation | None, *f.metadata] if f.metadata else f.annotation | None, None)
+            for n, f in source.model_fields.items()
+        },
+    )
+
+
+ProfileFieldsPatch = partial_model(ProfileFields)
+
+
+class Person(Item):
+    display_name: str
+    role: str
+    organization: str
+    relationship_type: RelationshipType
+    closeness: Closeness
+    last_contact_date: str
+    status: Literal["active", "archived"]
+    updated_at: Time
+
+
+class Back(Person):
+    profile: ProfileFields
+    contact_hidden: bool
+    mirror: Mirror
+
+
+class Contact(Data):
+    contact_info: str
+    hide_after_seconds: Literal[30]
+
+
+class Archive(Data):
+    archived: bool
+
+
+class InteractionIn(Data):
+    interaction_date: date
+    summary: str = Field(min_length=1, max_length=2000)
+    channel: Name = "线下见面"
+    follow_up: str = Field("", max_length=1000)
+    mood: str = Field("", max_length=80)
+
+
+InteractionInPatch = partial_model(InteractionIn)
+
+
+class Interaction(InteractionIn, Item):
+    person_id: Id
+    created_at: Time
+    archived: bool
+
+
+class TimelineChange(Data):
+    interaction: Interaction
+    person_rev: Rev
+    last_contact_date: str
+    mirror: Mirror
+
+
+class Writing(Data):
+    title: Name
+    content: str = Field(min_length=1, max_length=30000)
+    source_citations: list[Note] = Field(min_length=1, max_length=32)
+    knowledge_type: Name = "concept"
+    core_concepts: list[Name] = []
+    applicable_conditions: str = ""
+    limitations: str = ""
+
+
+class NewWriting(Writing):
+    source_project_id: Id | None = None
+    source_asset_ids: list[Id] = []
+
+
+class EditWriting(partial_model(Writing)):
+    reason: Note
+
+
+class LinkIn(Data):
+    source_knowledge_id: Id
+    target_knowledge_id: Id
+    relation_type: KnowledgeRelationType
+    evidence: str = Field(min_length=4, max_length=1000)
+    confidence: Unit = 0.75
+
+    @model_validator(mode="after")
+    def reject_self_link(self):
+        if self.source_knowledge_id == self.target_knowledge_id:
+            raise ValueError("不能把同一条知识连到自身")
+        return self
+
+
+class Edge(Data):
+    id: Id
+    source_id: Id
+    target_id: Id
+    relation_type: KnowledgeRelationType
+    evidence: str = Field(min_length=4)
+    confidence: Unit
+    origin: Literal["record", "projection"]
+    source: Excerpt | None
+
+
+class Node(Hit):
+    entity_id: Id
+    degree: Count
+    conflict_ids: list[Id]
+
+
+class Network(Data):
+    nodes: list[Node]
+    edges: list[Edge]
+    truncated: bool
+    missing_evidence_count: Count
+    watermark: Count
+
+
+class Clash(Item):
+    a: Hit
+    b: Hit
+    a_rev: Rev
+    b_rev: Rev
+    summary: str
+    evidence: str
+    severity: Literal["low", "medium", "high"]
+    status: Literal["open", "resolved", "dismissed"]
+    resolution_note: str
+
+
+class Resolve(Data):
+    status: Literal["resolved", "dismissed"]
+    resolution_note: Note
+    a_rev: Rev
+    b_rev: Rev
+
+
+class Article(Writing, Item):
+    source_citations: list[Note] = Field(default_factory=list)
+    source_project_id: Id | None
+    facts: list[str]
+    inferred_notes: list[str]
+    extraction_mode: str
+    validation_status: ValidationStatus
+    sources: list[Excerpt]
+    revisions: list[Revision]
+    conflict_ids: list[Id]
+    relations: list[Edge]
+    mirror: Mirror
+
+
+class Material(Item):
+    title: str
+    source_type: str
+    state: Literal["inbox", "processing", "processed", "failed", "archived"]
+    updated_at: Time
+
+
+class WikiIn(Data):
+    inbox_id: Id | None = None
+    title: Name | None = None
+    text: str | None = Field(None, min_length=1, max_length=30000)
+    project_id: Id | None = None
+    use_ai: bool = False
+    preferred_provider: Provider | None = None
+    extract_memories: bool = False
+
+    @model_validator(mode="after")
+    def check_source(self):
+        if (self.inbox_id is None) == (self.text is None):
+            raise ValueError("请选择一份收件或输入一段文字")
+        if self.inbox_id and self.title is not None:
+            raise ValueError("收件标题从材料读取")
+        if not self.use_ai and (self.preferred_provider is not None or self.extract_memories):
+            raise ValueError("本地规则模式不调用模型")
+        return self
+
+
+class Stage(Data):
+    step: int = Field(ge=1, le=9)
+    state: Literal["waiting", "running", "done", "skipped", "blocked", "failed", "warning"]
+    at: Time | None
+    code: Id | None = None
+
+
+class WikiRun(Data):
+    job_id: Id
+    status: JobStatus
+    stages: list[Stage] = Field(min_length=9, max_length=9)
+    extraction_mode: Literal["ai_openai", "ai_gemini", "deterministic_offline"] | None
+    source_id: Id | None
+    knowledge_id: Id | None
+    conflict_ids: list[Id]
+    candidate_memory_ids: list[Id]
+    relation_count: Count
+    deduplicated_source: bool
+
+
+class Period(Data):
+    target_date: date | None = None
+    end_date: date | None = None
+    days: int = Field(7, ge=1, le=90)
+    save_to_vault: bool = True
+
+
+class Report(Data):
+    id: Id
+    review_type: Literal["daily", "weekly"]
+    period_start: date
+    period_end: date
+    title: str
+    summary: str
+    mirror: Mirror
+
+
+RuleId = Literal["rule-vault-sync", "rule-notion-sync", "rule-encrypted-backup"]
+
+
+class Schedule(Patch):
+    enabled: bool | None = None
+    interval_minutes: int | None = Field(None, ge=5, le=10080)
+
+
+class Lane(Data):
+    rule_id: RuleId
+    rev: Rev
+    enabled: bool
+    interval_minutes: int = Field(ge=5, le=10080)
+    last_run_at: Time | None
+    next_due_at: Time | None
+    is_due: bool
+    last_status: Literal[
+        "never_run", "queued", "ok", "warn_conflict", "error", "skipped_no_token", "unknown"
+    ]
+    last_success_at: Time | None
+    credential_ready: bool
+    active_job_id: Id | None
+    issue_code: Id | None
+    conflict_count: Count
+
+
+class Suite(Data):
+    automation_enabled: bool
+    any_enabled: bool
+    items: list[Lane] = Field(min_length=3, max_length=3)
+
+
+class RunSuite(Data):
+    include_obsidian: bool
+    include_notion: bool
+    include_backup: bool
+
+    @model_validator(mode="after")
+    def require_lane(self):
+        if not (self.include_obsidian or self.include_notion or self.include_backup):
+            raise ValueError("至少选择一项")
+        return self
+
+
+class RunLane(Data):
+    rule_id: RuleId
+    status: Literal["queued", "already_running", "skipped_no_token", "error"]
+    job_id: Id | None
+    code: Id | None
+
+
+class RunReply(Data):
+    items: list[RunLane]
+    partial: bool
+
+
+class VaultView(Data):
+    initialized: bool
+    notes: Count
+    inbox: Count
+    conflicts: Count
+    as_of: Time
+
+
+class MirrorClash(Item):
+    provider: Literal["vault", "notion"]
+    entity_type: str
+    entity_id: Id
+    label: str
+    changes: list[Diff]
+    can_accept_remote: bool
+    can_keep_local: bool
+
+
+class ChooseSide(Data):
+    resolution: Literal["keep_local", "accept_remote"]
+
+
+class Backup(Data):
+    id: Id
+    created_at: Time
+    verified_at: Time | None
+    location_label: str
+    encrypted: bool
+    verification_status: str
+    status: str
+    total_size_bytes: Count
+    secondary_verified: bool | None
+    offsite_verified: bool | None
+
+
+class Job(Item):
+    job_type: JobType
+    status: JobStatus
+    progress: Unit
+    message: str
+    cancel_requested: bool
+    retry_count: Count
+    next_retry_at: Time | None
+    updated_at: Time
+    outcome: Literal["ok", "warning", "blocked", "error"] | None
+    issue_code: Id | None
+    related_id: Id | None
+    can_retry: bool
+
+
+class Tool(Data):
+    name: Id
+    min_permission: MCPPermissionLevel
+
+
+class Agent(Data):
+    id: Id
+    client: str
+    project_id: Id | None
+    started_at: Time
+    ended_at: Time | None
+
+
+class Activity(Data):
+    id: Id
+    at: Time
+    client: str
+    tool: Id
+    required: MCPPermissionLevel
+    granted: MCPPermissionLevel
+    action: Literal["read", "write", "run"]
+    decision: Literal["allowed", "blocked", "pending", "failed"]
+    reason_code: Id | None
+    duration_ms: Count
+    target: Hit | None
+
+
+class Event(Data):
+    seq: Count
+    topic: Literal[
+        "job",
+        "sync",
+        "approval",
+        "memory",
+        "project",
+        "asset",
+        "person",
+        "wiki",
+        "knowledge",
+        "conflict",
+        "activity",
+        "system",
+        "reset",
+    ]
+    entity_id: Id | None
+    rev: Rev | None
+    at: Time
+    step: int | None = Field(None, ge=1, le=9)
+    progress: Unit | None = None
+    request_id: Id | None = None
+
+
+class Source(Data):
+    id: Id
+    label: str
+    source_type: str
+    enabled: bool
+    last_scanned_at: Time | None
+    pending_count: Count
+
+
+class Scan(Data):
+    source_id: Id
+    incremental: bool = True
+
+
+class Rule(Data):
+    rule_id: Id
+    rev: Rev
+    name: str
+    enabled: bool
+    risk_level: Literal["low", "high"]
+    interval_minutes: Rev
+    last_status: str
+
+
+class Toggle(Data):
+    enabled: bool
+
+
+class Budget(Data):
+    daily_limit_usd: float = Field(ge=0)
+    monthly_limit_usd: float = Field(ge=0)
+    per_task_max_tokens: int = Field(ge=256)
+
+
+class Usage(Budget):
+    rev: Rev
+    daily_spend_usd: float
+    monthly_spend_usd: float
+    daily_actual_usd: float
+    daily_estimated_usd: float
+    monthly_actual_usd: float
+    monthly_estimated_usd: float
+    total_calls: Count
+    total_tokens: Count
+    budget_paused: bool
+    timezone: Literal["UTC"]
+    scope: Literal["runtime"]
+
+
+class Model(Data):
+    provider: Provider
+    rev: Rev
+    configured: bool
+    enabled: bool
+    current_model: str
+    available_models: list[str]
+
+
+class Switch(Data):
+    provider: Provider
+    model: Name
+
+
+class System(Data):
+    app_name: str
+    version: str
+    configured: dict[Literal["openai", "gemini", "local_api", "github", "notion"], bool]
+    migrations: list[str]
+    job_worker_running: bool
+    file_monitor_running: bool
+    models: list[Model]
+
+
+class Check(Data):
+    name: str
+    state: Literal["ok", "warning", "failed", "unknown"]
+    message: str
+
+
+class Exported(Data):
+    filename: Name
+    size_bytes: Count
+    exported_at: Time
+
+
+class LogLine(Data):
+    at: Time
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+    component: str
+    message: str
+    request_id: Id | None

@@ -56,6 +56,7 @@ class DatabaseManager:
         self._write_queue: queue.Queue[_WriteTask | None] = queue.Queue()
         self._closed = False
         self._close_lock = threading.Lock()
+        self._scope = threading.local()
         self._ready_event = threading.Event()
         self._init_error: BaseException | None = None
 
@@ -147,8 +148,28 @@ class DatabaseManager:
                     pass
                 conn.close()
 
+    def atomic(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """Compose existing repository commands in one writer transaction.
+
+        Only the writer thread participates. Never perform file/network I/O or
+        online backups inside this scope. Propagate failures to roll back.
+        """
+        if getattr(self._scope, "connection", None) is not None:
+            return fn(self._scope.connection)
+
+        def execute(conn: sqlite3.Connection) -> T:
+            self._scope.connection = conn
+            try:
+                return fn(conn)
+            finally:
+                del self._scope.connection
+        return self.write_transaction(execute)
+
     def write_transaction(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """将写事务提交至串行写队列并等待执行完成。"""
+        current = getattr(self._scope, "connection", None)
+        if current is not None:
+            return fn(current)
         with self._close_lock:
             if self._closed:
                 raise DatabaseError("数据库连接已关闭，无法执行写事务")
@@ -157,8 +178,28 @@ class DatabaseManager:
         return future.result()
 
     @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Use a single WAL snapshot for all reads composing one response."""
+        if getattr(self._scope, "connection", None) is not None or getattr(self._scope, "reader", None) is not None:
+            with self.read_connection() as conn:
+                yield conn
+            return
+        with self.read_connection() as conn:
+            conn.execute("BEGIN")
+            self._scope.reader = conn
+            try:
+                yield conn
+            finally:
+                del self._scope.reader
+                conn.rollback()
+
+    @contextmanager
     def read_connection(self) -> Iterator[sqlite3.Connection]:
         """获取线程隔离的只读 SQLite 连接，支持 WAL 模式并发读。"""
+        current = getattr(self._scope, "connection", None) or getattr(self._scope, "reader", None)
+        if current is not None:
+            yield current
+            return
         if self._closed:
             raise DatabaseError("数据库连接已关闭，无法执行读操作")
         conn = self._open_connection(read_only=True)

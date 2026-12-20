@@ -84,7 +84,7 @@ $PyVersion = & $VenvPython -c "import sys; print(sys.version.split()[0])"
 Write-Host "      虚拟环境 Python 版本：$PyVersion"
 
 # 2. 安装项目依赖与可编辑包（含 pmos-* CLI 入口）
-$InstallSpec = if ($IncludeDev) { ".[dev]" } else { "." }
+$InstallSpec = if ($IncludeDev) { ".[dev,workbench]" } else { ".[workbench]" }
 Write-Host "[2/5] 正在安装 Project Memory OS ($InstallSpec)..." -ForegroundColor Green
 
 if ($null -ne $UvCmd) {

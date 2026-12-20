@@ -718,7 +718,7 @@ class PeopleManager:
         rows = self._db.query_all(
             """
             SELECT * FROM person_interactions
-            WHERE person_id = ?
+                WHERE person_id = ? AND archived_at IS NULL
             ORDER BY interaction_date DESC, created_at DESC
             LIMIT ?
             """,
@@ -733,7 +733,10 @@ class PeopleManager:
         pid = str(row["person_id"])
 
         def _tx(conn: sqlite3.Connection) -> bool:
-            conn.execute("DELETE FROM person_interactions WHERE id = ?", (interaction_id,))
+            conn.execute("UPDATE person_interactions SET archived_at=? WHERE id = ?", (_utc_iso(), interaction_id))
+            conn.execute("""UPDATE people_entities SET last_contact_date=max(manual_last_contact_date,
+                coalesce((SELECT max(interaction_date) FROM person_interactions
+                WHERE person_id=? AND archived_at IS NULL),'')),updated_at=? WHERE id=?""",(pid,_utc_iso(),pid))
             self._audit.record_in_tx(
                 conn,
                 actor=actor,
@@ -759,7 +762,7 @@ class PeopleManager:
         contacted_row = self._db.query_one(
             "SELECT COUNT(*) AS cnt FROM people_entities WHERE status = 'active' AND last_contact_date != ''"
         )
-        inter_row = self._db.query_one("SELECT COUNT(*) AS cnt FROM person_interactions")
+        inter_row = self._db.query_one("SELECT COUNT(*) AS cnt FROM person_interactions WHERE archived_at IS NULL")
         return {
             "total_active": int(active_row["cnt"]) if active_row else 0,
             "total_archived": int(archived_row["cnt"]) if archived_row else 0,

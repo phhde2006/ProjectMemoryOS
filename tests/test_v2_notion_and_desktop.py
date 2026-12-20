@@ -148,6 +148,33 @@ def test_notion_bidirectional_pull_conflict_detection_and_resolution(runtime: Me
     )
     assert resolved["resolution"] == "keep_local"
     assert engine.list_mappings(entity_type=NotionEntityType.PROJECTS, sync_status="conflict") == []
+    # Single-page resolution never touches the other database.
+    assert remote_k_page["last_edited_time"] == "2026-12-16T11:15:00.000Z"
+    assert refreshed_k.current_revision == 2
+
+    from app.workbench.api import Host
+    runtime.notion_sync = engine
+    host = Host(runtime, debug_errors=True)
+    host.call("open_session", body={"protocol": 1, "build": "test"})
+    runtime.projects.update_project(proj.id, description="本机新版本")
+    remote_p_page["properties"]["Description"] = {
+        "rich_text": [{"type": "text", "text": {"content": "已核对的描述"}, "plain_text": "已核对的描述"}]
+    }
+    remote_p_page["last_edited_time"] = "2026-12-16T12:20:00.000Z"
+    assert engine.pull_remote_changes().conflicts_detected == 1
+    # An automatic second pull must retain the pending conflict.
+    assert engine.pull_remote_changes().conflicts_detected == 1
+    comparison = host.call("mirror_conflicts", q={"provider":"notion"})["data"]["items"][0]
+    assert comparison["can_accept_remote"]
+    assert comparison["changes"][0]["before"] == "本机新版本"
+    action = dict(path={"conflict_id":comparison["id"]},rev=comparison["rev"],body={"resolution":"accept_remote"})
+    assert host.call("resolve_mirror",**action)["status"] == 403
+    ticket = host.call("resolve_mirror",approved=True,**action)
+    assert ticket["status"] == 202
+    job = runtime.jobs.run_job_now(ticket["data"]["job_id"])
+    assert job.status == "completed",job.error_message
+    assert runtime.projects.get_project(proj.id).description == "已核对的描述"
+    assert remote_k_page["last_edited_time"] == "2026-12-16T11:15:00.000Z"
 
 
 def test_desktop_v2_new_views_memories_graph_and_agent_mcp(runtime: MemoryOSRuntime) -> None:

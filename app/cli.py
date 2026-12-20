@@ -172,6 +172,8 @@ def api_main(argv: Sequence[str] | None = None) -> int:
             args.host or api_cfg.host,
             allow_non_loopback=api_cfg.allow_non_loopback,
         )
+        if host != "127.0.0.1" or api_cfg.allow_non_loopback or not api_cfg.require_auth:
+            raise ValueError("仅支持已鉴权的 127.0.0.1 服务")
         port = args.port or api_cfg.port
         auth = LocalAPIAuthManager(runtime.credentials)
         if args.init_token and not auth.get_active_token(auto_generate=False):
@@ -181,7 +183,7 @@ def api_main(argv: Sequence[str] | None = None) -> int:
             )
         app = create_app(runtime, auto_generate_token=args.init_token)
         print(f"Project Memory OS Local REST API 启动于 http://{host}:{port}/api/v1/health")
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=False, access_log=False)
     finally:
         runtime.close()
     return 0
@@ -253,6 +255,11 @@ def desktop_main(argv: Sequence[str] | None = None) -> int:
                 pass
 
         qt_args = [sys.argv[0], *(list(argv) if argv is not None else sys.argv[1:])]
+        use_workbench = "--classic" not in qt_args and (RESOURCES_DIR / "workbench.rcc").is_file()
+        qt_args = [arg for arg in qt_args if arg != "--classic"]
+        if use_workbench:
+            from PySide6.QtCore import QCoreApplication, Qt
+            QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
         app = QApplication(qt_args)
         app.setApplicationName("Project Memory OS")
 
@@ -265,11 +272,23 @@ def desktop_main(argv: Sequence[str] | None = None) -> int:
 
         runtime = MemoryOSRuntime.from_root(root, start_jobs=True)
         try:
-            bridge = DesktopServiceBridge(runtime)
-            window = ProjectMemoryMainWindow(bridge, enable_auto_refresh=True)
+            window = None
+            fallback = False
+            if use_workbench:
+                try:
+                    from app.desktop.workbench import WorkbenchWindow
+                    window = WorkbenchWindow(runtime)
+                except Exception as exc:
+                    fallback = True
+                    runtime.logger.warning("工作台加载失败 · %s", type(exc).__name__)
+            if window is None:
+                bridge = DesktopServiceBridge(runtime)
+                window = ProjectMemoryMainWindow(bridge, enable_auto_refresh=True)
+                if fallback:
+                    window.show_visible_error("离线工作台加载失败，请检查 WebEngine 组件。已进入经典界面。")
             if app_icon is not None:
                 window.setWindowIcon(app_icon)
-            window.show()
+            window.showMaximized()
             return int(app.exec())
         finally:
             runtime.close()
@@ -439,6 +458,9 @@ def unified_main(argv: Sequence[str] | None = None) -> int:
         print("  backup    创建/核验/恢复 AES-256-GCM 加密备份与导出离线密钥")
         print("  --version 显示当前版本号")
         return 0
+    if raw[0] == "--render-workbench":
+        from app.workbench.render import main as render
+        return render(raw[1:])
     if raw[0] in {"-V", "--version", "version"}:
         print(__version__)
         return 0

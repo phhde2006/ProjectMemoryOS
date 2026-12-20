@@ -31,7 +31,7 @@ for sql_file in sorted((ROOT / "migrations").glob("*.sql")):
     common_datas.append((str(sql_file), "migrations"))
 
 resources_dir = ROOT / "app" / "desktop" / "resources"
-for res_name in ("pmos.ico", "pmos.svg", "pmos_256.png"):
+for res_name in ("pmos.ico", "pmos.svg", "pmos_256.png", "workbench.rcc"):
     res_file = resources_dir / res_name
     if res_file.is_file():
         common_datas.append((str(res_file), "app/desktop/resources"))
@@ -85,10 +85,6 @@ common_excludes: list[str] = [
     "unittest",
     "test",
     "tests",
-    "PySide6.QtWebEngine",
-    "PySide6.QtWebEngineCore",
-    "PySide6.QtWebEngineWidgets",
-    "PySide6.QtWebChannel",
     "PySide6.Qt3DCore",
     "PySide6.Qt3DRender",
     "PySide6.QtMultimedia",

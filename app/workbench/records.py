@@ -1,0 +1,427 @@
+"""Personal records. All mutations run under DatabaseManager.atomic."""
+
+from datetime import datetime, date
+import json
+from app.memory.models import VERIFICATION_GRADE_MAP
+from app.memory.people_manager import RelationshipType
+from app.workbench.common import Fault, conflict, flag, hit, need, number, now
+
+
+def card(m):
+    return dict(
+        id=m.memory_id,
+        rev=m.current_revision,
+        title=m.title or m.content[:70],
+        category=m.category,
+        verification_status=m.verification_status,
+        verification_grade=m.verification_grade,
+        expiration_status=m.expiration_status,
+        confidence=m.confidence,
+        updated_at=m.updated_at,
+    )
+
+
+def memories(c):
+    q = c.q
+    filters, args = [], []
+    for k in ("category", "expiration_status", "verification_status"):
+        if k in q:
+            filters.append(k + "=?")
+            args.append(q[k])
+    if not flag(q, "include_inactive") and "expiration_status" not in q:
+        filters.append("expiration_status IN ('active','expiring_soon')")
+    if "query" in q:
+        filters.append("instr(lower(title||content||tags),?)")
+        args.append(q["query"].lower())
+    minimum = float(q.get("min_confidence", 0))
+    if not 0 <= minimum <= 1:
+        raise Fault()
+    cond = " AND ".join(["confidence>=?", *filters])
+    rows = c.all(
+        f"""SELECT memory_id id,current_revision rev,
+    coalesce(nullif(title,''),substr(content,1,70)) title,category,verification_status,
+    expiration_status,confidence,updated_at FROM personal_memories
+    WHERE {cond} ORDER BY updated_at DESC,memory_id DESC""",
+        minimum,
+        *args,
+    )
+    return c.page(
+        rows, lambda r: dict(r, verification_grade=VERIFICATION_GRADE_MAP[r["verification_status"]])
+    )
+
+
+def memory(c):
+    mid = c.ident
+    mm = c.rt.memories
+    if c.op == "add_memory":
+        body = dict(c.body)
+        if body.get("source_id"):
+            need(c.one("SELECT id FROM source_materials WHERE id=?", body["source_id"]))
+        else:
+            body["source_id"] = ""
+        if body.get("expires_at"):
+            body["expires_at"] = body["expires_at"].isoformat()
+        rec = mm.create_memory(**body, actor=c.author)
+        mid = rec.memory_id
+        c.mirror("memory", mid, rec.current_revision)
+    if c.op == "memory_revision":
+        return c.revision("memory", mid, c.path["number"])
+    p = mm.trace_provenance(mid)
+    return dict(
+        **card(p.memory),
+        content=p.memory.content,
+        tags=p.memory.tags,
+        expires_at=p.memory.expires_at,
+        source=c.excerpt(p.memory.source_id),
+        related=[hit("memory", r.memory_id, r.title) for r in p.related_memories],
+        revisions=[c.rev_label(r.model_dump()) for r in p.revisions],
+        impacted=[
+            hit("knowledge", x["id"], x["title"])
+            for x in p.impacted_knowledge
+            if x.get("id") and x.get("title")
+        ],
+    )
+
+
+def applied(c, m, op):
+    return dict(
+        target_id=m.memory_id,
+        rev=m.current_revision,
+        grade=m.verification_grade,
+        operation=op,
+        mirror=c.mirror("memory", m.memory_id, m.current_revision),
+    )
+
+
+def update(c):
+    mm = c.rt.memories
+    b = dict(c.body)
+    mid = c.ident or b["primary_id"]
+    rec = need(mm.get_memory(mid))
+    c.check(rec.current_revision)
+    reason = b.pop("reason")
+    if c.op == "confirm_memory":
+        if rec.verification_grade == "A" or rec.expiration_status not in ("active", "expiring_soon"):
+            conflict()
+        return applied(c, mm.confirm_memory(mid, reason=reason, actor="user").memory, "confirm")
+    if c.op == "merge":
+        if rec.verification_grade == "A" or rec.expiration_status != "active":
+            conflict()
+        ids = []
+        for d in b["duplicates"]:
+            m = need(mm.get_memory(d["id"]))
+            if m.current_revision != d["rev"]:
+                raise Fault(412, "stale_revision", "副本已更新")
+            if (
+                m.verification_grade != rec.verification_grade
+                or m.expiration_status != "active"
+                or d["id"] in [mid, *ids]
+            ):
+                conflict()
+            ids.append(m.memory_id)
+        result = mm.merge_memories(primary_id=mid, duplicate_ids=ids, reason=reason, actor="user")
+        for key in ids:
+            c.mirror("memory", key, mm.get_memory(key).current_revision)
+        return applied(c, result.memory, "merge")
+
+    op = "update"
+    if c.op == "rollback_memory":
+        old = c.revision("memory", mid, b["target_revision"])
+        if old["content"] == "内容已隐藏":
+            raise Fault(403,"sensitive_blocked","请在原生窗口核对受限版本")
+        b = {"content": old["content"], "title": old["title"]}
+        if rec.verification_grade != "A":
+            b["verification_status"] = "unconfirmed"
+        op = "rollback"
+    elif c.op == "retire_memory":
+        b = {"expiration_status": b["mode"]}
+        op = "archive"
+    elif rec.verification_grade == "B" and b.get("content", rec.content) != rec.content:
+        b["verification_status"] = "unconfirmed"
+    if rec.verification_grade == "A":
+        if set(b) - {"content", "title", "expiration_status", "category"}:
+            conflict()
+        approval = mm.create_pending_approval(
+            action_type="memory_update_user_stated",
+            target_type="personal_memory",
+            target_id=mid,
+            summary=f"请求修改已确认的记忆《{rec.title[:80]}》",
+            payload=dict(b, memory_id=mid, change_reason=reason),
+            requested_by="desktop_ui",
+        )
+        c.status = 202
+        return dict(
+            approval_id=approval.id, target_id=mid, status="pending", base_rev=rec.current_revision
+        )
+    res = mm.update_memory(mid, **b, actor=c.author, change_reason=reason, operation=op)
+    return applied(c, res.memory, op)
+
+
+def review(c, r, detail=False):
+    m = c.rt.memories.get_memory(r["target_id"])
+    can = bool(
+        m
+        and r["action_type"] == "memory_update_user_stated"
+        and r["status"] == "pending"
+        and m.current_revision == r["base_rev"]
+    )
+    out = {
+        k: r[k]
+        for k in (
+            "id",
+            "target_id",
+            "base_rev",
+            "status",
+            "action_type",
+            "summary",
+            "requested_by",
+            "created_at",
+        )
+    }
+    out.update(rev=c.rev("approval", r["id"]), can_approve=can)
+    if detail:
+        b = json.loads(r["payload_json"])
+        out.update(
+            changes=[
+                dict(field=k, before=str(getattr(m, k, "")), after=str(v))
+                for k, v in b.items()
+                if k in {"title", "content", "category", "confidence", "expiration_status"}
+                and v is not None
+                and str(v) != str(getattr(m, k, ""))
+            ],
+            source=c.excerpt(m.source_id if m else None),
+        )
+    return out
+
+
+def approvals(c):
+    if c.op == "approvals":
+        return c.page(
+            c.all(
+                "SELECT * FROM pending_approvals WHERE status=? ORDER BY created_at DESC,id DESC",
+                c.q.get("status", "pending"),
+            ),
+            lambda r: review(c, r),
+        )
+
+    def current():
+        return need(c.one("SELECT * FROM pending_approvals WHERE id=?", c.ident))
+
+    rec = review(c, current(), c.op == "approval")
+    if c.op == "approval":
+        return rec
+    c.check(rec["rev"])
+    if rec["status"] != "pending" or (c.body["decision"] == "approved" and not rec["can_approve"]):
+        conflict()
+    result = c.rt.memories.decide_approval(c.ident, **c.body, actor="user")
+    m = c.rt.memories.get_memory(rec["target_id"])
+    return dict(
+        approval=review(c, current()),
+        applied=applied(c, m, "approved") if result.status == "approved" else None,
+    )
+
+
+def people(c):
+    q = c.q
+    args = [number(q.get("min_closeness", 1), 1, 5)]
+    filters = ["closeness>=?"]
+    if not flag(q, "include_archived"):
+        filters.append("status='active'")
+    if "relationship_type" in q:
+        kinds = [RelationshipType(x) for x in q["relationship_type"]]
+        filters.append("relationship_type IN (" + ",".join("?" * len(kinds)) + ")")
+        args += kinds
+    if "q" in q:
+        filters.append("instr(lower(name||nickname||organization||tags||role||relationship),?)")
+        args.append(q["q"].lower())
+    return c.page(
+        c.all(
+            """SELECT p.id,coalesce(nullif(nickname,''),name) display_name,organization,role,
+        relationship_type,closeness,last_contact_date,status,updated_at,v.rev FROM people_entities p
+        JOIN entity_versions v ON v.kind='person' AND v.id=p.id WHERE """
+            + " AND ".join(filters)
+            + " ORDER BY closeness DESC,last_contact_date DESC,p.id DESC",
+            *args,
+        )
+    )
+
+
+def person_label(c, p):
+    return dict(
+        id=p.id,
+        rev=c.rev("person", p.id),
+        display_name=p.nickname or p.name,
+        organization=p.organization,
+        role=p.role,
+        relationship_type=p.relationship_type,
+        closeness=p.closeness,
+        last_contact_date=p.last_contact_date,
+        status=p.status,
+        updated_at=p.updated_at,
+    )
+
+
+def refresh_contact(c, pid):
+    c.db.write_transaction(
+        lambda conn: conn.execute(
+            """UPDATE people_entities SET last_contact_date=
+        max(manual_last_contact_date,coalesce((SELECT max(interaction_date) FROM person_interactions
+        WHERE person_id=? AND archived_at IS NULL),'')),updated_at=? WHERE id=?""",
+            (pid, now(), pid),
+        )
+    )
+
+
+def person(c):
+    pm = c.rt.people
+    b = c.body
+    pid = c.ident
+    for k in ("first_met_date", "last_contact_date", "birthday"):
+        if b.get(k):
+            d = b[k]
+            datetime.strptime("2000-" + d if k == "birthday" and len(d) == 5 else d, "%Y-%m-%d")
+    for k, table, pk in (
+        ("related_memory_ids", "personal_memories", "memory_id"),
+        ("related_project_ids", "projects", "id"),
+    ):
+        if k in b:
+            b[k] = list(dict.fromkeys(b[k]))
+            for key in b[k]:
+                need(c.one(f"SELECT 1 FROM {table} WHERE {pk}=?", key))
+    if any(
+        (isinstance(v, str) and len(v) > 2000) or (isinstance(v, list) and len(v) > 64) for v in b.values()
+    ):
+        raise Fault()
+    if c.op == "add_person":
+        pid = pm.create_person(**b, actor=c.author).id
+    else:
+        p = need(pm.get_person(pid))
+        if c.op == "person":
+            fields = p.model_dump(
+                exclude={"id", "status", "updated_at", "created_at", "vault_note_path", "vault_checksum"}
+            )
+            fields["contact_info"] = ""
+            return dict(
+                **person_label(c, p),
+                profile=fields,
+                contact_hidden=bool(p.contact_info),
+                mirror=c.mirror_status("person", pid),
+            )
+        if c.op == "contact":
+            return dict(contact_info=p.contact_info, hide_after_seconds=30)
+        c.check(c.rev("person", pid))
+        if c.op == "archive_person":
+            pm.archive_person(pid, **b, actor=c.author)
+        else:
+            pm.update_person(pid, **b, actor=c.author)
+    if "last_contact_date" in b:
+        c.db.write_transaction(
+            lambda conn: conn.execute(
+                "UPDATE people_entities SET manual_last_contact_date=? WHERE id=?",
+                (b["last_contact_date"], pid),
+            )
+        )
+        refresh_contact(c, pid)
+    p = pm.get_person(pid)
+    c.mirror("person", pid, c.rev("person", pid))
+    return person_label(c, p)
+
+
+def interactions(c):
+    pid = c.ident
+    p = need(c.rt.people.get_person(pid))
+
+    def one(r):
+        return dict(
+            **{
+                k: r[k]
+                for k in (
+                    "id",
+                    "person_id",
+                    "interaction_date",
+                    "channel",
+                    "summary",
+                    "follow_up",
+                    "mood",
+                    "created_at",
+                )
+            },
+            archived=r["archived_at"] is not None,
+            rev=c.rev("interaction", r["id"]),
+        )
+
+    if c.op == "interactions":
+        cond = "" if flag(c.q, "include_archived") else " AND archived_at IS NULL"
+        return c.page(
+            c.all(
+                "SELECT * FROM person_interactions WHERE person_id=?"
+                + cond
+                + " ORDER BY interaction_date DESC,created_at DESC,id DESC",
+                pid,
+            ),
+            one,
+        )
+    iid = c.path.get("interaction_id")
+
+    def row():
+        return need(c.one("SELECT * FROM person_interactions WHERE id=? AND person_id=?", iid, pid))
+
+    if c.op == "interaction":
+        return one(row())
+    if p.status != "active":
+        conflict()
+    b = dict(c.body)
+    if "interaction_date" in b:
+        if b["interaction_date"] > date.today():
+            raise Fault()
+        b["interaction_date"] = b["interaction_date"].isoformat()
+    if c.op == "add_interaction":
+        c.check(c.rev("person", pid))
+        iid = c.rt.people.add_interaction(person_id=pid, actor=c.author, **b).id
+    else:
+        current = one(row())
+        c.check(current["rev"])
+        if c.op == "archive_interaction":
+            b = {"archived_at": now() if b["archived"] else None}
+        elif current["archived"]:
+            conflict()
+        b["updated_at"] = now()
+        # Keys originate exclusively from InteractionInPatch or the archive mapping above.
+        cols = ", ".join(k + "=?" for k in b)
+        c.db.write_transaction(
+            lambda conn: conn.execute(
+                f"UPDATE person_interactions SET {cols} WHERE id=? AND person_id=?",
+                (*b.values(), iid, pid),
+            )
+        )
+        c.rt.audit.record(
+            actor=c.author,
+            action=c.op,
+            target_type="person",
+            target_id=pid,
+            details={"interaction_id": iid},
+        )
+        refresh_contact(c, pid)
+    rev = c.rev("person", pid)
+    return dict(
+        interaction=one(row()),
+        person_rev=rev,
+        last_contact_date=c.rt.people.get_person(pid).last_contact_date,
+        mirror=c.mirror("person", pid, rev),
+    )
+
+
+HANDLERS = {
+    "memories": memories,
+    "people": people,
+    **dict.fromkeys(("memory", "memory_revision", "add_memory"), memory),
+    **dict.fromkeys(
+        ("edit_memory", "retire_memory", "rollback_memory", "confirm_memory", "merge"), update
+    ),
+    **dict.fromkeys(("approvals", "approval", "decide"), approvals),
+    **dict.fromkeys(("person", "add_person", "edit_person", "archive_person", "contact"), person),
+    **dict.fromkeys(
+        ("interaction", "interactions", "edit_interaction", "archive_interaction", "add_interaction"),
+        interactions,
+    ),
+}

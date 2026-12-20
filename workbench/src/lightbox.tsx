@@ -1,0 +1,297 @@
+import { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { Layers3, Box, Image, FileText, Presentation, PenTool, Copy, ScanEye } from "lucide-react";
+import {
+  useRead,
+  usePages,
+  useDesk,
+  desk,
+  useDelay,
+  jump,
+  call,
+  change,
+  say,
+  native,
+  date,
+} from "./bridge";
+import {
+  Head,
+  Result,
+  More,
+  Detail,
+  Tabs,
+  Filter,
+  InlineEdit,
+  Form,
+  Hits,
+  Classic,
+  facets,
+  statuses,
+} from "./ui";
+
+function Thumbnail({ item }) {
+  const el = useRef<HTMLDivElement>(null);
+  const [visible, show] = useState(false);
+  useEffect(() => {
+    let timer = 0;
+    const obs = new IntersectionObserver(([entry]) => {
+      clearTimeout(timer);
+      if (entry.isIntersecting) timer = window.setTimeout(() => show(true), 85);
+    });
+    obs.observe(el.current!);
+    return () => {
+      obs.disconnect();
+      clearTimeout(timer);
+    };
+  }, []);
+  const thumb = useRead(
+    "thumbnail",
+    { asset_id: item.id },
+    { version_id: item.version_id, size: 256 },
+    visible && item.preview === "raster",
+  );
+  const Icon =
+    { model: Box, image: Image, skill: FileText, svg: PenTool, slides: Presentation }[item.facet] ||
+    Layers3;
+  return (
+    <div className={"plate " + item.facet} ref={el}>
+      {thumb.data?.url ? (
+        <img src={thumb.data.url} alt="" decoding="async" />
+      ) : (
+        <Icon size={44} strokeWidth={1.1} />
+      )}
+      <span>V{item.version_number}</span>
+    </div>
+  );
+}
+function Editions({ item }) {
+  const path = { asset_id: item.id };
+  const list = usePages("versions", {}, path);
+  const [v, set] = useState(item.version_id),
+    [view, angle] = useState("1"),
+    [compare, toggle] = useState(false),
+    [x, move] = useState(50);
+  const [adding, add] = useState(false);
+  const edition = list.items.find((m) => m.id === v),
+    other = list.items.find((m) => m.id !== v);
+  const proof = usePages("evidence", {}, { ...path, version_id: v });
+  const can = item.preview !== "none";
+  const img = useRead("preview", path, { version_id: v, size: 1280, view }, can);
+  const before = useRead("preview", path, { version_id: other?.id, size: 1280, view }, !!other && compare);
+  async function copy() {
+    try {
+      const ref = await call("reference", { path, q: { version_id: v } });
+      native("copy:" + ref.text);
+    } catch (e) {
+      say((e as Error).message);
+    }
+  }
+  return (
+    <>
+      <div className="row">
+        <small>
+          {facets[item.facet]} · {edition ? statuses[edition.validation_status] : "正在读版本"}
+        </small>
+        <button className="key blue" onClick={copy}>
+          <Copy size={15} />
+          复制当前版引用
+        </button>
+      </div>
+      <h2>{item.name}</h2>
+      <div className="preview">
+        {!can ? (
+          <p>这种文件只展示说明与版本，原件不会被打开。</p>
+        ) : (
+          <Result res={img}>
+            {img.data?.url ? <img src={img.data.url} alt={item.name} /> : <pre>{img.data?.text}</pre>}
+          </Result>
+        )}
+        {compare && (
+          <div className="previous" style={{ clipPath: "inset(0 " + (100 - x) + "% 0 0)" }}>
+            <Result res={before}>{before.data?.url && <img src={before.data.url} alt="对照版" />}</Result>
+          </div>
+        )}
+      </div>
+      {compare && (
+        <label>
+          左侧 V{other?.version_number} · 右侧 V{edition?.version_number}
+          <input
+            aria-label="对照分界"
+            className="full"
+            type="range"
+            value={x}
+            onChange={(e) => move(+e.target.value)}
+          />
+        </label>
+      )}
+      <div className="ruler">
+        {list.items.map((e) => (
+          <button
+            key={e.id}
+            className={"key " + (v === e.id ? "blue" : "")}
+            onClick={() => {
+              set(e.id);
+              add(false);
+            }}
+          >
+            V{e.version_number} · {e.evidence_count} 条依据
+          </button>
+        ))}
+        {other && item.preview === "raster" && (
+          <button className="text" onClick={() => toggle(!compare)}>
+            {compare ? "合上对照" : "并排对照"}
+          </button>
+        )}
+        {edition?.views === 3 && (
+          <Tabs items={{ 1: "轴测", 2: "正视", 3: "俯视" }} value={view} set={angle} />
+        )}
+      </div>
+      <More res={list} />
+      {edition && (
+        <p>
+          {date(edition.created_at)} · {(edition.file_size / 1024).toFixed(1)} KB ·{" "}
+          {edition.archived_copy ? "本机已有归档" : "只读引用"}
+          <br />
+          {edition.change_description}
+        </p>
+      )}
+      <p>
+        {item.description} {item.usage_instructions}
+      </p>
+      <div className="actions">
+        <InlineEdit
+          label="整理标本"
+          fields={[
+            ["name", "名称"],
+            ["description", "说明", "area"],
+            ["usage_instructions", "使用方式", "area"],
+            ["add_tags", "添加标签", "tags"],
+          ]}
+          initial={item}
+          revision={item.rev}
+          onSave={(b, r) => change("edit_asset", b, path, r)}
+        />
+        <button className="key" onClick={() => add(!adding)}>
+          <ScanEye size={16} />
+          添加这版的验证依据
+        </button>
+      </div>
+      {adding && (
+        <Form
+          fields={[
+            [
+              "validation_type",
+              "依据",
+              {
+                rendered_image: "成图",
+                python_test_result: "Python 测试",
+                runtime_log: "运行记录",
+                build_log: "构建记录",
+                video_output: "视频",
+                mcp_tool_call_result: "工具调用",
+              },
+            ],
+            ["result", "结果", { partial: "部分通过", passed: "通过", failed: "未通过" }],
+            ["details", "观察到什么", "area", true],
+          ]}
+          onSave={async (b) => {
+            if (await change("validate_asset", { ...b, asset_version_id: v }, path, item.rev)) add(false);
+          }}
+        />
+      )}
+      {proof.items.map((p) => (
+        <blockquote key={p.id}>
+          <small>
+            {date(p.created_at)} · {p.result}
+          </small>
+          <p>{p.details}</p>
+        </blockquote>
+      ))}
+      <More res={proof} />
+      <Hits items={item.related} />
+    </>
+  );
+}
+export function Lightbox() {
+  const { id, filters, tab } = useDesk((s) => s.place);
+  const [q, set] = useState(""),
+    [facet, pick] = useState(tab === "project" ? "" : filters?.join(",") || "");
+  const res = usePages("assets", {
+    q: useDelay(q) || undefined,
+    facet: facet ? facet.split(",") : undefined,
+    project_id: tab === "project" ? filters?.[0] : undefined,
+  });
+  const read = useRead("asset", { asset_id: id }, {}, !!id);
+  const [cols, resize] = useState(5),
+    box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const obs = new ResizeObserver(([e]) => resize(Math.max(2, Math.floor(e.contentRect.width / 214))));
+    obs.observe(box.current!);
+    return () => obs.disconnect();
+  }, []);
+  const v = useVirtualizer({
+    count: Math.ceil(res.items.length / cols),
+    getScrollElement: () => box.current,
+    estimateSize: () => 222,
+    overscan: 2,
+  });
+  const rows = v.getVirtualItems(),
+    last = rows.at(-1)?.index;
+  useEffect(() => {
+    if (
+      last !== undefined &&
+      (last + 3) * cols >= res.items.length &&
+      res.hasNextPage &&
+      !res.isFetching &&
+      !res.isError
+    )
+      void res.fetchNextPage();
+  }, [last, res.items.length, cols, res.isFetching]);
+  return (
+    <main className="lightbox">
+      <Head title="标本灯箱" kicker={"04 / " + (res.total ?? "—") + " 件标本"}>
+        <Filter value={q} set={set} placeholder="名称、标签或用途" />
+        <Classic area="github" label="来源" />
+      </Head>
+      <Tabs items={{ "": "全部", ...facets }} value={facet} set={pick} />
+      <div className="tray" ref={box}>
+        <Result res={res} hint="没有匹配的标本，试试换个分类或查看来源。">
+          <div style={{ height: v.getTotalSize(), position: "relative" }}>
+            {rows.map((row) => (
+              <div
+                key={row.index}
+                style={{
+                  position: "absolute",
+                  inset: "0 0 auto",
+                  transform: "translateY(" + row.start + "px)",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(" + cols + ",minmax(0,1fr))",
+                }}
+              >
+                {res.items.slice(row.index * cols, (row.index + 1) * cols).map((item) => (
+                  <button
+                    key={item.id}
+                    className="tile"
+                    aria-label={item.name + "，空格预览"}
+                    onClick={() => desk().go("asset", item.id)}
+                  >
+                    <Thumbnail item={item} />
+                    <b>{item.name}</b>
+                    <small>
+                      {facets[item.facet]} · {statuses[item.validation_status]}
+                    </small>
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </Result>
+      </div>
+      {id && (
+        <Detail wide>
+          <Result res={read}>{read.data && <Editions key={id} item={read.data} />}</Result>
+        </Detail>
+      )}
+    </main>
+  );
+}

@@ -453,6 +453,7 @@ class NotionSyncEngine:
         full_sync: bool,
         force_local_authoritative: bool,
         actor: str,
+        expected_remote: str | None = None,
     ) -> dict[str, Any]:
         # 1. 敏感内容强过滤（绝不允许上传）
         if sensitive_blocked_reason:
@@ -496,6 +497,8 @@ class NotionSyncEngine:
             if existing is not None and existing.remote_page_id:
                 remote_page = self._client.retrieve_page(existing.remote_page_id)
                 remote_edited = str(remote_page.get("last_edited_time") or "")
+                if expected_remote and remote_edited != expected_remote:
+                    raise ValidationError("远端在核对后又有变动，请重新读取")
                 # 冲突检测：仅当远端编辑时间真正晚于上次同步基准且未显式强制覆盖时，标 conflict 并保护本地权威数据
                 if (
                     existing.remote_last_edited_time
@@ -532,6 +535,7 @@ class NotionSyncEngine:
                             "actual_remote_time": remote_edited,
                         },
                     )
+                    self._save_comparison(entity_type, entity_id, remote_page)
                     return {
                         "state": "conflict",
                         "entity_type": entity_type.value,
@@ -925,6 +929,7 @@ class NotionSyncEngine:
             NotionEntityType.KNOWLEDGE,
         ),
         actor: str = "notion_pull",
+        accepted_page: dict[str, Any] | None = None,
     ) -> NotionPullReport:
         """双向同步拉取：检测 Notion 远端页面修改。
 
@@ -947,8 +952,11 @@ class NotionSyncEngine:
             if not db_id:
                 continue
             try:
-                resp = self._client.query_database(db_id)
-                pages = resp.get("results") or []
+                if accepted_page:
+                    pages = [accepted_page]
+                else:
+                    resp = self._client.query_database(db_id)
+                    pages = resp.get("results") or []
             except NotionSyncError as exc:
                 errors.append(f"{et.value} 拉取失败: {exc}")
                 continue
@@ -964,9 +972,13 @@ class NotionSyncEngine:
                     continue
 
                 mapping = self._get_mapping(et, internal_uuid)
-                if mapping is None:
+                if mapping is None or page_id != mapping.remote_page_id:
                     continue
-                if mapping.remote_last_edited_time and not _is_remote_edited_after_baseline(
+                if not accepted_page and mapping.sync_status == "conflict":
+                    self._save_comparison(et, internal_uuid, page)
+                    conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": "等待人工裁决"})
+                    continue
+                if not accepted_page and mapping.remote_last_edited_time and not _is_remote_edited_after_baseline(
                     remote_edited, mapping.remote_last_edited_time
                 ):
                     skipped += 1
@@ -979,7 +991,7 @@ class NotionSyncEngine:
                     if local_row is None:
                         continue
                     local_updated = str(local_row["updated_at"])
-                    if mapping.local_updated_at and local_updated > mapping.local_updated_at:
+                    if not accepted_page and mapping.local_updated_at and local_updated > mapping.local_updated_at:
                         msg = f"项目 {internal_uuid} 本地与 Notion 远端双向均有改动，保留本地权威数据"
                         self._upsert_mapping(
                             entity_type=et,
@@ -994,6 +1006,7 @@ class NotionSyncEngine:
                             last_error=msg,
                             last_synced_at=mapping.last_synced_at,
                         )
+                        self._save_comparison(et, internal_uuid, page)
                         conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
                         continue
 
@@ -1007,10 +1020,12 @@ class NotionSyncEngine:
                     valid_status = new_status if new_status in {"active", "archived", "paused", "completed", "deprecated"} else local_row["status"]
 
                     def _apply_proj(conn: sqlite3.Connection) -> None:
-                        conn.execute(
-                            "UPDATE projects SET description = ?, status = ?, updated_at = ? WHERE id = ?",
-                            (new_desc or local_row["description"], valid_status, now, internal_uuid),
+                        changed = conn.execute(
+                            "UPDATE projects SET description = ?, status = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+                            (new_desc or local_row["description"], valid_status, now, internal_uuid, local_updated),
                         )
+                        if not changed.rowcount:
+                            raise ValidationError("本机内容已经变化，请重新核对")
                         self._audit.record_in_tx(
                             conn,
                             actor=actor,
@@ -1048,7 +1063,7 @@ class NotionSyncEngine:
                     if local_row is None:
                         continue
                     local_updated = str(local_row["updated_at"])
-                    if mapping.local_updated_at and local_updated > mapping.local_updated_at:
+                    if not accepted_page and mapping.local_updated_at and local_updated > mapping.local_updated_at:
                         msg = f"知识 {internal_uuid} 本地与 Notion 远端双向均有改动，保留本地权威数据"
                         self._upsert_mapping(
                             entity_type=et,
@@ -1063,6 +1078,7 @@ class NotionSyncEngine:
                             last_error=msg,
                             last_synced_at=mapping.last_synced_at,
                         )
+                        self._save_comparison(et, internal_uuid, page)
                         conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
                         continue
 
@@ -1076,46 +1092,21 @@ class NotionSyncEngine:
                     now = _utc_iso()
 
                     def _apply_know(conn: sqlite3.Connection) -> None:
-                        conn.execute(
-                            """
-                            UPDATE knowledge
-                            SET content = ?, applicable_conditions = ?, limitations = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                new_content or local_row["content"],
-                                new_cond if new_cond else local_row["applicable_conditions"],
-                                new_lim if new_lim else local_row["limitations"],
-                                now,
-                                internal_uuid,
-                            ),
-                        )
-                        conn.execute("DELETE FROM knowledge_fts WHERE knowledge_id = ?", (internal_uuid,))
-                        conn.execute(
-                            """
-                            INSERT INTO knowledge_fts (knowledge_id, title, content, applicable_conditions, limitations)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (
-                                internal_uuid,
-                                local_row["title"],
-                                new_content or local_row["content"],
-                                new_cond if new_cond else local_row["applicable_conditions"],
-                                new_lim if new_lim else local_row["limitations"],
-                            ),
-                        )
-                        self._audit.record_in_tx(
-                            conn,
-                            actor=actor,
-                            action="notion.pull_knowledge",
-                            target_type="knowledge",
-                            target_id=internal_uuid,
-                            details={"remote_page_id": page_id, "remote_edited": remote_edited},
+                        from app.classification.knowledge_manager import KnowledgeManager
+                        current = conn.execute("SELECT updated_at FROM knowledge WHERE id=?", (internal_uuid,)).fetchone()
+                        if not current or current["updated_at"] != local_updated:
+                            raise ValidationError("知识版本已变化，请重新核对")
+                        KnowledgeManager(self._db, self._audit).update_knowledge(
+                            internal_uuid, content=new_content or local_row["content"],
+                            applicable_conditions=new_cond or local_row["applicable_conditions"],
+                            limitations=new_lim or local_row["limitations"],
+                            actor=actor, operation="update", change_reason="从 Notion 受控合入",
                         )
 
-                    self._db.write_transaction(_apply_know)
+                    self._db.atomic(_apply_know)
                     refreshed = self._db.query_one("SELECT * FROM knowledge WHERE id = ?", (internal_uuid,))
                     assert refreshed is not None
+                    now = refreshed["updated_at"]
                     kd = dict(refreshed)
                     kd["source_asset_ids"] = [
                         r["asset_id"]
@@ -1149,40 +1140,70 @@ class NotionSyncEngine:
             errors=errors[:30],
         )
 
+    def _save_comparison(self, et, key, page):
+        if et not in (NotionEntityType.PROJECTS, NotionEntityType.KNOWLEDGE):
+            return
+        mapping = self._get_mapping(et, key)
+        data = page.get("properties") or {}
+        if not mapping or mapping.remote_page_id != page.get("id") or extract_property_text(data, "InternalUUID") != key:
+            return
+        fields = {"description":"Description","status":"Status"} if et == NotionEntityType.PROJECTS else {
+            "content":"Content","applicable_conditions":"ApplicableConditions","limitations":"Limitations"}
+        row = self._db.query_one(f"SELECT * FROM {et.value} WHERE id=?", (key,))
+        if not row:
+            return
+        changes = []
+        for field, prop in fields.items():
+            before = str(row[field] or "")
+            after = extract_property_text(data, prop)
+            if after and before != after:
+                if self._screener.screen_text(before+"\\n"+after).is_blocked or len(before)+len(after)>60000:
+                    return
+                changes.append({"field":field,"before":before,"after":after})
+        def save(conn):
+            conn.execute("INSERT OR REPLACE INTO notion_comparisons VALUES(?,?,?,?)", (
+                mapping.id, page.get("last_edited_time",""), row["updated_at"], json.dumps(changes,ensure_ascii=False)))
+            conn.execute("UPDATE notion_sync_mappings SET updated_at=? WHERE id=?", (_utc_iso(),mapping.id))
+        self._db.write_transaction(save)
+
     def resolve_conflict(
-        self,
-        *,
-        entity_type: NotionEntityType | str,
-        entity_id: str,
-        resolution: str = "keep_local",
-        actor: str = "user",
+        self, *, entity_type: NotionEntityType | str, entity_id: str,
+        resolution: str = "keep_local", actor: str = "user", expected_rev: int | None = None,
     ) -> dict[str, Any]:
-        """人工裁决 Notion 同步冲突：keep_local（本地权威覆盖远端）或 accept_remote（拉取远端）。"""
-        et = NotionEntityType(entity_type) if isinstance(entity_type, str) else entity_type
-        cleaned = resolution.strip().lower()
-        if cleaned not in {"keep_local", "accept_remote"}:
-            raise ValidationError("resolution 必须为 keep_local 或 accept_remote")
-        mapping = self._get_mapping(et, entity_id)
-        if mapping is None:
-            raise ValidationError(f"未找到同步映射: {et.value}/{entity_id}")
-
-        if cleaned == "keep_local":
-            report = self.sync_all(full_sync=True, force_local_authoritative=True, actor=actor)
-            return {"resolution": "keep_local", "report": report.model_dump()}
-
-        # accept_remote: 重置本地时间锚点并拉取远端
-        self._upsert_mapping(
-            entity_type=et,
-            entity_id=entity_id,
-            database_id=mapping.database_id,
-            remote_page_id=mapping.remote_page_id,
-            local_fingerprint=mapping.local_fingerprint,
-            local_updated_at="",
-            remote_last_edited_time="",
-            sync_status="pending",
-            retry_count=0,
-            last_error="",
-            last_synced_at=mapping.last_synced_at,
-        )
-        pull_rep = self.pull_remote_changes(entity_types=(et,), actor=actor)
-        return {"resolution": "accept_remote", "pull_report": pull_rep.model_dump()}
+        """Resolve only the page that was reviewed. No database-wide force flag."""
+        et = NotionEntityType(entity_type)
+        mapping = self._get_mapping(et,entity_id)
+        if not mapping or mapping.sync_status != "conflict" or et not in (NotionEntityType.PROJECTS,NotionEntityType.KNOWLEDGE):
+            raise ValidationError("请先核对冲突页面")
+        snapshot = self._db.query_one("""SELECT n.*,v.rev FROM notion_comparisons n JOIN entity_versions v
+            ON v.kind='notion' AND v.id=n.id WHERE n.id=?""",(mapping.id,))
+        if not snapshot or not snapshot["remote_stamp"] or (expected_rev and snapshot["rev"]!=expected_rev):
+            raise ValidationError("请先拉取最新对照")
+        remote = self._client.retrieve_page(mapping.remote_page_id)
+        if (remote.get("last_edited_time") != snapshot["remote_stamp"] or remote.get("id") != mapping.remote_page_id
+            or extract_property_text(remote.get("properties",{}),"InternalUUID") != entity_id):
+            raise ValidationError("远端页面已变化，请重新核对")
+        def check_local(conn):
+            row = conn.execute(f"SELECT updated_at FROM {et.value} WHERE id=?", (entity_id,)).fetchone()
+            if not row or row["updated_at"] != snapshot["local_stamp"]:
+                raise ValidationError("本机内容已变化，请重新核对")
+        if resolution=="keep_local":
+            records=self._load_local_entities(et,latest_backup_ref=self._get_latest_backup_reference())
+            item=next((r for r in records if r["entity_id"]==entity_id),None)
+            if not item or item.get("blocked_reason") or item["updated_at"]!=snapshot["local_stamp"]:
+                raise ValidationError("本机记录已经变化或禁止同步")
+            result=self._sync_single_entity(entity_type=et,entity_id=entity_id,database_id=mapping.database_id,
+                properties=item["properties"],local_updated_at=item["updated_at"],sensitive_blocked_reason=None,
+                full_sync=True,force_local_authoritative=True,actor=actor,expected_remote=snapshot["remote_stamp"])
+            if result["state"]!="synced":
+                raise ValidationError("单条同步未完成")
+            return {"resolution":resolution,"report":result}
+        if resolution!="accept_remote":
+            raise ValidationError("请选择一侧内容")
+        def accept(conn):
+            check_local(conn)
+            report=self.pull_remote_changes(entity_types=(et,),actor=actor,accepted_page=remote)
+            if report.pulled_updated!=1:
+                raise ValidationError("镜像没有通过导入检查")
+            return {"resolution":resolution,"pull_report":report.model_dump()}
+        return self._db.atomic(accept)

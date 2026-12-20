@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
 import sqlite3
 import uuid
@@ -86,6 +88,21 @@ class GatewayResult(BaseModel, Generic[TOut]):
     cost_source: str = "estimated"
     retries_used: int = 0
     used_fallback: bool = False
+
+
+def _serialize_budget(fn):
+    """Serialize pre-flight and accounting across processes sharing this ledger."""
+    @functools.wraps(fn)
+    async def wrapped(self, *args, **kwargs):
+        from app.workbench.lock import exclusive
+        for _ in range(1200):
+            lease = exclusive(self._db.db_path, "ai")
+            if lease is not None:
+                with lease:
+                    return await fn(self, *args, **kwargs)
+            await asyncio.sleep(.1)
+        raise MemoryOSError("本机仍有 AI 任务正在结算，请稍后再试")
+    return wrapped
 
 
 class AIGateway:
@@ -236,6 +253,7 @@ class AIGateway:
             for row in rows
         ]
 
+    @_serialize_budget
     async def _invoke_structured(
         self,
         *,
@@ -563,6 +581,7 @@ class AIGateway:
             target_ref=target_ref,
         )
 
+    @_serialize_budget
     async def generate_embeddings(
         self,
         content: str,

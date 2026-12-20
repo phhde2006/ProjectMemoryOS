@@ -349,7 +349,7 @@ class AutomationManager:
                     return {"status": "already_running"}
                 job = self._jobs.submit_job(
                     JobType.BACKUP,
-                    payload={"verify_after_create": True, "actor": actor},
+                    payload={"verify_after_create": True, "actor": actor, "encrypt": True},
                     actor=actor,
                 )
                 res = {"job_id": job.id, "status": job.status.value}

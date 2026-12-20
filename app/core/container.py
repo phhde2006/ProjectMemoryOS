@@ -429,6 +429,11 @@ class MemoryOSRuntime:
                 msg = "Blocked by external authorization: 尚未在 DPAPI 凭据库配置 notion 凭据，无法执行 Notion 云端同步"
                 self.automation.mark_rule_outcome("rule-notion-sync", "skipped_no_token", msg)
                 raise NonRetryableJobError(msg)
+            if payload.get("resolution"):
+                self.notion_sync.resolve_conflict(**payload,actor="desktop_ui")
+                return {"resolved": True}
+            if payload.get("pull_only"):
+                return self.notion_sync.pull_remote_changes(actor="desktop_ui").model_dump()
             ctx.report_progress(0.15, "开始执行 Notion 六库云端镜像同步")
             try:
                 if payload.get("retry_failed_only"):
@@ -459,6 +464,18 @@ class MemoryOSRuntime:
             return report.model_dump()
 
         def _handle_backup(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+            if payload.get("verify_only"):
+                row = self.db.query_one("SELECT backup_path FROM backup_records WHERE id=? AND encrypted=1",
+                                        (payload["verify_only"],))
+                if not row:
+                    raise NonRetryableJobError("找不到加密备份")
+                rep = self.backups.verify_backup(Path(row["backup_path"]))
+                self.db.write_transaction(lambda conn: conn.execute(
+                    "UPDATE backup_records SET verification_status=?, verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+                    ("verified" if rep.valid else "failed", payload["verify_only"])))
+                if not rep.valid:
+                    raise NonRetryableJobError("备份没有通过校验")
+                return {"verified":True}
             ctx.report_progress(0.2, "正在执行 SQLite 一致性在线热备与 3-2-1 加密归档")
             try:
                 rec = self.backups.create_backup(
@@ -519,7 +536,7 @@ class MemoryOSRuntime:
             except Exception as exc:
                 self.automation.mark_rule_outcome("rule-vault-sync", "error", str(exc))
                 raise
-            self.automation.mark_rule_outcome("rule-vault-sync", "ok", "")
+            self.automation.mark_rule_outcome("rule-vault-sync", "warn_conflict" if imp.conflicts_detected else "ok", "")
             ctx.report_progress(1.0, "Obsidian Vault 同步与主页刷新完成")
             return {
                 "imported_from_vault": imp.imported_from_vault,
@@ -562,6 +579,8 @@ class MemoryOSRuntime:
             JobType.BACKUP,
             _handle_backup,
         )
+        from app.workbench.steps import process
+        self.jobs.register_handler(JobType.WIKI_INGEST, lambda payload, ctx: process(self, payload, ctx))
         self.jobs.register_handler(
             JobType.INBOX_PROCESS,
             _handle_inbox_process,

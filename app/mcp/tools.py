@@ -62,6 +62,8 @@ class PMOSMCPTools:
         client_name: str = "mcp_client",
     ) -> None:
         self._runtime = runtime
+        from app.workbench.activity import observe
+        observe(self, runtime)
         self._policy = MCPPermissionPolicy(
             parse_permission_level(permission_level),
             client_name=client_name,
@@ -890,7 +892,7 @@ class PMOSMCPTools:
             related_memory_ids=related_memory_ids,
             tags=tags,
             is_ai_inferred=(parsed_ver == MemoryVerificationStatus.AI_INFERRED),
-            explicit_user_confirmation=user_authorized,
+            explicit_user_confirmation=False,
             actor=self.actor,
         )
         if self._runtime.config.settings.obsidian.auto_sync_on_write:
@@ -929,7 +931,7 @@ class PMOSMCPTools:
             related_memory_ids=related_memory_ids,
             tags=tags,
             change_reason=reason,
-            explicit_user_confirmation=user_authorized,
+            explicit_user_confirmation=False,
             queue_approval_if_protected=True,
             actor=self.actor,
         )
@@ -952,7 +954,7 @@ class PMOSMCPTools:
             memory_id,
             mode=parsed_mode,
             reason=reason,
-            explicit_user_confirmation=user_authorized,
+            explicit_user_confirmation=False,
             queue_approval_if_protected=True,
             actor=self.actor,
         )

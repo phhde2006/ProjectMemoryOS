@@ -95,17 +95,31 @@ def create_app(
         title=f"{runtime.config.settings.app_name} Local REST API",
         version=runtime.config.settings.version,
         description="Project Memory OS 本地只回环受控 REST API（/api/v1）",
+        docs_url=None, redoc_url=None, openapi_url=None,
     )
     app.state.runtime = runtime
     app.state.auth_manager = auth_manager
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(runtime.config.settings.api.cors_origins),
+        allow_origins=[],
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH"],
         allow_headers=["Authorization", "X-API-Key", "Content-Type"],
     )
+
+    @app.middleware("http")
+    async def _local_only(request: Request, call_next):
+        peer = request.client.host if request.client else ""
+        test = peer == "testclient" and request.url.hostname == "testserver"
+        if "origin" in request.headers or (not test and (
+            peer != "127.0.0.1" or request.url.hostname != "127.0.0.1"
+            or request.url.port != request.scope["server"][1]
+        )):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     # ---- 统一领域异常映射 ----
     @app.exception_handler(ValidationError)
@@ -641,8 +655,8 @@ def create_app(
             related_memory_ids=req.related_memory_ids,
             tags=req.tags,
             expires_at=req.expires_at,
-            explicit_user_confirmation=req.explicit_user_confirmation,
-            actor=req.actor,
+            explicit_user_confirmation=False,
+            actor="api_client",
         )
         if runtime.config.settings.obsidian.auto_sync_on_write:
             runtime.vault.write_memory_note(rec)
@@ -669,9 +683,9 @@ def create_app(
             related_memory_ids=req.related_memory_ids,
             tags=req.tags,
             change_reason=req.change_reason,
-            explicit_user_confirmation=req.explicit_user_confirmation,
+            explicit_user_confirmation=False,
             queue_approval_if_protected=True,
-            actor=req.actor,
+            actor="api_client",
         )
         if runtime.config.settings.obsidian.auto_sync_on_write:
             runtime.vault.write_memory_note(res.memory)
@@ -683,9 +697,9 @@ def create_app(
             memory_id,
             mode=req.mode,
             reason=req.reason,
-            explicit_user_confirmation=req.explicit_user_confirmation,
+            explicit_user_confirmation=False,
             queue_approval_if_protected=True,
-            actor=req.actor,
+            actor="api_client",
         )
         if runtime.config.settings.obsidian.auto_sync_on_write:
             runtime.vault.write_memory_note(res.memory)
@@ -693,23 +707,14 @@ def create_app(
 
     @app.post("/api/v1/memories/{memory_id}/rollback", dependencies=auth_dep, tags=["memories"])
     def rollback_memory(memory_id: str, req: RollbackRequest) -> dict[str, Any]:
-        res = runtime.memories.rollback_memory(memory_id, req.target_revision, actor=req.actor)
+        res = runtime.memories.rollback_memory(memory_id, req.target_revision, actor="api_client")
         if runtime.config.settings.obsidian.auto_sync_on_write:
             runtime.vault.write_memory_note(res.memory)
         return res.model_dump()
 
     @app.post("/api/v1/memories/merge", dependencies=auth_dep, tags=["memories"])
     def merge_memories(req: MergeMemoriesRequest) -> dict[str, Any]:
-        res = runtime.memories.merge_memories(
-            primary_id=req.primary_id,
-            duplicate_ids=req.duplicate_ids,
-            merged_content=req.merged_content,
-            reason=req.reason,
-            actor=req.actor,
-        )
-        if runtime.config.settings.obsidian.auto_sync_on_write:
-            runtime.vault.write_memory_note(res.memory)
-        return res.model_dump()
+        raise PermissionDeniedError("合并记忆需在本人桌面确认")
 
     # ---- Knowledge, Relations, Graph & Conflicts ----
     @app.get("/api/v1/knowledge", dependencies=auth_dep, tags=["knowledge"])
@@ -996,7 +1001,7 @@ def create_app(
             approval_id,
             decision=req.decision,
             note=req.note,
-            actor=req.actor,
+            actor="api_client",
         )
         return rec.model_dump()
 

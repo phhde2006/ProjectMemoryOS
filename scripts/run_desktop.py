@@ -94,33 +94,9 @@ def _detach_console_if_requested(argv: list[str]) -> list[str]:
 def main() -> int:
     try:
         qt_argv = _detach_console_if_requested(sys.argv)
-        _set_windows_app_id()
-
-        from PySide6.QtGui import QIcon
-        from PySide6.QtWidgets import QApplication
-
-        from app.core.container import MemoryOSRuntime
-        from app.desktop.main_window import ProjectMemoryMainWindow
-        from app.desktop.service_bridge import DesktopServiceBridge
-
-        app = QApplication(qt_argv)
-        app.setApplicationName("Project Memory OS")
-        if APP_ICON_PATH.is_file():
-            app_icon = QIcon(str(APP_ICON_PATH))
-            app.setWindowIcon(app_icon)
-        else:
-            app_icon = None
-
-        runtime = MemoryOSRuntime.from_root(PROJECT_ROOT, start_jobs=True)
-        try:
-            bridge = DesktopServiceBridge(runtime)
-            window = ProjectMemoryMainWindow(bridge, enable_auto_refresh=True)
-            if app_icon is not None:
-                window.setWindowIcon(app_icon)
-            window.show()
-            return int(app.exec())
-        finally:
-            runtime.close()
+        from app.cli import desktop_main
+        os.environ.setdefault("PMOS_PROJECT_ROOT", str(PROJECT_ROOT))
+        return desktop_main(qt_argv[1:])
     except Exception as exc:  # noqa: BLE001
         _notify_launch_error(exc)
         return 1

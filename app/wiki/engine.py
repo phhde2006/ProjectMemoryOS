@@ -405,7 +405,11 @@ class LLMWikiEngine:
         preferred_provider: str | None = None,
         extract_memories: bool = False,
         actor: str = "llm_wiki",
+        observe=None,
+        store=None,
     ) -> WikiIngestResult:
+        step = observe or (lambda *args, **kwargs: None)
+        step(2)
         # 步骤 2：敏感内容硬拦截（绝不将私钥/凭据送入 Wiki 或外部 AI）
         screen = self._screener.screen_text(f"{doc.title}\n{doc.text}")
         if screen.is_blocked:
@@ -420,11 +424,13 @@ class LLMWikiEngine:
                 f"材料检测到敏感凭据或密钥特征，已拒绝进入 LLM Wiki 流水线: {', '.join(screen.findings)}"
             )
 
+        step(3)
         # 步骤 3：保存原始材料与 01-Sources 索引页
         source_rec, dedup = self._save_source_material(doc, project_id=project_id)
 
+        step(4, source=source_rec.id, dedup=dedup)
         # 步骤 4 & 5：AI 理解与知识提取（或透明确定性离线降级）
-        ai_active = bool(use_ai and self._ai.has_any_configured_provider())
+        ai_active = bool(use_ai and screen.allow_ai_processing and self._ai.has_any_configured_provider())
         extraction_mode = "deterministic_offline"
         is_ai_inferred = False
         extracted: WikiKnowledgeExtractionOutput
@@ -456,6 +462,7 @@ class LLMWikiEngine:
         else:
             extracted = self._deterministic_extract(doc, source_rec.vault_source_path)
 
+        step(5, mode=extraction_mode, fallback=use_ai and not is_ai_inferred)
         # 强制保留原始来源引用（防止 AI 丢失溯源）
         base_citation = f"[[{source_rec.vault_source_path}]] — {doc.origin_uri or doc.title} (sha256:{doc.content_hash[:12]})"
         citations = list(dict.fromkeys([base_citation, *extracted.source_citations]))
@@ -469,7 +476,8 @@ class LLMWikiEngine:
             )
         final_content = "\n\n".join(s for s in body_sections if s.strip())
 
-        knowledge_rec = self._knowledge.create_knowledge(
+        write_record = store or self._knowledge.create_knowledge
+        knowledge_rec = write_record(
             title=extracted.title,
             content=final_content,
             knowledge_type=extracted.knowledge_type,
@@ -491,6 +499,7 @@ class LLMWikiEngine:
             actor=actor,
         )
 
+        step(6)
         # 步骤 6：检索现有相关知识
         search_query = " ".join([extracted.title, *extracted.core_concepts[:5]]).strip()
         existing_candidates = [
@@ -506,6 +515,7 @@ class LLMWikiEngine:
                     existing_candidates.append(recent)
                     seen_ids.add(recent.id)
 
+        step(7)
         # 步骤 7 & 8：有依据的关系识别与冲突检测
         relations_created: list[KnowledgeRelationRecord] = []
         conflicts_detected: list[KnowledgeConflictRecord] = []
@@ -556,6 +566,7 @@ class LLMWikiEngine:
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning("AI 关系识别失败，切换至确定性规则关联", extra={"error": str(exc)})
 
+            step(8)
             try:
                 conf_res = _run_coro_sync(
                     self._ai.detect_conflicts(
@@ -603,6 +614,7 @@ class LLMWikiEngine:
             relations_created.extend(off_rels)
             conflicts_detected.extend(off_confs)
 
+        step(8)
         # 可选：提取候选个人记忆（强制标记为 C 级 ai_inferred，绝不自动升级为 A 级 user_stated）
         candidate_memories: list[PersonalMemoryRecord] = []
         if extract_memories and ai_active and is_ai_inferred:
@@ -632,6 +644,7 @@ class LLMWikiEngine:
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning("AI 候选个人记忆提取失败", extra={"error": str(exc)})
 
+        step(9)
         # 步骤 9：生成 Markdown 笔记并更新知识图谱总览与 Homepage
         refreshed_k = self._knowledge.get_knowledge(knowledge_rec.id) or knowledge_rec
         vault_path = self._vault.write_knowledge_note(refreshed_k, relations=relations_created)

@@ -53,6 +53,7 @@ AI_EXPENSIVE_JOB_TYPES: frozenset[JobType] = frozenset(
         JobType.AI_SUMMARIZATION,
         JobType.KNOWLEDGE_EXTRACTION,
         JobType.WIKI_INGEST,
+        JobType.INBOX_PROCESS,
     }
 )
 
@@ -241,6 +242,17 @@ class BackgroundJobManager:
                 if existing is not None:
                     return self._row_to_record(existing), False
 
+            if job_type in (JobType.NOTION_SYNC, JobType.BACKUP, JobType.VAULT_SYNC):
+                existing = conn.execute(
+                    "SELECT * FROM jobs WHERE job_type=? AND status IN ('pending','running','retry_scheduled') LIMIT 1",
+                    (job_type.value,),
+                ).fetchone()
+                if existing:
+                    before = self._row_to_record(existing)
+                    if any(before.payload.get(k) != payload_dict.get(k) for k in
+                           ("target_dir", "verify_only", "pull_only", "retry_failed_only", "full_sync", "resolution", "entity_id", "expected_rev")):
+                        raise ValidationError("该通道正在处理另一项任务")
+                    return before, False
             conn.execute(
                 """
                 INSERT INTO jobs (
@@ -425,6 +437,10 @@ class BackgroundJobManager:
         with self._lock:
             if self._running:
                 return
+            from app.workbench.lock import exclusive
+            self._lease = exclusive(self._db.db_path, "worker")
+            if self._lease is None:
+                return
             if recover_on_start:
                 self.recover_interrupted_jobs()
             self._stop_event.clear()
@@ -458,6 +474,7 @@ class BackgroundJobManager:
             sched.join(timeout=timeout)
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=False)
+        self._lease.close()
 
     def wait_for_job(self, job_id: str, *, timeout: float = 15.0) -> JobRecord:
         """轮询等待任务到达终态（常用于集成测试与同步调用方）。"""

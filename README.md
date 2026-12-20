@@ -10,7 +10,7 @@
 [![Release](https://img.shields.io/badge/release-v2.1.0-2F4A8A?style=flat-square)](https://github.com/phhde2006/ProjectMemoryOS/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-475569?style=flat-square)](#立即下载与安装)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3B6B9B?style=flat-square)](#方式二源码安装与开发运行)
-[![UI](https://img.shields.io/badge/PySide6-15%20Views%20·%20Warm%20Paper-8B6F47?style=flat-square)](#桌面端工作站与三端自动守护)
+[![UI](https://img.shields.io/badge/PySide6-Daylight%20Workbench-8B6F47?style=flat-square)](#桌面端工作站与三端自动守护)
 [![MCP](https://img.shields.io/badge/FastMCP-39%20Tools-2E7D5B?style=flat-square)](#跨-ai-共享记忆协议mcp--rest-api)
 [![Backup](https://img.shields.io/badge/Backup-AES--256--GCM%203--2--1-7C3AED?style=flat-square)](#安全隐私与-3-2-1-加密灾备)
 
@@ -24,11 +24,19 @@
 
 ---
 
-## 核心特性（v2.1.0）
+## 主分支预览 · 白昼瓷釉星仪工坊
 
-- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`007` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
+源码版默认打开可轻拨的昼光星仪。点选项目查看读签，按 `Ctrl+K` 找一条记忆或一份标本，按 `Esc` 回到上一个工作面。工作台随仓库附带离线资源，日常启动无需 Node.js。
+
+[启动与构建说明](workbench/README.md) · [前端设计稿](docs/FRONTEND_CREATIVE_DESIGN_SPEC.md) · [实际操作清单](app/workbench/routes.py)
+
+> GitHub 上已有的 `v2.1.0` 安装包和便携包仍使用经典界面。下方源码安装脚本与首次运行会执行增量迁移 `008`–`011`。接入现有数据前请先确认有可恢复的近期加密备份。`--classic` 只切换界面，两个入口共用数据库。
+
+## 核心特性
+
+- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`011` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
 - **跨 AI 统一记忆与资产中枢**：内置 **FastMCP 2.0（39 个标准化工具，4 级显式权限，零破坏性删除工具）** 与 **FastAPI `/api/v1` 本机回环接口**，实现多 AI 跨对话精准召回与受控沉淀。
-- **「暖灰纸感工作站」原生桌面端（Phase B1 · 15 视图）**：基于 `PySide6-Essentials` 打造的清爽低噪中文工作台——5 组线性 SVG 图标导航（含运维组折叠与实时角标）、4px 语义色边卡片与时间线、非侵入式 Toast 轻提示、交互式矢量知识图谱与高 DPI 资产预览。
+- **经典桌面端「暖灰纸感工作站」（Phase B1 · 15 视图）**：基于 `PySide6-Essentials` 打造的清爽低噪中文工作台——5 组线性 SVG 图标导航（含运维组折叠与实时角标）、4px 语义色边卡片与时间线、非侵入式 Toast 轻提示、交互式矢量知识图谱与高 DPI 资产预览。
 - **三端自动同步与灾备组件**：总览仪表盘内置统一守护面板，支持 **Obsidian Vault 双向同步 / Notion 六库云端镜像 / D 盘 AES-256-GCM 加密备份** 的独立开关、持久化周期、防重入后台排队、60 秒低频巡检与一键全同步。
 - **人际关系表（Personal CRM）**：独立记录遇见的人及其昵称、关系圈子、1–5 星亲密度、喜好、雷区/忌讳、性格特点、工作协作偏好与互动时间线，配套 5 个 MCP 工具与 Obsidian `04-People/` 单向导出。
 - **Obsidian 9 目录 Vault + 3D Galaxy View 星团**：自动生成 `Homepage.md`、`aliases` 防幽灵双链与主题星团索引，支持与 Web Clipper、Homepage、Galaxy View 插件协同。
@@ -88,18 +96,20 @@ Get-Content .\SHA256SUMS.txt
 git clone https://github.com/phhde2006/ProjectMemoryOS.git
 cd ProjectMemoryOS
 
-# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001-007 迁移与自检
+# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–011 迁移与自检
 #    国内网络推荐附加 -UseTsinghuaMirror
 .\scripts\install.ps1 -UseTsinghuaMirror -IncludeDev
 
 # 2. 日常启动（按需选择模式）
-.\scripts\start.ps1 -Mode desktop                # 启动 15 视图原生中文桌面端
+.\scripts\start.ps1 -Mode desktop                # 启动记忆工坊
+.\.venv\Scripts\python.exe scripts\run_desktop.py --classic  # 使用经典界面
 .\scripts\start.ps1 -Mode all -InitToken         # 同时启动本机回环 REST API + 桌面端
 .\scripts\start.ps1 -Mode mcp                    # 启动 FastMCP Server (stdio, 39 工具)
 .\scripts\start.ps1 -Mode doctor -ExportDiagnostics  # 健康体检并导出脱敏诊断包
 
-# 3. 运行全量自动化回归测试（81 项用例）
+# 3. 运行自动化回归与隔离界面验收
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -B workbench\smoke.py
 ```
 
 > 若系统提示 PowerShell 脚本执行策略受限，可先运行一次：`Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`。
@@ -119,14 +129,14 @@ cd ProjectMemoryOS
 ```mermaid
 flowchart TB
     subgraph L6["L6 交互展示与分发层"]
-        GUI["PySide6 桌面端（15 视图 · 方案 B1 暖灰纸感 · 三端自动同步组件）"]
+        GUI["PySide6 桌面端 · 白昼星仪工坊 / 经典界面"]
         OBS["Obsidian 客户端（9 目录 Vault + Homepage + 3D Galaxy View）"]
         CLI["独立打包程序（ProjectMemoryOS.exe / pmos.exe）& 运维脚本"]
         AI_CLIENTS["跨 AI 客户端（Antigravity / Codex / ChatGPT / Gemini / OpenCode）"]
     end
 
     subgraph L5["L5 跨 AI 交互与云端镜像层"]
-        BR["DesktopServiceBridge（UI 零直连 SQL · 凭据全脱敏）"]
+        BR["工作台 QWebChannel 与进程内 ASGI / 经典 DesktopServiceBridge"]
         MCP["FastMCP Server 2.0（39 工具 · 4 级权限 · 零破坏删除）"]
         API["FastAPI REST API（127.0.0.1 /api/v1 · DPAPI 鉴权）"]
         NOTION["NotionSyncEngine 2.0（6 库双向推拉 · UTC 基准防误判）"]
@@ -146,7 +156,7 @@ flowchart TB
     end
 
     subgraph L2["L2 权威混合存储与灾备层"]
-        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001-007）"]
+        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–011）"]
         CAS["SHA-256 不可变对象存储（CAS）"]
         VAULT["Obsidian 9 目录 Vault 双向同步"]
         BKP["AES-256-GCM 密钥分离 3-2-1 加密备份（默认 D 盘）"]
@@ -172,7 +182,9 @@ flowchart TB
 
 ## 桌面端工作站与三端自动守护
 
-桌面端采用 **方案 B1「温润笔记感」暖灰纸感视觉体系**（暖底 `#F5F3EF`、实色暖灰侧栏 `#EDEAE4`、纸白浮起卡片 `#FFFDF9`、墨蓝主操作色 `#2F4A8A`），全部 15 个导航视图按 5 组清晰分区，并支持将低频系统运维组一键折叠：
+**记忆工坊** 提供星仪、项目、记忆、灯箱、知识、人脉、信号桥、同步和检修九个工作面。记忆升为 A 级需要逐条核对和原生确认。灯箱引用具体版本，知识桌按九步显示手稿进度。凭据配置与恢复从经典界面进入。
+
+**经典桌面端** 采用 **方案 B1「温润笔记感」暖灰纸感视觉体系**（暖底 `#F5F3EF`、实色暖灰侧栏 `#EDEAE4`、纸白浮起卡片 `#FFFDF9`、墨蓝主操作色 `#2F4A8A`），全部 15 个导航视图按 5 组清晰分区，并支持将低频系统运维组一键折叠：
 
 | 导航分组 | 包含视图 | 核心职责 |
 | :--- | :--- | :--- |
@@ -185,6 +197,8 @@ flowchart TB
 ---
 
 ## 跨 AI 共享记忆协议（MCP + REST API）
+
+源码版工作台通过 Qt WebChannel 调用进程内的私有接口，未新增网络监听。独立 HTTP API 只接受本机 `127.0.0.1` 上主机和端口匹配且不含 `Origin` 的客户端请求。外部调用不能代替本人确认记忆升级。
 
 - **FastMCP Server（39 工具）**：
   - 资产与项目检索/登记/复用分析（`search_assets`, `get_asset`, `register_asset`, `find_reusable_components`, `project_search`, `project_read`, `project_update` 等）
@@ -248,7 +262,7 @@ data/vault/
 ProjectMemoryOS/
 ├── app/                # 核心应用包（v2.1.0）
 │   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、诊断、项目管理、资产/版本、审计、任务队列与容器
-│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001-007）、SHA-256 CAS
+│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–011）、SHA-256 CAS
 │   ├── retrieval/      # FTS5 + 中文双字词元联合检索引擎
 │   ├── discovery/      # 受控目录扫描、Watchdog 实时监控、排除规则与视觉策展器
 │   ├── ingestion/      # 多源文档/网页/聊天/历史项目只读解析
@@ -265,13 +279,15 @@ ProjectMemoryOS/
 │   ├── security/       # Windows DPAPI 凭据库与双层敏感内容拦截
 │   ├── api/            # FastAPI 本机回环统一记忆 REST API（/api/v1）
 │   ├── mcp/            # FastMCP 39 工具与 4 级权限矩阵
-│   ├── desktop/        # PySide6 原生中文桌面端（15 视图 · B1 暖灰纸感 · 三端同步组件 · 零直连 SQL）
+│   ├── desktop/        # PySide6 桌面壳、内嵌资源和经典视图
+│   ├── workbench/      # 工作台私有接口、预览、授权与事件
 │   └── cli.py          # 统一命令入口（pmos + pmos-init/doctor/api/mcp/desktop/search/backup）
 ├── config/             # 脱敏默认 YAML 配置与 MCP 客户端模板
-├── migrations/         # 非破坏性 SQL 迁移脚本（001–007，SHA-256 防篡改）
+├── migrations/         # 非破坏性 SQL 迁移脚本（001–011，SHA-256 防篡改）
 ├── packaging/          # Windows 打包入口、PyInstaller 多入口 spec 与 Inno Setup 6 安装向导脚本
 ├── scripts/            # install.ps1 / start.ps1 / build_release.ps1 / doctor.py 等运维与打包脚本
-├── tests/              # 22 个全隔离自动化测试模块（81 项用例 100% 通过）
+├── tests/              # 24 个自动化测试模块（94 项用例）
+├── workbench/          # React、TypeScript 源码、锁文件、资源构建与离屏验收
 ├── docs/               # 架构、迁移、API、MCP、部署、使用、灾备与外部接入全套指南
 ├── CHANGELOG.md        # 完整版本变更日志（与 docs/CHANGELOG.md 同步）
 └── PROJECT_REPORT.md   # 中文项目汇报总览（含六层架构图、调用链、测试与修改记录）
@@ -280,6 +296,8 @@ ProjectMemoryOS/
 ---
 
 ## 完整文档索引
+
+- **记忆工坊** · [日常操作与离线构建](workbench/README.md) · [设计目标与验收标准](docs/FRONTEND_CREATIVE_DESIGN_SPEC.md)
 
 - **总览与发布**：[版本变更日志（CHANGELOG.md）](CHANGELOG.md) · [项目中文汇报（PROJECT_REPORT.md）](PROJECT_REPORT.md) · [测试与恢复演练报告（TEST_REPORT.md）](docs/TEST_REPORT.md)
 - **架构与协议**：[2.0 六层总体架构](docs/ARCHITECTURE_V2.md) · [数据库无损迁移方案](docs/DATABASE_MIGRATION.md) · [统一 Memory REST API 规范](docs/API_DESIGN.md) · [跨 AI MCP Server 设计](docs/MCP_DESIGN.md) · [个人知识模型与图谱 Schema](docs/KNOWLEDGE_SCHEMA.md)
