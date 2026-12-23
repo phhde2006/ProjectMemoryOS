@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -33,9 +34,14 @@ def create_mcp_server(
     mcp = FastMCP(
         name="project-memory-os",
         instructions=(
-            "Project Memory OS 个人跨项目 AI 资产与知识基础设施 MCP Server。"
-            "严格遵循只读保护原文件、版本级验证隔离、敏感内容拦截与分级权限策略。"
-            "耗时扫描与同步操作将异步返回 job_id，请通过 get_job_status 追踪状态。"
+            "Project Memory OS 个人跨项目 AI 资产与长期记忆中枢 MCP Server。\n"
+            "【第一要义：省 Token、先只读摸底、再精准深读】\n"
+            "1. 开局可读取只读资源：`pmos://guide`（操作手册）、`pmos://taxonomy`（9 大资产分类统计）、"
+            "`pmos://profile/brief`（用户底色偏好）、`pmos://projects/active`（活跃项目清单）。\n"
+            "2. 检索资产默认使用 `search_assets(..., scope='curated', view='index')` 仅聚焦核心精选资产并返回精简索引；"
+            "需要统计摸底传 `view='counts'`；只有找 PPT 模板或复用大宗素材时才传 `scope='ppt_library'`；"
+            "选中 1~3 条后再调用 `get_asset` / `get_asset_usage_guide` 深读详情。\n"
+            "3. 严格遵守只读保护原文件、严禁伪造 `user_stated` 记忆、知识必附出处、敏感内容拦截与分级权限策略。"
         ),
         host=host,
         port=port,
@@ -45,7 +51,10 @@ def create_mcp_server(
 
     @mcp.tool(
         name="search_assets",
-        description="检索跨项目资产库（支持自然语言/中文关键词、精确 ID/Hash/名称、文件名、项目、标签、类型、验证状态与最低复用分筛选）。",
+        description=(
+            "检索跨项目资产库（默认 scope='curated' 仅查核心精选，view='index' 返回省 Token 索引）。"
+            "找 PPT 模板请传 scope='ppt_library'；支持 9 大业务分类 facet、any_tags/exclude_tags、offset 分页与 view='counts'|'index'|'full'。"
+        ),
     )
     def search_assets(
         query: str | None = None,
@@ -56,10 +65,18 @@ def create_mcp_server(
         project_id: str | None = None,
         project_name: str | None = None,
         tags: list[str] | None = None,
+        any_tags: list[str] | None = None,
+        exclude_tags: list[str] | None = None,
         asset_type: str | None = None,
         validation_status: str | None = None,
         min_reusability_score: float | None = None,
+        scope: str | None = None,
+        facet: str | None = None,
+        offset: int = 0,
         limit: int = 20,
+        view: str = "index",
+        include_facets: bool = True,
+        sort_by: str = "relevance",
     ) -> dict[str, Any]:
         return tools.search_assets(
             query=query,
@@ -70,10 +87,18 @@ def create_mcp_server(
             project_id=project_id,
             project_name=project_name,
             tags=tags,
+            any_tags=any_tags,
+            exclude_tags=exclude_tags,
             asset_type=asset_type,
             validation_status=validation_status,
             min_reusability_score=min_reusability_score,
+            scope=scope,
+            facet=facet,
+            offset=offset,
             limit=limit,
+            view=view,
+            include_facets=include_facets,
+            sort_by=sort_by,
         )
 
     @mcp.tool(
@@ -85,7 +110,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="search_projects",
-        description="检索或列出项目记忆库中的所有项目（支持关键词与状态过滤）。",
+        description="[兼容别名，推荐优先使用 project_search] 检索或列出项目记忆库中的所有项目（支持关键词与状态过滤）。",
     )
     def search_projects(
         query: str | None = None,
@@ -96,7 +121,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="get_project_context",
-        description="聚合指定项目的完整上下文：项目概览、归属资产、已验证资产数、可复用知识与近期 Agent 会话。",
+        description="[兼容别名，推荐优先使用 project_read] 聚合指定项目的完整上下文：项目概览、归属资产、已验证资产数、可复用知识与近期 Agent 会话。",
     )
     def get_project_context(project_id: str, max_assets: int = 30) -> dict[str, Any]:
         return tools.get_project_context(project_id=project_id, max_assets=max_assets)
@@ -110,7 +135,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="search_knowledge",
-        description="在可复用技术知识库中检索经验、架构决策、排错结论与适用局限说明。",
+        description="[兼容别名，推荐优先使用 knowledge_search] 在可复用技术知识库中检索经验、架构决策、排错结论与适用局限说明。",
     )
     def search_knowledge(
         query: str = "",
@@ -200,7 +225,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="register_knowledge",
-        description="向可复用知识库提交技术经验或排错结论（经敏感筛查且自动标记为 unverified；需 candidate_submission 权限）。",
+        description="[兼容别名，推荐优先使用 knowledge_create] 向可复用知识库提交技术经验或排错结论（经敏感筛查且自动标记为 unverified；需 candidate_submission 权限）。",
     )
     def register_knowledge(
         title: str,
@@ -756,5 +781,43 @@ def create_mcp_server(
             follow_up=follow_up,
             mood=mood,
         )
+
+    # ---------------- MCP Resources (4 只读上下文资源) ----------------
+
+    @mcp.resource(
+        "pmos://guide",
+        name="AI 操作说明",
+        description="面向 AI Agent 的 Project Memory OS 检索规范、三步漏斗与安全红线。",
+        mime_type="text/markdown",
+    )
+    def resource_ai_guide() -> str:
+        return tools.get_ai_guide_markdown()
+
+    @mcp.resource(
+        "pmos://taxonomy",
+        name="资产分类与实时统计",
+        description="9 大中文业务分类、curated/ppt_library 分舱计数与高频子标签统计。",
+        mime_type="application/json",
+    )
+    def resource_taxonomy() -> str:
+        return json.dumps(tools.get_taxonomy_resource(), ensure_ascii=False, indent=2)
+
+    @mcp.resource(
+        "pmos://profile/brief",
+        name="用户底色与已确认偏好摘要",
+        description="已通过敏感过滤的用户确认底色记忆（user_stated / source_backed）摘要。",
+        mime_type="application/json",
+    )
+    def resource_profile_brief() -> str:
+        return json.dumps(tools.get_profile_brief_resource(), ensure_ascii=False, indent=2)
+
+    @mcp.resource(
+        "pmos://projects/active",
+        name="活跃项目精简清单",
+        description="所有 active 状态项目的 ID、资产数、是否大宗模板库与进展简述。",
+        mime_type="application/json",
+    )
+    def resource_active_projects() -> str:
+        return json.dumps(tools.get_active_projects_resource(), ensure_ascii=False, indent=2)
 
     return mcp, tools

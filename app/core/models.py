@@ -258,7 +258,7 @@ class VersionSummary(BaseModel):
 
 
 class SearchQuery(BaseModel):
-    """Phase 1 多维与全文检索查询条件。"""
+    """Phase 1 多维与全文检索查询条件（含 v2.1+ 分面与作用域扩展）。"""
 
     text: str | None = None
     exact_id: str | None = None
@@ -268,11 +268,16 @@ class SearchQuery(BaseModel):
     project_id: str | None = None
     project_name: str | None = None
     tags: list[str] = Field(default_factory=list)
+    any_tags: list[str] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
     match_all_tags: bool = True
     asset_type: AssetType | None = None
     validation_status: ValidationStatus | None = None
     min_reusability_score: float | None = Field(default=None, ge=0.0, le=100.0)
     related_to_asset_id: str | None = None
+    scope: str | None = None  # "curated" | "ppt_library" | "all" | None
+    facet: str | None = None  # AssetFacet value
+    sort_by: str = "relevance"  # "relevance" | "updated" | "reusability" | "verified" | "name"
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -306,3 +311,5 @@ class SearchResponse(BaseModel):
     total_count: int
     items: list[SearchResultItem] = Field(default_factory=list)
     query: SearchQuery
+    facet_counts: dict[str, int] = Field(default_factory=dict)
+    top_tags: list[dict[str, Any]] = Field(default_factory=list)

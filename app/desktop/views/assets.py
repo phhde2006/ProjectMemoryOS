@@ -1,15 +1,17 @@
-"""3. 资产库视图（Asset Library，方案 B1 · 温润笔记感）。
+"""3. 资产库视图（Asset Library，方案 B1 · 精简分级分类 + 真分页 + AI 引用）。
 
-支持：
-- 顶部常用类型 Chip 快捷筛选（全部 / 图像 / SVG / 3D / 文档 PPT / 提示词与工作流 / 代码）并与 cmb_type 双向联动
-- 多维筛选（关键词 / 类型 / 验证状态）、16:10 实线高 DPI 预览
-- 不可变版本历史、版本级验证证据录入与查看、关联资产与只读原文件定位
+第一要义（先 AI，再我）：
+- 顶部作用域分舱：默认聚焦「核心精选（curated）」，将低级大宗 PPT 模板库隔离至独立「PPT 索引库 · AI 复用」分舱，不淹没核心自建资产。
+- 左侧 9 大中文业务分类树（带实时计数，含独立的「科研与论文图例」与 `.svg` 错标纠偏）。
+- 动态二级细分标签条、智能快捷集合、真分页（每页 60 条，彻底解决 400 条硬截断）。
+- 右侧 16:10 高 DPI 预览、版本历史、版本级验证证据、关联资产与「复制给 AI 引用」按钮。
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QDialog,
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSplitter,
@@ -32,6 +36,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.classification.validation_manager import ValidationEvidenceType, ValidationOutcome
+from app.core.facets import (
+    FACET_LABELS,
+    FACET_ORDER,
+    AssetScope,
+    classify_asset_facet,
+)
 from app.core.models import AssetType, ImportMode, ValidationStatus
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import (
@@ -45,16 +55,6 @@ from app.desktop.widgets import (
     short_ts,
 )
 
-_QUICK_TYPE_CHIPS: tuple[tuple[str, AssetType | None], ...] = (
-    ("全部", None),
-    ("图像", AssetType.IMAGE),
-    ("SVG", AssetType.SVG),
-    ("3D 模型", AssetType.MODEL_3D),
-    ("PPT / 文档", AssetType.DOCUMENT),
-    ("工作流", AssetType.AGENT_WORKFLOW),
-    ("脚本", AssetType.SCRIPT),
-)
-
 _VAL_TONES: dict[str, str] = {
     "verified": "success",
     "partially_verified": "info",
@@ -63,6 +63,8 @@ _VAL_TONES: dict[str, str] = {
     "deprecated": "neutral",
     "rejected": "danger",
 }
+
+_PAGE_SIZE = 60
 
 
 class _RecordValidationDialog(QDialog):
@@ -110,24 +112,92 @@ class AssetsView(QWidget):
         self._bridge = bridge
         self._asset_ids: list[str] = []
         self._current_asset_id: str | None = None
-        self._syncing_type_filter = False
-        self._chip_buttons: list[tuple[AssetType | None, QPushButton]] = []
+        self._current_ai_ref: str = ""
+
+        # 分级浏览状态：默认聚焦核心精选，每页 60 条
+        self._current_scope: str = AssetScope.CURATED.value
+        self._current_facet: str | None = None
+        self._current_sub_tag: str | None = None
+        self._min_reusability: float | None = None
+        self._unassigned_only: bool = False
+        self._offset: int = 0
+        self._total_count: int = 0
+
+        self._syncing_filters: bool = False
+        self._sub_tag_buttons: list[QPushButton] = []
         self._setup_ui()
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 14, 20, 14)
+        root.setSpacing(8)
 
-        # 1. 顶部检索与下拉筛选栏（保留 cmb_type 与 cmb_status 向后兼容测试）
+        # 1. 作用域分舱（核心精选 / PPT 索引库 / 全部） + 常用智能集合
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(6)
+
+        self._scope_group = QButtonGroup(self)
+        self._scope_group.setExclusive(True)
+
+        self.btn_scope_curated = QPushButton("核心精选")
+        self.btn_scope_ppt = QPushButton("PPT 索引库 · AI 复用")
+        self.btn_scope_all = QPushButton("全部")
+        for idx, (btn, scope_val) in enumerate(
+            [
+                (self.btn_scope_curated, AssetScope.CURATED.value),
+                (self.btn_scope_ppt, AssetScope.PPT_LIBRARY.value),
+                (self.btn_scope_all, AssetScope.ALL.value),
+            ]
+        ):
+            btn.setCheckable(True)
+            btn.setProperty("chip", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("scope_value", scope_val)
+            if idx == 0:
+                btn.setChecked(True)
+            self._scope_group.addButton(btn, idx)
+            scope_row.addWidget(btn)
+        self._scope_group.idClicked.connect(self._on_scope_clicked)
+
+        scope_row.addSpacing(12)
+
+        self.btn_smart_verified = QPushButton("高复用已验证")
+        self.btn_smart_skills = QPushButton("自建 Skill")
+        self.btn_smart_paper = QPushButton("科研图例")
+        self.btn_smart_unassigned = QPushButton("待归属")
+        self.btn_reset_filters = QPushButton("重置")
+        for btn in (
+            self.btn_smart_verified,
+            self.btn_smart_skills,
+            self.btn_smart_paper,
+            self.btn_smart_unassigned,
+            self.btn_reset_filters,
+        ):
+            btn.setProperty("chip", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            scope_row.addWidget(btn)
+
+        self.btn_smart_verified.clicked.connect(self._apply_smart_verified)
+        self.btn_smart_skills.clicked.connect(self._apply_smart_skills)
+        self.btn_smart_paper.clicked.connect(self._apply_smart_paper)
+        self.btn_smart_unassigned.clicked.connect(self._apply_smart_unassigned)
+        self.btn_reset_filters.clicked.connect(self._reset_all_filters)
+
+        scope_row.addStretch()
+        self.lbl_count = QLabel("共 0 条资产")
+        self.lbl_count.setObjectName("MutedText")
+        scope_row.addWidget(self.lbl_count)
+        root.addLayout(scope_row)
+
+        # 2. 检索与下拉筛选栏（保留 cmb_type / cmb_status 向后兼容）
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入中文或英文关键词（如：海报、架构图、SVG、3D，回车筛选）…")
-        self.search_input.returnPressed.connect(self.refresh_data)
+        self.search_input.setPlaceholderText("输入中文或英文关键词（如：海报、论文图例、SVG、3D，回车筛选）…")
+        self.search_input.returnPressed.connect(self._reset_page_and_refresh)
 
         self.cmb_type = QComboBox()
-        self.cmb_type.addItem("全部类型", None)
+        self.cmb_type.addItem("全部底层类型", None)
         for at in AssetType:
             self.cmb_type.addItem(ASSET_TYPE_LABELS.get(at.value, at.value), at)
         self.cmb_type.currentIndexChanged.connect(self._on_cmb_type_changed)
@@ -136,7 +206,14 @@ class AssetsView(QWidget):
         self.cmb_status.addItem("全部状态", None)
         for st in ValidationStatus:
             self.cmb_status.addItem(VALIDATION_STATUS_LABELS.get(st.value, st.value), st)
-        self.cmb_status.currentIndexChanged.connect(self.refresh_data)
+        self.cmb_status.currentIndexChanged.connect(self._reset_page_and_refresh)
+
+        self.cmb_sort = QComboBox()
+        self.cmb_sort.addItem("最近更新", "updated")
+        self.cmb_sort.addItem("复用分优先", "reusability")
+        self.cmb_sort.addItem("已验证优先", "verified")
+        self.cmb_sort.addItem("按名称", "name")
+        self.cmb_sort.currentIndexChanged.connect(self._reset_page_and_refresh)
 
         btn_import = QPushButton("+ 导入本地资产")
         btn_import.setProperty("primary", True)
@@ -145,45 +222,77 @@ class AssetsView(QWidget):
         bar.addWidget(self.search_input, 2)
         bar.addWidget(self.cmb_type)
         bar.addWidget(self.cmb_status)
+        bar.addWidget(self.cmb_sort)
         bar.addWidget(btn_import)
         root.addLayout(bar)
 
-        # 2. 常用视觉与工具类型 Chip 快捷筛选条
-        chip_row = QHBoxLayout()
-        chip_row.setSpacing(6)
-        self._chip_group = QButtonGroup(self)
-        self._chip_group.setExclusive(True)
-        for idx, (label, atype) in enumerate(_QUICK_TYPE_CHIPS):
-            chip = QPushButton(label)
-            chip.setCheckable(True)
-            chip.setProperty("chip", True)
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            if idx == 0:
-                chip.setChecked(True)
-            self._chip_group.addButton(chip, idx)
-            self._chip_buttons.append((atype, chip))
-            chip_row.addWidget(chip)
-        self._chip_group.idClicked.connect(self._on_chip_clicked)
+        # 3. 动态二级细分标签条（随当前作用域与大类联动）
+        sub_bar = QWidget()
+        self._sub_tag_layout = QHBoxLayout(sub_bar)
+        self._sub_tag_layout.setContentsMargins(0, 0, 0, 0)
+        self._sub_tag_layout.setSpacing(6)
+        self._lbl_sub_prefix = QLabel("细分标签：")
+        self._lbl_sub_prefix.setObjectName("MutedText")
+        self._sub_tag_layout.addWidget(self._lbl_sub_prefix)
+        self._sub_tag_layout.addStretch()
+        root.addWidget(sub_bar)
 
-        chip_row.addStretch()
-        self.lbl_count = QLabel("共 0 条资产")
-        self.lbl_count.setObjectName("MutedText")
-        chip_row.addWidget(self.lbl_count)
-        root.addLayout(chip_row)
-
-        # 3. 左右分栏
+        # 4. 三栏主体：左（9 大业务分类） | 中（资产表 + 真分页） | 右（预览与详情）
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        self.assets_table = QTableWidget()
-        configure_table(self.assets_table, ["资产名称", "类型", "验证状态", "版本", "复用分"])
-        self.assets_table.setColumnWidth(0, 196)
-        self.assets_table.setColumnWidth(1, 102)
-        self.assets_table.setColumnWidth(2, 86)
-        self.assets_table.setColumnWidth(3, 46)
-        self.assets_table.itemSelectionChanged.connect(self._on_select_asset)
-        splitter.addWidget(self.assets_table)
+        # 4a. 左侧 9 大中文业务分类栏
+        facet_card = QFrame()
+        facet_card.setObjectName("Card")
+        facet_card.setMinimumWidth(168)
+        facet_card.setMaximumWidth(220)
+        f_layout = QVBoxLayout(facet_card)
+        f_layout.setContentsMargins(8, 10, 8, 10)
+        f_layout.setSpacing(6)
 
-        # 右侧预览与详情面板
+        lbl_facet_title = QLabel("业务大类")
+        lbl_facet_title.setObjectName("SectionTitle")
+        f_layout.addWidget(lbl_facet_title)
+
+        self.facet_list = QListWidget()
+        self.facet_list.setObjectName("FacetList")
+        self.facet_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.facet_list.itemClicked.connect(self._on_facet_item_clicked)
+        f_layout.addWidget(self.facet_list, 1)
+        splitter.addWidget(facet_card)
+
+        # 4b. 中栏表格 + 真分页条
+        table_container = QWidget()
+        t_layout = QVBoxLayout(table_container)
+        t_layout.setContentsMargins(0, 0, 0, 0)
+        t_layout.setSpacing(6)
+
+        self.assets_table = QTableWidget()
+        configure_table(self.assets_table, ["资产名称", "业务分类", "验证状态", "版本", "复用分"])
+        self.assets_table.setColumnWidth(0, 188)
+        self.assets_table.setColumnWidth(1, 114)
+        self.assets_table.setColumnWidth(2, 78)
+        self.assets_table.setColumnWidth(3, 44)
+        self.assets_table.itemSelectionChanged.connect(self._on_select_asset)
+        t_layout.addWidget(self.assets_table, 1)
+
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.btn_prev_page = QPushButton("上一页")
+        self.btn_prev_page.clicked.connect(self._prev_page)
+        self.lbl_page_info = QLabel("第 1 / 1 页 · 共 0 条")
+        self.lbl_page_info.setObjectName("MutedText")
+        self.btn_next_page = QPushButton("下一页")
+        self.btn_next_page.clicked.connect(self._next_page)
+
+        pager.addWidget(self.btn_prev_page)
+        pager.addStretch()
+        pager.addWidget(self.lbl_page_info)
+        pager.addStretch()
+        pager.addWidget(self.btn_next_page)
+        t_layout.addLayout(pager)
+        splitter.addWidget(table_container)
+
+        # 4c. 右侧预览与详情面板
         right_card = QFrame()
         right_card.setObjectName("Card")
         r_layout = QVBoxLayout(right_card)
@@ -208,18 +317,24 @@ class AssetsView(QWidget):
 
         self.badge_status = Badge("", "neutral", right_card)
         self.badge_status.setVisible(False)
+
+        self.btn_copy_ai_ref = QPushButton("复制给 AI")
+        self.btn_copy_ai_ref.setEnabled(False)
+        self.btn_copy_ai_ref.setToolTip("复制精简引用标签，粘贴给 AI 即可精准定位该资产")
+        self.btn_copy_ai_ref.clicked.connect(self._copy_ai_reference)
+
         self.btn_validate = QPushButton("录入验证")
         self.btn_validate.setEnabled(False)
         self.btn_validate.clicked.connect(self._record_validation_action)
 
         header_row.addLayout(name_col, 1)
         header_row.addWidget(self.badge_status, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_row.addWidget(self.btn_copy_ai_ref)
         header_row.addWidget(self.btn_validate)
         r_layout.addLayout(header_row)
 
         self.detail_tabs = QTabWidget()
 
-        # Tab 1: 概览、来源路径与使用说明
         overview_tab = QWidget()
         ov_layout = QVBoxLayout(overview_tab)
         ov_layout.setContentsMargins(0, 4, 0, 0)
@@ -228,7 +343,6 @@ class AssetsView(QWidget):
         ov_layout.addWidget(self.txt_overview)
         self.detail_tabs.addTab(overview_tab, "概览与说明")
 
-        # Tab 2: 不可变版本历史
         self.versions_table = QTableWidget()
         configure_table(self.versions_table, ["版本", "文件大小", "SHA-256 摘要", "变更说明", "创建时间"])
         self.versions_table.setColumnWidth(0, 55)
@@ -236,14 +350,12 @@ class AssetsView(QWidget):
         self.versions_table.setColumnWidth(2, 140)
         self.detail_tabs.addTab(self.versions_table, "版本历史")
 
-        # Tab 3: 版本级验证记录
         self.validations_table = QTableWidget()
         configure_table(self.validations_table, ["证据类型", "结论", "运行环境", "说明", "时间"])
         self.validations_table.setColumnWidth(0, 120)
         self.validations_table.setColumnWidth(1, 70)
         self.detail_tabs.addTab(self.validations_table, "验证记录")
 
-        # Tab 4: 关联资产
         self.related_table = QTableWidget()
         configure_table(self.related_table, ["关联资产名称", "类型", "关系", "方向"])
         self.related_table.setColumnWidth(0, 210)
@@ -251,42 +363,121 @@ class AssetsView(QWidget):
 
         r_layout.addWidget(self.detail_tabs, 1)
         splitter.addWidget(right_card)
-        splitter.setSizes([520, 580])
+        splitter.setSizes([188, 490, 520])
         root.addWidget(splitter, 1)
 
-    def _on_chip_clicked(self, idx: int) -> None:
-        if self._syncing_type_filter or not (0 <= idx < len(self._chip_buttons)):
+    # ------------------------------------------------------------------
+    # 筛选与分页事件
+    # ------------------------------------------------------------------
+    def _reset_page_and_refresh(self) -> None:
+        if self._syncing_filters:
             return
-        target_type = self._chip_buttons[idx][0]
-        self._syncing_type_filter = True
-        try:
-            for i in range(self.cmb_type.count()):
-                if self.cmb_type.itemData(i) == target_type:
-                    self.cmb_type.setCurrentIndex(i)
-                    break
-        finally:
-            self._syncing_type_filter = False
+        self._offset = 0
+        self.refresh_data()
+
+    def _on_scope_clicked(self, idx: int) -> None:
+        if self._syncing_filters:
+            return
+        btn = self._scope_group.button(idx)
+        if btn is None:
+            return
+        self._current_scope = str(btn.property("scope_value") or AssetScope.CURATED.value)
+        self._current_sub_tag = None
+        self._offset = 0
         self.refresh_data()
 
     def _on_cmb_type_changed(self) -> None:
-        if self._syncing_type_filter:
+        if self._syncing_filters:
             return
-        selected = self.cmb_type.currentData()
-        self._syncing_type_filter = True
+        # 底层 AssetType 筛选变化时自动解除冲突大类
+        self._current_facet = None
+        self._current_sub_tag = None
+        self._offset = 0
+        self.refresh_data()
+
+    def _on_facet_item_clicked(self, item: QListWidgetItem) -> None:
+        if self._syncing_filters:
+            return
+        selected_facet = item.data(Qt.ItemDataRole.UserRole)
+        self._current_facet = selected_facet if selected_facet else None
+        self._current_sub_tag = None
+        self._offset = 0
+        self.refresh_data()
+
+    def _on_sub_tag_clicked(self, tag_name: str) -> None:
+        if self._current_sub_tag == tag_name:
+            self._current_sub_tag = None
+        else:
+            self._current_sub_tag = tag_name
+        self._offset = 0
+        self.refresh_data()
+
+    def _apply_smart_verified(self) -> None:
+        self._syncing_filters = True
         try:
-            matched = False
-            for atype, btn in self._chip_buttons:
-                if atype == selected:
-                    btn.setChecked(True)
-                    matched = True
+            self._current_scope = AssetScope.CURATED.value
+            self.btn_scope_curated.setChecked(True)
+            self._current_facet = None
+            self._current_sub_tag = None
+            self._unassigned_only = False
+            self._min_reusability = 80.0
+            for i in range(self.cmb_status.count()):
+                if self.cmb_status.itemData(i) == ValidationStatus.VERIFIED:
+                    self.cmb_status.setCurrentIndex(i)
                     break
-            if not matched:
-                self._chip_group.setExclusive(False)
-                for _atype, btn in self._chip_buttons:
-                    btn.setChecked(False)
-                self._chip_group.setExclusive(True)
+            for i in range(self.cmb_sort.count()):
+                if self.cmb_sort.itemData(i) == "reusability":
+                    self.cmb_sort.setCurrentIndex(i)
+                    break
         finally:
-            self._syncing_type_filter = False
+            self._syncing_filters = False
+        self._offset = 0
+        self.refresh_data()
+
+    def _apply_smart_skills(self) -> None:
+        self._reset_all_filters(refresh=False)
+        self._current_facet = "skill_code"
+        self.refresh_data()
+
+    def _apply_smart_paper(self) -> None:
+        self._reset_all_filters(refresh=False)
+        self._current_facet = "paper_chart"
+        self.refresh_data()
+
+    def _apply_smart_unassigned(self) -> None:
+        self._reset_all_filters(refresh=False)
+        self._unassigned_only = True
+        self.refresh_data()
+
+    def _reset_all_filters(self, *, refresh: bool = True) -> None:
+        self._syncing_filters = True
+        try:
+            self._current_scope = AssetScope.CURATED.value
+            self.btn_scope_curated.setChecked(True)
+            self._current_facet = None
+            self._current_sub_tag = None
+            self._min_reusability = None
+            self._unassigned_only = False
+            self._offset = 0
+            self.search_input.clear()
+            self.cmb_type.setCurrentIndex(0)
+            self.cmb_status.setCurrentIndex(0)
+            self.cmb_sort.setCurrentIndex(0)
+        finally:
+            self._syncing_filters = False
+        if refresh:
+            self.refresh_data()
+
+    def _prev_page(self) -> None:
+        if self._offset <= 0:
+            return
+        self._offset = max(0, self._offset - _PAGE_SIZE)
+        self.refresh_data()
+
+    def _next_page(self) -> None:
+        if self._offset + _PAGE_SIZE >= self._total_count:
+            return
+        self._offset += _PAGE_SIZE
         self.refresh_data()
 
     def open_import_dialog(self) -> None:
@@ -307,21 +498,111 @@ class AssetsView(QWidget):
             return
         self._load_asset_detail(asset_id)
 
+    # ------------------------------------------------------------------
+    # 数据刷新与渲染
+    # ------------------------------------------------------------------
+    def _rebuild_facet_list(self, facet_counts: dict[str, int]) -> None:
+        self._syncing_filters = True
+        try:
+            self.facet_list.clear()
+            total_in_scope = sum(facet_counts.values())
+            all_item = QListWidgetItem(f"全部大类 ({total_in_scope})")
+            all_item.setData(Qt.ItemDataRole.UserRole, None)
+            self.facet_list.addItem(all_item)
+            selected_row = 0
+
+            row_idx = 1
+            for f in FACET_ORDER:
+                cnt = facet_counts.get(f.value, 0)
+                label = FACET_LABELS.get(f.value, f.value)
+                item = QListWidgetItem(f"{label} ({cnt})")
+                item.setData(Qt.ItemDataRole.UserRole, f.value)
+                self.facet_list.addItem(item)
+                if self._current_facet == f.value:
+                    selected_row = row_idx
+                row_idx += 1
+
+            self.facet_list.setCurrentRow(selected_row)
+        finally:
+            self._syncing_filters = False
+
+    def _rebuild_sub_tags(self, sub_tags: list[dict]) -> None:
+        for btn in self._sub_tag_buttons:
+            self._sub_tag_layout.removeWidget(btn)
+            btn.deleteLater()
+        self._sub_tag_buttons.clear()
+
+        # 移除末尾 stretch 再重建
+        while self._sub_tag_layout.count() > 1:
+            it = self._sub_tag_layout.takeAt(1)
+            if it and it.widget():
+                it.widget().deleteLater()
+
+        if not sub_tags:
+            empty_lbl = QLabel("当前分类暂无细分标签")
+            empty_lbl.setObjectName("MutedText")
+            self._sub_tag_layout.addWidget(empty_lbl)
+            self._sub_tag_layout.addStretch()
+            return
+
+        for entry in sub_tags[:10]:
+            tag_name = str(entry.get("tag", ""))
+            cnt = int(entry.get("count", 0))
+            if not tag_name:
+                continue
+            btn = QPushButton(f"{tag_name} ({cnt})")
+            btn.setCheckable(True)
+            btn.setProperty("chip", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setChecked(self._current_sub_tag == tag_name)
+            btn.clicked.connect(lambda _checked=False, t=tag_name: self._on_sub_tag_clicked(t))
+            self._sub_tag_buttons.append(btn)
+            self._sub_tag_layout.addWidget(btn)
+
+        self._sub_tag_layout.addStretch()
+
     def refresh_data(self) -> None:
-        assets = self._bridge.list_assets(
+        page = self._bridge.browse_assets(
             query=self.search_input.text(),
+            scope=self._current_scope,
+            facet=self._current_facet,
             asset_type=self.cmb_type.currentData(),
             validation_status=self.cmb_status.currentData(),
-            limit=400,
+            tag=self._current_sub_tag,
+            min_reusability_score=self._min_reusability,
+            unassigned_only=self._unassigned_only,
+            sort_by=str(self.cmb_sort.currentData() or "updated"),
+            limit=_PAGE_SIZE,
+            offset=self._offset,
         )
-        self._asset_ids = [a.id for a in assets]
-        self.lbl_count.setText(f"共 {len(assets)} 条资产")
-        self.assets_table.setRowCount(len(assets))
-        for r, a in enumerate(assets):
+
+        # 更新顶部作用域计数
+        sc = page.scope_counts
+        self.btn_scope_curated.setText(f"核心精选 ({sc.get('curated', 0)})")
+        self.btn_scope_ppt.setText(f"PPT 索引库 · AI 复用 ({sc.get('ppt_library', 0)})")
+        self.btn_scope_all.setText(f"全部 ({sc.get('all', 0)})")
+
+        self._rebuild_facet_list(page.facet_counts)
+        self._rebuild_sub_tags(page.sub_tags)
+
+        self._total_count = page.total_count
+        self._asset_ids = [a.id for a in page.items]
+
+        total_pages = max(1, (self._total_count + _PAGE_SIZE - 1) // _PAGE_SIZE)
+        cur_page = min(total_pages, (self._offset // _PAGE_SIZE) + 1)
+        self.lbl_count.setText(f"命中 {self._total_count} 条")
+        self.lbl_page_info.setText(f"第 {cur_page} / {total_pages} 页 · 共 {self._total_count} 条")
+        self.btn_prev_page.setEnabled(self._offset > 0)
+        self.btn_next_page.setEnabled((self._offset + len(page.items)) < self._total_count)
+
+        self.assets_table.setRowCount(len(page.items))
+        for r, a in enumerate(page.items):
+            tag_names = [t.tag for t in a.tags]
+            facet = classify_asset_facet(a.asset_type, a.name, a.source_location, tag_names)
+            facet_lbl = FACET_LABELS.get(facet.value, facet.value)
+
             self.assets_table.setItem(r, 0, QTableWidgetItem(a.name))
-            self.assets_table.setItem(
-                r, 1, QTableWidgetItem(ASSET_TYPE_LABELS.get(a.asset_type.value, a.asset_type.value))
-            )
+            self.assets_table.setItem(r, 1, QTableWidgetItem(facet_lbl))
             self.assets_table.setItem(
                 r,
                 2,
@@ -332,11 +613,15 @@ class AssetsView(QWidget):
             self.assets_table.setItem(r, 3, QTableWidgetItem(f"v{a.current_version}"))
             self.assets_table.setItem(r, 4, QTableWidgetItem(f"{a.reusability_score:.0f}"))
 
-        if assets:
+        if page.items:
             self.assets_table.selectRow(0)
+            if self._current_asset_id != self._asset_ids[0]:
+                self._load_asset_detail(self._asset_ids[0])
         else:
             self._current_asset_id = None
+            self._current_ai_ref = ""
             self.btn_validate.setEnabled(False)
+            self.btn_copy_ai_ref.setEnabled(False)
             self.badge_status.setVisible(False)
             self.lbl_asset_name.setText("未匹配到符合条件的资产")
             self.lbl_asset_meta.setText("")
@@ -362,13 +647,21 @@ class AssetsView(QWidget):
         a = bundle.asset
         self._current_asset_id = a.id
         self.btn_validate.setEnabled(True)
+        self.btn_copy_ai_ref.setEnabled(True)
         self.lbl_asset_name.setText(a.name)
+
+        tag_names = [t.tag for t in a.tags]
+        facet = classify_asset_facet(a.asset_type, a.name, a.source_location, tag_names)
+        facet_lbl = FACET_LABELS.get(facet.value, facet.value)
 
         proj_name = bundle.project.name if bundle.project else "未归属项目"
         type_lbl = ASSET_TYPE_LABELS.get(a.asset_type.value, a.asset_type.value)
         val_lbl = VALIDATION_STATUS_LABELS.get(a.validation_status.value, a.validation_status.value)
         self.lbl_asset_meta.setText(
-            f"{type_lbl} · v{a.current_version} · 复用分 {a.reusability_score:.0f} · 所属：{proj_name}"
+            f"{facet_lbl} ({type_lbl}) · v{a.current_version} · 复用分 {a.reusability_score:.0f} · 所属：{proj_name}"
+        )
+        self._current_ai_ref = (
+            f"[PMOS资产: {a.id} | {a.name} | {facet_lbl} | v{a.current_version} | {a.validation_status.value}]"
         )
         self.badge_status.setText(val_lbl)
         self.badge_status.set_tone(_VAL_TONES.get(a.validation_status.value, "neutral"))
@@ -377,11 +670,11 @@ class AssetsView(QWidget):
         text_excerpt = self._bridge.read_safe_text_preview(a)
         self.preview.show_asset(a.source_location, a.name, text_excerpt=text_excerpt)
 
-        tags_str = "、".join(t.tag for t in a.tags) if a.tags else "无"
+        tags_str = "、".join(tag_names) if tag_names else "无"
         path_state = "文件在线可访问" if bundle.source_file_exists else "仅托管记录或原路径不可访问"
         overview_lines = [
             f"所属项目：{proj_name}",
-            f"资产类型：{type_lbl}  |  当前版本：v{a.current_version}",
+            f"业务大类：{facet_lbl}（底层：{type_lbl}）  |  当前版本：v{a.current_version}",
             f"验证状态：{val_lbl}  |  复用评分：{a.reusability_score:.1f}",
             f"安全分级：{a.security_classification.value}  |  标签：{tags_str}",
             f"原始路径：{a.source_location or '—'}（{path_state}）",
@@ -423,6 +716,14 @@ class AssetsView(QWidget):
             )
             self.related_table.setItem(i, 2, QTableWidgetItem(rel.relation_type.value))
             self.related_table.setItem(i, 3, QTableWidgetItem("出向" if rel.direction == "outgoing" else "入向"))
+
+    def _copy_ai_reference(self) -> None:
+        if not self._current_ai_ref:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._current_ai_ref)
+        notify(self, "已复制 AI 引用标识，可直接粘贴到对话中定位")
 
     def _import_file_action(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(self, "选择要只读索引导入的本地资产文件")

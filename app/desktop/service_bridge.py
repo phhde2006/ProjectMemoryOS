@@ -31,6 +31,7 @@ from app.core.config import suggest_default_data_dir
 from app.core.container import MemoryOSRuntime
 from app.core.diagnostics import SystemHealthReport
 from app.core.exceptions import EntityNotFoundError, SecurityPolicyError, ValidationError
+from app.core.facets import AssetScope, compute_asset_taxonomy, parse_facet, parse_scope
 from app.core.job_manager import JobRecord, JobStatus, JobType
 from app.core.models import (
     Asset,
@@ -114,6 +115,19 @@ class AssetDetailBundle(BaseModel):
     validations: list[ValidationRecord] = Field(default_factory=list)
     related_assets: list[RelatedAssetInfo] = Field(default_factory=list)
     source_file_exists: bool = False
+
+
+class AssetBrowsePage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: list[Asset] = Field(default_factory=list)
+    total_count: int = 0
+    offset: int = 0
+    limit: int = 60
+    scope: str = "curated"
+    scope_counts: dict[str, int] = Field(default_factory=dict)
+    facet_counts: dict[str, int] = Field(default_factory=dict)
+    sub_tags: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ProjectDetailBundle(BaseModel):
@@ -358,6 +372,85 @@ class DesktopServiceBridge:
     # ------------------------------------------------------------------
     # 3. Asset Library 资产库
     # ------------------------------------------------------------------
+    def browse_assets(
+        self,
+        *,
+        query: str = "",
+        scope: str = "curated",
+        facet: str | None = None,
+        asset_type: AssetType | str | None = None,
+        validation_status: ValidationStatus | str | None = None,
+        tag: str | None = None,
+        min_reusability_score: float | None = None,
+        unassigned_only: bool = False,
+        sort_by: str = "updated",
+        limit: int = 60,
+        offset: int = 0,
+    ) -> AssetBrowsePage:
+        parsed_type = (
+            AssetType(asset_type)
+            if isinstance(asset_type, str) and asset_type
+            else (asset_type if isinstance(asset_type, AssetType) else None)
+        )
+        parsed_status = (
+            ValidationStatus(validation_status)
+            if isinstance(validation_status, str) and validation_status
+            else (validation_status if isinstance(validation_status, ValidationStatus) else None)
+        )
+        parsed_scope = parse_scope(scope, default=AssetScope.CURATED)
+        parsed_facet = parse_facet(facet)
+
+        taxonomy = compute_asset_taxonomy(
+            self._runtime.db,
+            scope=parsed_scope,
+            facet=parsed_facet,
+            top_tag_limit=10,
+        )
+
+        effective_limit = max(1, min(500, int(limit)))
+        effective_offset = max(0, int(offset))
+        tags_filter = [tag.strip()] if tag and tag.strip() else []
+
+        sq = SearchQuery(
+            text=query.strip() or None,
+            tags=tags_filter,
+            asset_type=parsed_type,
+            validation_status=parsed_status,
+            min_reusability_score=min_reusability_score,
+            scope=parsed_scope.value,
+            facet=parsed_facet.value if parsed_facet else None,
+            sort_by="relevance" if query.strip() and sort_by == "updated" else sort_by,
+            limit=500 if unassigned_only else effective_limit,
+            offset=0 if unassigned_only else effective_offset,
+        )
+        resp = self._runtime.search.search(sq)
+
+        loaded: list[Asset] = []
+        for item in resp.items:
+            asset = self._runtime.assets.get_asset(item.asset_id)
+            if asset is None:
+                continue
+            if unassigned_only and asset.project_id is not None:
+                continue
+            loaded.append(asset)
+
+        if unassigned_only:
+            total_count = len(loaded)
+            loaded = loaded[effective_offset : effective_offset + effective_limit]
+        else:
+            total_count = resp.total_count
+
+        return AssetBrowsePage(
+            items=loaded,
+            total_count=total_count,
+            offset=effective_offset,
+            limit=effective_limit,
+            scope=parsed_scope.value,
+            scope_counts=taxonomy["scope_counts"],
+            facet_counts=resp.facet_counts or taxonomy["facet_counts"],
+            sub_tags=resp.top_tags or taxonomy["sub_tags"],
+        )
+
     def list_assets(
         self,
         *,

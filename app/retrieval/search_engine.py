@@ -16,9 +16,19 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from app.core.facets import (
+    FACET_ORDER,
+    AssetScope,
+    classify_asset_facet,
+    filter_sub_tags,
+    is_bulk_archive_asset,
+    parse_facet,
+    parse_scope,
+)
 from app.core.models import (
     AssetType,
     ProjectStatus,
@@ -282,6 +292,31 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "tags", 50.0)
 
+            # 6b. 任意标签 OR 匹配与排除标签
+            normalized_any_tags = [t.strip().lower() for t in query.any_tags if t and t.strip()]
+            if normalized_any_tags:
+                placeholders = ",".join("?" for _ in normalized_any_tags)
+                rows = conn.execute(
+                    f"SELECT DISTINCT asset_id FROM asset_tags WHERE LOWER(tag) IN ({placeholders})",
+                    tuple(normalized_any_tags),
+                ).fetchall()
+                matched = {row["asset_id"] for row in rows}
+                restricted_id_sets.append(matched)
+                for aid in matched:
+                    _add_reason(aid, "any_tags", 35.0)
+
+            normalized_exclude_tags = [
+                t.strip().lower() for t in query.exclude_tags if t and t.strip()
+            ]
+            excluded_ids: set[str] = set()
+            if normalized_exclude_tags:
+                placeholders = ",".join("?" for _ in normalized_exclude_tags)
+                rows = conn.execute(
+                    f"SELECT DISTINCT asset_id FROM asset_tags WHERE LOWER(tag) IN ({placeholders})",
+                    tuple(normalized_exclude_tags),
+                ).fetchall()
+                excluded_ids = {row["asset_id"] for row in rows}
+
             # 7. 资产关联关系检索
             if query.related_to_asset_id:
                 rel_id = query.related_to_asset_id.strip()
@@ -340,23 +375,146 @@ class SearchEngine:
                 rows = conn.execute("SELECT id FROM assets").fetchall()
                 final_ids = {row["id"] for row in rows}
 
+            if excluded_ids:
+                final_ids -= excluded_ids
+
             if not final_ids:
                 return SearchResponse(total_count=0, items=[], query=query)
 
-            items = self._hydrate_results(conn, final_ids, candidate_scores, match_reasons)
-            items.sort(
-                key=lambda item: (
-                    item.rank_score,
-                    1 if item.validation_status == ValidationStatus.VERIFIED else 0,
-                    item.reusability_info.score,
-                    item.version.created_at,
-                ),
-                reverse=True,
+            # 10. 统一作用域（curated / ppt_library / all）与 9 大业务分类（facet）过滤 + 分面统计
+            target_scope = parse_scope(query.scope, default=AssetScope.ALL)
+            target_facet = parse_facet(query.facet)
+            meta_rows = self._fetch_candidate_metadata(conn, final_ids)
+
+            filtered_meta: list[dict[str, Any]] = []
+            facet_counts: dict[str, int] = {f.value: 0 for f in FACET_ORDER}
+            sub_tag_counter: Counter[str] = Counter()
+
+            for meta in meta_rows:
+                row_scope = AssetScope.PPT_LIBRARY if meta["is_bulk"] else AssetScope.CURATED
+                if target_scope != AssetScope.ALL and row_scope != target_scope:
+                    continue
+                if target_facet is not None and meta["facet"] != target_facet:
+                    continue
+                filtered_meta.append(meta)
+                facet_counts[meta["facet"].value] += 1
+                for t in set(meta["tags"]):
+                    sub_tag_counter[t] += 1
+
+            if not filtered_meta:
+                return SearchResponse(
+                    total_count=0,
+                    items=[],
+                    query=query,
+                    facet_counts=facet_counts,
+                    top_tags=[],
+                )
+
+            # 11. 在轻量化元数据上完成全集排序与分页切片，仅水合当前页 limit 条
+            sort_mode = (query.sort_by or "relevance").strip().lower()
+
+            def _sort_key(meta: dict[str, Any]) -> Any:
+                aid = meta["id"]
+                is_verified = 1 if meta["validation_status"] == ValidationStatus.VERIFIED.value else 0
+                score = float(meta["reusability_score"])
+                updated = meta["updated_at"] or ""
+                if sort_mode == "updated":
+                    return (updated, is_verified, score, aid)
+                if sort_mode == "reusability":
+                    return (score, is_verified, updated, aid)
+                if sort_mode == "verified":
+                    return (is_verified, score, updated, aid)
+                if sort_mode == "name":
+                    return (meta["name"].lower(), aid)
+                # relevance 默认排序：复用原打分规则（文本匹配度 + 质量加权）
+                quality_bonus = (10.0 if is_verified else 0.0) + (score * 0.1)
+                rank_score = round(candidate_scores.get(aid, 0.0) + quality_bonus, 4)
+                return (rank_score, is_verified, score, updated, aid)
+
+            filtered_meta.sort(key=_sort_key, reverse=(sort_mode != "name"))
+            total_count = len(filtered_meta)
+            paged_meta = filtered_meta[query.offset : query.offset + query.limit]
+            paged_ids = [m["id"] for m in paged_meta]
+
+            if not paged_ids:
+                return SearchResponse(
+                    total_count=total_count,
+                    items=[],
+                    query=query,
+                    facet_counts=facet_counts,
+                    top_tags=filter_sub_tags(sub_tag_counter, limit=10),
+                )
+
+            hydrated = self._hydrate_results(conn, set(paged_ids), candidate_scores, match_reasons)
+            by_id = {item.asset_id: item for item in hydrated}
+            paged_items = [by_id[aid] for aid in paged_ids if aid in by_id]
+
+            return SearchResponse(
+                total_count=total_count,
+                items=paged_items,
+                query=query,
+                facet_counts=facet_counts,
+                top_tags=filter_sub_tags(sub_tag_counter, limit=10),
             )
 
-            total_count = len(items)
-            paged_items = items[query.offset : query.offset + query.limit]
-            return SearchResponse(total_count=total_count, items=paged_items, query=query)
+    def _fetch_candidate_metadata(
+        self,
+        conn: sqlite3.Connection,
+        final_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        """批量拉取候选资产的轻量分类元数据，规避 SQLite IN 参数上限。"""
+        base_sql = """
+            SELECT
+                a.id,
+                a.name,
+                a.asset_type,
+                a.source_location,
+                a.validation_status,
+                a.reusability_score,
+                a.updated_at,
+                p.name AS project_name,
+                GROUP_CONCAT(t.tag, '\x1f') AS packed_tags
+            FROM assets a
+            LEFT JOIN projects p ON a.project_id = p.id
+            LEFT JOIN asset_tags t ON a.id = t.asset_id
+        """
+        if len(final_ids) <= 500:
+            placeholders = ",".join("?" for _ in final_ids)
+            rows = conn.execute(
+                f"{base_sql} WHERE a.id IN ({placeholders}) GROUP BY a.id",
+                tuple(final_ids),
+            ).fetchall()
+        else:
+            rows = conn.execute(f"{base_sql} GROUP BY a.id").fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            aid = row["id"]
+            if len(final_ids) > 500 and aid not in final_ids:
+                continue
+            packed = row["packed_tags"] or ""
+            tags = [tok for tok in packed.split("\x1f") if tok] if packed else []
+            results.append(
+                {
+                    "id": aid,
+                    "name": row["name"] or "",
+                    "asset_type": row["asset_type"],
+                    "source_location": row["source_location"] or "",
+                    "validation_status": row["validation_status"],
+                    "reusability_score": float(row["reusability_score"]),
+                    "updated_at": row["updated_at"] or "",
+                    "project_name": row["project_name"],
+                    "tags": tags,
+                    "is_bulk": is_bulk_archive_asset(row["project_name"], tags),
+                    "facet": classify_asset_facet(
+                        row["asset_type"],
+                        row["name"] or "",
+                        row["source_location"] or "",
+                        tags,
+                    ),
+                }
+            )
+        return results
 
     def _run_full_text_search(
         self,

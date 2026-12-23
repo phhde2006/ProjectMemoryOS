@@ -22,6 +22,16 @@ from app.classification.validation_manager import (
 )
 from app.core.container import MemoryOSRuntime
 from app.core.exceptions import EntityNotFoundError, SecurityPolicyError, ValidationError
+from app.core.facets import (
+    AssetFacet,
+    AssetScope,
+    compact_search_item,
+    compute_asset_taxonomy,
+    is_bulk_archive_asset,
+    parse_facet,
+    parse_scope,
+    resolve_doc_path,
+)
 from app.core.job_manager import JobType
 from app.core.models import (
     AssetType,
@@ -97,14 +107,46 @@ class PMOSMCPTools:
         project_id: str | None = None,
         project_name: str | None = None,
         tags: list[str] | None = None,
+        any_tags: list[str] | None = None,
+        exclude_tags: list[str] | None = None,
         asset_type: str | None = None,
         validation_status: str | None = None,
         min_reusability_score: float | None = None,
+        scope: str | None = None,
+        facet: str | None = None,
+        offset: int = 0,
         limit: int = 20,
+        view: str = "index",
+        include_facets: bool = True,
+        sort_by: str = "relevance",
     ) -> dict[str, Any]:
         self._policy.enforce("search_assets")
         if limit < 1 or limit > 200:
             raise ValidationError("limit 必须在 1 到 200 之间")
+        if offset < 0:
+            raise ValidationError("offset 不能小于 0")
+
+        view_mode = (view or "index").strip().lower()
+        if view_mode not in ("counts", "index", "full"):
+            raise ValidationError("view 仅支持 'counts' | 'index' | 'full'")
+
+        sort_mode = (sort_by or "relevance").strip().lower()
+        if sort_mode not in ("relevance", "updated", "reusability", "verified", "name"):
+            raise ValidationError("sort_by 仅支持 relevance/updated/reusability/verified/name")
+
+        # 精确查找或指定项目时若未显式限定 scope，默认穿透全库以免漏检
+        has_exact_target = bool(exact_id or content_hash or exact_name or project_id or project_name)
+        default_scope = AssetScope.ALL if has_exact_target else AssetScope.CURATED
+        try:
+            parsed_scope = parse_scope(scope, default=default_scope)
+        except ValueError as exc:
+            raise ValidationError("scope 仅支持 'curated' | 'ppt_library' | 'all'") from exc
+
+        try:
+            parsed_facet = parse_facet(facet)
+        except ValueError as exc:
+            valid = ", ".join(f.value for f in AssetFacet)
+            raise ValidationError(f"facet 无效，允许值: {valid}") from exc
 
         sq = SearchQuery(
             text=query,
@@ -115,13 +157,81 @@ class PMOSMCPTools:
             project_id=project_id,
             project_name=project_name,
             tags=list(tags or []),
+            any_tags=list(any_tags or []),
+            exclude_tags=list(exclude_tags or []),
             asset_type=_parse_enum(AssetType, asset_type, "asset_type"),
             validation_status=_parse_enum(ValidationStatus, validation_status, "validation_status"),
             min_reusability_score=min_reusability_score,
-            limit=limit,
+            scope=parsed_scope.value,
+            facet=parsed_facet.value if parsed_facet else None,
+            sort_by=sort_mode,
+            limit=1 if view_mode == "counts" else limit,
+            offset=0 if view_mode == "counts" else offset,
         )
         resp = self._runtime.search.search(sq)
-        return resp.model_dump()
+
+        hint = ""
+        if (
+            resp.total_count == 0
+            and parsed_scope == AssetScope.CURATED
+            and not has_exact_target
+        ):
+            probe = self._runtime.search.search(
+                sq.model_copy(update={"scope": AssetScope.PPT_LIBRARY.value, "limit": 1, "offset": 0})
+            )
+            if probe.total_count > 0:
+                hint = (
+                    f"核心精选库（scope='curated'）无匹配，但 PPT 大宗索引库有 {probe.total_count} 条命中；"
+                    "如需复用模板请传入 scope='ppt_library' 或 scope='all'。"
+                )
+
+        if view_mode == "counts":
+            out: dict[str, Any] = {
+                "view": "counts",
+                "scope": parsed_scope.value,
+                "total_count": resp.total_count,
+                "facet_counts": resp.facet_counts,
+                "top_tags": resp.top_tags,
+                "items": [],
+            }
+            if hint:
+                out["hint"] = hint
+            return out
+
+        if view_mode == "full":
+            full_dict = resp.model_dump()
+            full_dict["view"] = "full"
+            full_dict["scope"] = parsed_scope.value
+            full_dict["returned_count"] = len(resp.items)
+            full_dict["has_more"] = (offset + len(resp.items)) < resp.total_count
+            if full_dict["has_more"]:
+                full_dict["next_offset"] = offset + len(resp.items)
+            if hint:
+                full_dict["hint"] = hint
+            return full_dict
+
+        compact_items = [compact_search_item(item) for item in resp.items]
+        has_more = (offset + len(compact_items)) < resp.total_count
+        result: dict[str, Any] = {
+            "view": "index",
+            "scope": parsed_scope.value,
+            "total_count": resp.total_count,
+            "returned_count": len(compact_items),
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "items": compact_items,
+        }
+        if has_more:
+            result["next_offset"] = offset + len(compact_items)
+        if include_facets:
+            result["facet_counts"] = resp.facet_counts
+            result["top_tags"] = resp.top_tags
+        if hint:
+            result["hint"] = hint
+        else:
+            result["hint"] = "以上为精简索引视图；如需路径、版本与完整说明，请对选中 asset_id 调用 get_asset 或 get_asset_usage_guide。"
+        return result
 
     def get_asset(self, *, asset_id: str) -> dict[str, Any]:
         self._policy.enforce("get_asset")
@@ -1365,3 +1475,90 @@ class PMOSMCPTools:
             if person is not None:
                 self._runtime.vault.write_person_note(person)
         return rec.model_dump()
+
+    # =========================================================================
+    # MCP Resources 只读支撑（零写操作，严格敏感脱敏）
+    # =========================================================================
+
+    def get_ai_guide_markdown(self) -> str:
+        """返回面向 AI Agent 的 PMOS 操作说明（pmos://guide）。"""
+        self._policy.enforce("search_assets")
+        doc_path = resolve_doc_path("AI_AGENT_PLAYBOOK.md")
+        if doc_path is not None:
+            try:
+                return doc_path.read_text(encoding="utf-8")
+            except OSError:
+                pass
+        return (
+            "# Project Memory OS AI 操作说明\n\n"
+            "1. 检索资产优先使用 `search_assets(view='counts'|'index', scope='curated')`。\n"
+            "2. 默认避开百度网盘 PPT 大宗归档；需找 PPT 模板时传入 `scope='ppt_library'`。\n"
+            "3. 选中 1~3 条后再调用 `get_asset` / `get_asset_usage_guide` 深读。\n"
+            "4. 个人记忆严格区分 `ai_inferred` 与 `user_stated`，未经用户确认不可伪造 `user_stated`。\n"
+        )
+
+    def get_taxonomy_resource(self) -> dict[str, Any]:
+        """返回 9 大业务分类、作用域计数与高频标签（pmos://taxonomy）。"""
+        self._policy.enforce("search_assets")
+        taxonomy = compute_asset_taxonomy(self._runtime.db, scope=AssetScope.ALL, top_tag_limit=16)
+        taxonomy["ai_calling_convention"] = {
+            "default_scope": AssetScope.CURATED.value,
+            "bulk_ppt_scope": AssetScope.PPT_LIBRARY.value,
+            "default_view": "index",
+            "drilldown_tool": "get_asset(asset_id)",
+        }
+        return taxonomy
+
+    def get_profile_brief_resource(self) -> dict[str, Any]:
+        """返回脱敏后的用户底色与已确认偏好摘要（pmos://profile/brief）。"""
+        self._policy.enforce("memory_search")
+        records = self._runtime.memories.list_memories(include_inactive=False, limit=120)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for rec in records:
+            if rec.verification_status not in (
+                MemoryVerificationStatus.USER_STATED,
+                MemoryVerificationStatus.SOURCE_BACKED,
+            ):
+                continue
+            if not self._runtime.screener.screen_text(rec.content).allow_cloud_sync:
+                continue
+            text = " ".join((rec.content or "").split())
+            if len(text) > 160:
+                text = text[:159].rstrip() + "…"
+            grouped.setdefault(rec.category.value, []).append(
+                {
+                    "memory_id": rec.memory_id,
+                    "title": rec.title,
+                    "verification_status": rec.verification_status.value,
+                    "summary": text,
+                }
+            )
+        return {
+            "total_confirmed_memories": sum(len(v) for v in grouped.values()),
+            "categories": grouped,
+        }
+
+    def get_active_projects_resource(self) -> dict[str, Any]:
+        """返回活跃项目精简清单（pmos://projects/active）。"""
+        self._policy.enforce("project_search")
+        projects = self._runtime.projects.list_projects(status=ProjectStatus.ACTIVE, limit=80)
+        counts_rows = self._runtime.db.query_all(
+            "SELECT project_id, COUNT(*) AS c FROM assets WHERE project_id IS NOT NULL GROUP BY project_id"
+        )
+        asset_counts = {row["project_id"]: int(row["c"]) for row in counts_rows}
+        items: list[dict[str, Any]] = []
+        for proj in projects:
+            progress = " ".join((proj.progress_summary or proj.description or "").split())
+            if len(progress) > 120:
+                progress = progress[:119].rstrip() + "…"
+            items.append(
+                {
+                    "project_id": proj.id,
+                    "name": proj.name,
+                    "project_type": proj.project_type,
+                    "asset_count": asset_counts.get(proj.id, 0),
+                    "is_bulk_archive": is_bulk_archive_asset(proj.name, ()),
+                    "progress_brief": progress,
+                }
+            )
+        return {"total_count": len(items), "items": items}

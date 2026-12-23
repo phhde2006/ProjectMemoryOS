@@ -265,7 +265,7 @@ data/vault/
 ```text
 ProjectMemoryOS/
 ├── app/                # 核心应用包（v2.1.0）
-│   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、诊断、项目管理、资产/版本、审计、任务队列与容器
+│   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、统一分类投影（facets.py）、诊断、项目管理、资产/版本、审计、任务队列与容器
 │   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–014）、SHA-256 CAS
 │   ├── retrieval/      # FTS5 + 中文双字词元联合检索引擎
 │   ├── discovery/      # 受控目录扫描、Watchdog 实时监控、排除规则与视觉策展器
@@ -282,7 +282,7 @@ ProjectMemoryOS/
 │   ├── backup/         # AES-256-GCM 密钥分离 3-2-1 加密备份与隔离恢复
 │   ├── security/       # Windows DPAPI 凭据库与双层敏感内容拦截
 │   ├── api/            # FastAPI 本机回环统一记忆 REST API（/api/v1）
-│   ├── mcp/            # FastMCP 39 工具与 4 级权限矩阵
+│   ├── mcp/            # FastMCP 39 工具、4 个只读 Resources 与 4 级权限矩阵
 │   ├── desktop/        # PySide6 桌面壳、内嵌资源和经典视图
 │   ├── workbench/      # 工作台私有接口、预览、授权与事件
 │   └── cli.py          # 统一命令入口（pmos + pmos-init/doctor/api/mcp/desktop/search/backup）
@@ -290,7 +290,7 @@ ProjectMemoryOS/
 ├── migrations/         # 非破坏性 SQL 迁移脚本（001–014，SHA-256 防篡改）
 ├── packaging/          # Windows 打包入口、PyInstaller 多入口 spec 与 Inno Setup 6 安装向导脚本
 ├── scripts/            # install.ps1 / start.ps1 / build_release.ps1 / doctor.py 等运维与打包脚本
-├── tests/              # 27 个测试模块，覆盖迁移、计费、双向同步、备份和工作台
+├── tests/              # 28 个测试模块（128 项用例），覆盖迁移、计费、双向同步、分类投影、备份和工作台
 ├── workbench/          # React、TypeScript 源码、锁文件、资源构建与离屏验收
 ├── docs/               # 架构、迁移、API、MCP、部署、使用、灾备与外部接入全套指南
 ├── CHANGELOG.md        # 完整版本变更日志（与 docs/CHANGELOG.md 同步）
@@ -303,6 +303,7 @@ ProjectMemoryOS/
 
 - **记忆工坊** · [日常操作与离线构建](workbench/README.md) · [设计目标与验收标准](docs/FRONTEND_CREATIVE_DESIGN_SPEC.md)
 
+- **第一性原则与 AI 协作**：[第一性原则与演进计划（FIRST_PRINCIPLES_AND_PLAN.md）](docs/FIRST_PRINCIPLES_AND_PLAN.md) · [给 AI 看的操作说明（AI_AGENT_PLAYBOOK.md）](docs/AI_AGENT_PLAYBOOK.md)
 - **总览与发布**：[版本变更日志（CHANGELOG.md）](CHANGELOG.md) · [项目中文汇报（PROJECT_REPORT.md）](PROJECT_REPORT.md) · [测试与恢复演练报告（TEST_REPORT.md）](docs/TEST_REPORT.md)
 - **架构与协议**：[2.0 六层总体架构](docs/ARCHITECTURE_V2.md) · [数据库无损迁移方案](docs/DATABASE_MIGRATION.md) · [统一 Memory REST API 规范](docs/API_DESIGN.md) · [跨 AI MCP Server 设计](docs/MCP_DESIGN.md) · [个人知识模型与图谱 Schema](docs/KNOWLEDGE_SCHEMA.md)
 - **安装、使用与灾备**：[部署与安全授权指南](docs/DEPLOYMENT_GUIDE.md) · [日常使用与跨 AI 协作手册](docs/USER_GUIDE.md) · [备份校验与灾难恢复指南](docs/RECOVERY_GUIDE.md) · [故障排查与诊断手册](docs/TROUBLESHOOTING.md)
