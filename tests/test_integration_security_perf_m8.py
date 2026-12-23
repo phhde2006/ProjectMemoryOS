@@ -607,6 +607,7 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
         "012",
         "013",
         "014",
+        "015",
     ]
     assert out1["pragmas"]["journal_mode"].lower() == "wal"
     assert int(out1["pragmas"]["foreign_keys"]) == 1
@@ -630,6 +631,7 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
         "012",
         "013",
         "014",
+        "015",
     ]
 
     # 3. 执行 pmos-doctor --json --export 验证健康报告与脱敏导出

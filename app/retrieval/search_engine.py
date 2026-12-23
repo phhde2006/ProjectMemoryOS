@@ -28,6 +28,7 @@ from app.core.facets import (
     is_bulk_archive_asset,
     parse_facet,
     parse_scope,
+    user_rating_weight_delta,
 )
 from app.core.models import (
     AssetType,
@@ -333,11 +334,14 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "relationship", 55.0)
 
-            # 8. 结构化属性过滤（类型、验证状态、最低可复用评分）
+            # 8. 结构化属性过滤（类型、验证状态、最低可复用评分、用户权重评分）
             if (
                 query.asset_type is not None
                 or query.validation_status is not None
                 or query.min_reusability_score is not None
+                or query.min_user_rating is not None
+                or query.max_user_rating is not None
+                or query.only_rated
             ):
                 clauses: list[str] = []
                 params: list[Any] = []
@@ -350,6 +354,14 @@ class SearchEngine:
                 if query.min_reusability_score is not None:
                     clauses.append("reusability_score >= ?")
                     params.append(float(query.min_reusability_score))
+                if query.only_rated:
+                    clauses.append("user_rating IS NOT NULL")
+                if query.min_user_rating is not None:
+                    clauses.append("user_rating >= ?")
+                    params.append(int(query.min_user_rating))
+                if query.max_user_rating is not None:
+                    clauses.append("user_rating <= ?")
+                    params.append(int(query.max_user_rating))
                 rows = conn.execute(
                     f"SELECT id FROM assets WHERE {' AND '.join(clauses)}",
                     tuple(params),
@@ -417,19 +429,30 @@ class SearchEngine:
                 aid = meta["id"]
                 is_verified = 1 if meta["validation_status"] == ValidationStatus.VERIFIED.value else 0
                 score = float(meta["reusability_score"])
+                rating = meta["user_rating"]
+                rating_delta = user_rating_weight_delta(rating)
                 updated = meta["updated_at"] or ""
                 if sort_mode == "updated":
                     return (updated, is_verified, score, aid)
                 if sort_mode == "reusability":
-                    return (score, is_verified, updated, aid)
+                    return (score, rating if rating is not None else 0, is_verified, updated, aid)
+                if sort_mode == "rating":
+                    return (
+                        1 if rating is not None else 0,
+                        rating if rating is not None else 0,
+                        is_verified,
+                        score,
+                        updated,
+                        aid,
+                    )
                 if sort_mode == "verified":
-                    return (is_verified, score, updated, aid)
+                    return (is_verified, rating if rating is not None else 0, score, updated, aid)
                 if sort_mode == "name":
                     return (meta["name"].lower(), aid)
-                # relevance 默认排序：复用原打分规则（文本匹配度 + 质量加权）
-                quality_bonus = (10.0 if is_verified else 0.0) + (score * 0.1)
+                # relevance 默认排序：文本匹配度 + 质量加权 + 用户主观权重加权/降权
+                quality_bonus = (10.0 if is_verified else 0.0) + (score * 0.1) + rating_delta
                 rank_score = round(candidate_scores.get(aid, 0.0) + quality_bonus, 4)
-                return (rank_score, is_verified, score, updated, aid)
+                return (rank_score, rating if rating is not None else 0, is_verified, score, updated, aid)
 
             filtered_meta.sort(key=_sort_key, reverse=(sort_mode != "name"))
             total_count = len(filtered_meta)
@@ -471,6 +494,7 @@ class SearchEngine:
                 a.source_location,
                 a.validation_status,
                 a.reusability_score,
+                a.user_rating,
                 a.updated_at,
                 p.name AS project_name,
                 GROUP_CONCAT(t.tag, '\x1f') AS packed_tags
@@ -502,6 +526,7 @@ class SearchEngine:
                     "source_location": row["source_location"] or "",
                     "validation_status": row["validation_status"],
                     "reusability_score": float(row["reusability_score"]),
+                    "user_rating": int(row["user_rating"]) if row["user_rating"] is not None else None,
                     "updated_at": row["updated_at"] or "",
                     "project_name": row["project_name"],
                     "tags": tags,
@@ -560,6 +585,7 @@ class SearchEngine:
             WHERE LOWER(a.name) LIKE LOWER(?)
                OR LOWER(a.description) LIKE LOWER(?)
                OR LOWER(a.usage_instructions) LIKE LOWER(?)
+               OR LOWER(COALESCE(a.user_attitude_note, '')) LIKE LOWER(?)
                OR LOWER(a.source_location) LIKE LOWER(?)
                OR LOWER(COALESCE(p.name, '')) LIKE LOWER(?)
                OR LOWER(COALESCE(t.tag, '')) LIKE LOWER(?)
@@ -567,7 +593,7 @@ class SearchEngine:
 
         for pattern_term in fallback_patterns[:8]:
             like_param = f"%{pattern_term}%"
-            rows = conn.execute(like_sql, (like_param,) * 6).fetchall()
+            rows = conn.execute(like_sql, (like_param,) * 7).fetchall()
             for row in rows:
                 aid = row["id"]
                 matched_ids.add(aid)
@@ -584,7 +610,7 @@ class SearchEngine:
             bigram_hits: dict[str, int] = {}
             for bg in bigrams[:10]:
                 like_param = f"%{bg}%"
-                rows = conn.execute(like_sql, (like_param,) * 6).fetchall()
+                rows = conn.execute(like_sql, (like_param,) * 7).fetchall()
                 for row in rows:
                     aid = row["id"]
                     bigram_hits[aid] = bigram_hits.get(aid, 0) + 1
@@ -685,12 +711,28 @@ class SearchEngine:
 
             val_status = ValidationStatus(row["validation_status"])
             reusability_score = float(row["reusability_score"])
+            raw_user_rating = row["user_rating"] if "user_rating" in row.keys() else None
+            user_rating = int(raw_user_rating) if raw_user_rating is not None else None
+            user_attitude_note = (
+                str(row["user_attitude_note"] or "") if "user_attitude_note" in row.keys() else ""
+            )
+            rated_at = row["rated_at"] if "rated_at" in row.keys() else None
 
-            # 轻量质量加权：在文本相关性相近时，优先推荐已验证且可复用性高的资产
-            quality_bonus = (10.0 if val_status == ValidationStatus.VERIFIED else 0.0) + (
-                reusability_score * 0.1
+            # 轻量质量加权 + 用户主观权重评分修正（5★/4★ 显著提权，1★ 避雷强降权）
+            rating_delta = user_rating_weight_delta(user_rating)
+            quality_bonus = (
+                (10.0 if val_status == ValidationStatus.VERIFIED else 0.0)
+                + (reusability_score * 0.1)
+                + rating_delta
             )
             final_score = round(scores.get(aid, 0.0) + quality_bonus, 4)
+
+            item_reasons = list(reasons.get(aid, ["list_all"]))
+            if user_rating is not None:
+                if user_rating >= 4 and "user_preferred" not in item_reasons:
+                    item_reasons.append("user_preferred")
+                elif user_rating == 1 and "user_caution_avoid" not in item_reasons:
+                    item_reasons.append("user_caution_avoid")
 
             results.append(
                 SearchResultItem(
@@ -704,6 +746,9 @@ class SearchEngine:
                         score=reusability_score,
                         tier=_reusability_tier(reusability_score),
                     ),
+                    user_rating=user_rating,
+                    user_attitude_note=user_attitude_note,
+                    rated_at=rated_at,
                     source_location=source_location,
                     storage_location=row["storage_location"],
                     version=VersionSummary(
@@ -727,7 +772,7 @@ class SearchEngine:
                     ],
                     usage_instructions=row["usage_instructions"],
                     tags=[t["tag"] for t in tag_rows],
-                    match_reasons=reasons.get(aid, ["list_all"]),
+                    match_reasons=item_reasons,
                     rank_score=final_score,
                     source_path_exists=source_path_exists,
                 )

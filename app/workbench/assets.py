@@ -16,6 +16,7 @@ from app.workbench.models import AssetType, ValidationStatus
 
 _DECODERS = threading.BoundedSemaphore(2)
 _TILE = f"""SELECT a.id,a.name,a.asset_type,a.project_id,a.updated_at,a.validation_status,
+ a.user_rating,a.user_attitude_note,
  v.id version_id,v.version_number,{FACET} facet, coalesce(ev.rev,1) rev
  FROM assets a JOIN asset_versions v ON a.id=v.asset_id AND v.version_number=a.current_version
  LEFT JOIN entity_versions ev ON ev.kind='asset' AND ev.id=a.id WHERE {PUBLIC}"""
@@ -51,7 +52,7 @@ def assets(c):
         sql += " AND facet IN (" + ",".join("?" * len(vals)) + ")"
         args += vals
     if "q" in c.q:
-        sql += " AND (instr(lower(a.name||a.description||a.usage_instructions),?) OR EXISTS(SELECT 1 FROM asset_tags WHERE asset_id=a.id AND instr(lower(tag),?)))"
+        sql += " AND (instr(lower(a.name||a.description||a.usage_instructions||coalesce(a.user_attitude_note,'')),?) OR EXISTS(SELECT 1 FROM asset_tags WHERE asset_id=a.id AND instr(lower(tag),?)))"
         args.extend([c.q["q"].lower()] * 2)
     limit = number(c.q.get("limit", 48), 1, 100)
     key = digest([c.op, c.path, {k: v for k, v in c.q.items() if k != "cursor"}])
@@ -97,6 +98,9 @@ def asset(c):
         c.check(r["rev"])
         data = dict(c.body)
         tags = data.pop("add_tags", [])
+        note_val = data.get("user_attitude_note")
+        if note_val and str(note_val).strip():
+            screen(c.rt, str(note_val))
         if data:
             c.rt.assets.update_metadata(c.ident, **data, actor=c.author)
         if tags:
@@ -114,6 +118,7 @@ def asset(c):
         **tile(r),
         description=a.description,
         usage_instructions=a.usage_instructions,
+        rated_at=a.rated_at,
         tags=[t.tag for t in a.tags],
         related=[hit("asset", x["id"], x["name"]) for x in related],
     )

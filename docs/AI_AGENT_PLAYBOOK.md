@@ -45,10 +45,14 @@
 1. **禁止一上来宽泛 `search_assets(..., view="full", limit=20)`**：单条完整记录约 1,550 字符，20 条会瞬间吞掉 12,000+ Tokens。
 2. **三步漏斗**：
    - **Step 1（摸底计数）**：`search_assets(query=..., scope="curated", view="counts")` —— 仅 ~600 字符，拿到精确 `total_count`、`facet_counts` 与 `top_tags`（高频二级细分标签）。
-   - **Step 2（扫精简索引）**：`search_assets(query=..., facet=..., tags=[...], view="index", limit=15, offset=0)` —— 默认已启用 `view="index"`，每条仅 ~220 字符，含 `asset_id`、`asset_name`、`facet`、`validation_status`、`reusability_score`、`tags` 与 `description_brief`。
-   - **Step 3（按 ID 深读）**：仅对选中的 1~3 条调用 `get_asset(asset_id)` 或 `get_asset_usage_guide(asset_id)` 获取完整路径、历史版本与依赖说明。
-3. **看到提示再切 `ppt_library`**：当 `scope="curated"` 命中为 0 时，检查返回的 `hint` 字段——如果大宗 PPT 库有命中，`hint` 会直接告诉你数量，此时再带 `scope="ppt_library"` 重试即可。
-4. **用户贴来引用串时**：如果用户在对话中粘贴 `[PMOS资产: <asset_id> | ...]`，直接取 `<asset_id>` 调用 `get_asset(asset_id)` 或 `get_asset_usage_guide(asset_id)`，无需再搜索。
+   - **Step 2（扫精简索引）**：`search_assets(query=..., facet=..., tags=[...], view="index", limit=15, offset=0)` —— 默认已启用 `view="index"`，每条仅 ~220 字符，含 `asset_id`、`asset_name`、`facet`、`validation_status`、`reusability_score`、`tags`、`description_brief`，以及（若用户已表态）`user_rating`、`user_rating_label`、`user_attitude_note` 与低分 `attitude_warning`。
+   - **Step 3（按 ID 深读）**：仅对选中的 1~3 条调用 `get_asset(asset_id)` 或 `get_asset_usage_guide(asset_id)` 获取完整路径、历史版本、`user_attitude` 完整态度与依赖说明。
+3. **尊重用户 1~5 星主观权重与态度评语**：
+   - 评分刻度：`5★ 主力首选`（强烈加权，优先推荐） / `4★ 推荐复用`（加权） / `3★ 普通可用`（中性） / `2★ 慎用参考`（降权，复用前须先说明局限） / `1★ 避雷弃用`（强降权并带 `attitude_warning`，**严禁直接复用或作为默认推荐**，仍保留检索可见性以便查证）。
+   - 仅当用户**明确口头表态**（如“把这个文件打 5 星主力”“这个模板太土标 1 星避雷”）时，才允许通过 `update_asset_metadata(..., user_rating=..., user_attitude_note=...)` 代记并留审计日志；**严禁 AI 擅自替用户打分**。
+   - 需要筛出用户自己看好的资产时，可传 `min_user_rating=4, only_rated=True, sort_by="rating"`；用户的态度评语也会参与全文/关键词搜索。
+4. **看到提示再切 `ppt_library`**：当 `scope="curated"` 命中为 0 时，检查返回的 `hint` 字段——如果大宗 PPT 库有命中，`hint` 会直接告诉你数量，此时再带 `scope="ppt_library"` 重试即可。
+5. **用户贴来引用串时**：如果用户在对话中粘贴 `[PMOS资产: <asset_id> | ...]`，直接取 `<asset_id>` 调用 `get_asset(asset_id)` 或 `get_asset_usage_guide(asset_id)`，无需再搜索。
 
 ---
 

@@ -108,6 +108,10 @@ class AssetManager:
 
     @staticmethod
     def _row_to_asset(row: sqlite3.Row, tags: list[AssetTag]) -> Asset:
+        keys = row.keys()
+        raw_rating = row["user_rating"] if "user_rating" in keys else None
+        raw_note = row["user_attitude_note"] if "user_attitude_note" in keys else ""
+        raw_rated_at = row["rated_at"] if "rated_at" in keys else None
         return Asset(
             id=row["id"],
             project_id=row["project_id"],
@@ -121,6 +125,9 @@ class AssetManager:
             content_hash=row["content_hash"],
             validation_status=ValidationStatus(row["validation_status"]),
             reusability_score=float(row["reusability_score"]),
+            user_rating=int(raw_rating) if raw_rating is not None else None,
+            user_attitude_note=str(raw_note or ""),
+            rated_at=raw_rated_at,
             security_classification=SecurityClassification(row["security_classification"]),
             usage_instructions=row["usage_instructions"],
             current_version=int(row["current_version"]),
@@ -128,6 +135,14 @@ class AssetManager:
             updated_at=row["updated_at"],
             tags=tags,
         )
+
+    @staticmethod
+    def _validate_user_rating(user_rating: int | None) -> int | None:
+        if user_rating is None:
+            return None
+        if isinstance(user_rating, bool) or not isinstance(user_rating, int) or not (1 <= user_rating <= 5):
+            raise ValidationError("user_rating 必须是 1 到 5 之间的整数")
+        return int(user_rating)
 
     def _default_import_mode(self) -> ImportMode:
         return ImportMode(self._config.settings.storage.default_import_mode)
@@ -145,6 +160,8 @@ class AssetManager:
         import_mode: ImportMode | None = None,
         validation_status: ValidationStatus = ValidationStatus.UNVERIFIED,
         reusability_score: float = 0.0,
+        user_rating: int | None = None,
+        user_attitude_note: str = "",
         security_classification: SecurityClassification = SecurityClassification.INTERNAL,
         usage_instructions: str = "",
         tags: list[tuple[str, str] | str] | None = None,
@@ -193,6 +210,8 @@ class AssetManager:
             file_size=file_size,
             validation_status=validation_status,
             reusability_score=reusability_score,
+            user_rating=user_rating,
+            user_attitude_note=user_attitude_note,
             security_classification=security_classification,
             usage_instructions=usage_instructions,
             tags=tags,
@@ -215,6 +234,8 @@ class AssetManager:
         source_location: str = "",
         validation_status: ValidationStatus = ValidationStatus.UNVERIFIED,
         reusability_score: float = 0.0,
+        user_rating: int | None = None,
+        user_attitude_note: str = "",
         security_classification: SecurityClassification = SecurityClassification.INTERNAL,
         usage_instructions: str = "",
         tags: list[tuple[str, str] | str] | None = None,
@@ -241,6 +262,8 @@ class AssetManager:
             file_size=blob.file_size,
             validation_status=validation_status,
             reusability_score=reusability_score,
+            user_rating=user_rating,
+            user_attitude_note=user_attitude_note,
             security_classification=security_classification,
             usage_instructions=usage_instructions,
             tags=tags,
@@ -266,6 +289,8 @@ class AssetManager:
         file_size: int,
         validation_status: ValidationStatus,
         reusability_score: float,
+        user_rating: int | None,
+        user_attitude_note: str,
         security_classification: SecurityClassification,
         usage_instructions: str,
         tags: list[tuple[str, str] | str] | None,
@@ -276,11 +301,14 @@ class AssetManager:
     ) -> AssetImportResult:
         if not (0.0 <= reusability_score <= 100.0):
             raise ValidationError("reusability_score 必须在 0.0 到 100.0 之间")
+        validated_rating = self._validate_user_rating(user_rating)
+        cleaned_attitude = (user_attitude_note or "").strip()
 
         normalized_tags = self._normalize_tags(tags)
         asset_id = str(uuid.uuid4())
         version_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        rated_at = now if (validated_rating is not None or cleaned_attitude) else None
 
         def _insert(conn: sqlite3.Connection) -> AssetImportResult:
             if project_id is not None:
@@ -307,10 +335,11 @@ class AssetManager:
                     id, project_id, name, description, asset_type,
                     source_id, source_type, source_location, storage_location,
                     content_hash, validation_status, reusability_score,
+                    user_rating, user_attitude_note, rated_at,
                     security_classification, usage_instructions, current_version,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     asset_id,
@@ -325,6 +354,9 @@ class AssetManager:
                     content_hash,
                     validation_status.value,
                     float(reusability_score),
+                    validated_rating,
+                    cleaned_attitude,
+                    rated_at,
                     security_classification.value,
                     usage_instructions.strip(),
                     1,
@@ -684,6 +716,9 @@ class AssetManager:
         asset_type: AssetType | None = None,
         validation_status: ValidationStatus | None = None,
         reusability_score: float | None = None,
+        user_rating: int | None = None,
+        user_attitude_note: str | None = None,
+        clear_user_rating: bool = False,
         security_classification: SecurityClassification | None = None,
         usage_instructions: str | None = None,
         actor: str = "system",
@@ -691,6 +726,7 @@ class AssetManager:
         """更新资产描述性元数据（绝不修改任何历史版本记录）。"""
         if reusability_score is not None and not (0.0 <= reusability_score <= 100.0):
             raise ValidationError("reusability_score 必须在 0.0 到 100.0 之间")
+        validated_rating = None if clear_user_rating else self._validate_user_rating(user_rating)
 
         now = datetime.now(timezone.utc).isoformat()
 
@@ -708,6 +744,28 @@ class AssetManager:
             if not new_name:
                 raise ValidationError("资产名称不能为空")
 
+            if clear_user_rating:
+                new_rating = None
+            elif validated_rating is not None:
+                new_rating = validated_rating
+            else:
+                new_rating = existing["user_rating"]
+
+            new_attitude = (
+                existing["user_attitude_note"]
+                if user_attitude_note is None
+                else user_attitude_note.strip()
+            )
+            rating_touched = (
+                clear_user_rating
+                or validated_rating is not None
+                or user_attitude_note is not None
+            )
+            if rating_touched:
+                new_rated_at = now if (new_rating is not None or new_attitude) else None
+            else:
+                new_rated_at = existing["rated_at"]
+
             conn.execute(
                 """
                 UPDATE assets
@@ -717,6 +775,9 @@ class AssetManager:
                     asset_type = ?,
                     validation_status = ?,
                     reusability_score = ?,
+                    user_rating = ?,
+                    user_attitude_note = ?,
+                    rated_at = ?,
                     security_classification = ?,
                     usage_instructions = ?,
                     updated_at = ?
@@ -737,6 +798,9 @@ class AssetManager:
                         if reusability_score is None
                         else float(reusability_score)
                     ),
+                    new_rating,
+                    new_attitude,
+                    new_rated_at,
                     (
                         existing["security_classification"]
                         if security_classification is None
@@ -752,26 +816,85 @@ class AssetManager:
                 ),
             )
             sync_asset_fts_in_tx(conn, asset_id)
+            details: dict[str, Any] = {
+                "name": new_name,
+                "validation_status": (
+                    validation_status.value
+                    if validation_status is not None
+                    else existing["validation_status"]
+                ),
+            }
+            if rating_touched:
+                details["user_rating"] = new_rating
+                details["user_attitude_note"] = new_attitude[:160]
             self._audit.record_in_tx(
                 conn,
                 actor=actor,
                 action="asset.metadata_update",
                 target_type="asset",
                 target_id=asset_id,
-                details={
-                    "name": new_name,
-                    "validation_status": (
-                        validation_status.value
-                        if validation_status is not None
-                        else existing["validation_status"]
-                    ),
-                },
+                details=details,
             )
             updated = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
             assert updated is not None
             return self._row_to_asset(updated, self._load_tags_in_conn(conn, asset_id))
 
         return self._db.write_transaction(_update)
+
+    def rate_asset(
+        self,
+        asset_id: str,
+        *,
+        user_rating: int | None = None,
+        user_attitude_note: str | None = None,
+        clear_rating: bool = False,
+        actor: str = "system",
+    ) -> Asset:
+        """为资产设置或更新用户权重评分（1~5 星）与态度评语，并记录专项审计日志。"""
+        validated_rating = None if clear_rating else self._validate_user_rating(user_rating)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _rate(conn: sqlite3.Connection) -> Asset:
+            existing = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            if existing is None:
+                raise EntityNotFoundError(f"资产不存在: {asset_id}")
+
+            old_rating = existing["user_rating"]
+            old_note = existing["user_attitude_note"] or ""
+            new_rating = None if clear_rating else (validated_rating if validated_rating is not None else old_rating)
+            new_note = old_note if user_attitude_note is None else user_attitude_note.strip()
+            new_rated_at = now if (new_rating is not None or new_note) else None
+
+            conn.execute(
+                """
+                UPDATE assets
+                SET user_rating = ?,
+                    user_attitude_note = ?,
+                    rated_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_rating, new_note, new_rated_at, now, asset_id),
+            )
+            sync_asset_fts_in_tx(conn, asset_id)
+            self._audit.record_in_tx(
+                conn,
+                actor=actor,
+                action="asset.rate",
+                target_type="asset",
+                target_id=asset_id,
+                details={
+                    "old_rating": old_rating,
+                    "new_rating": new_rating,
+                    "user_attitude_note": new_note[:200],
+                    "cleared": clear_rating,
+                },
+            )
+            updated = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_asset(updated, self._load_tags_in_conn(conn, asset_id))
+
+        return self._db.write_transaction(_rate)
 
     def get_asset(self, asset_id: str) -> Asset | None:
         with self._db.read_connection() as conn:

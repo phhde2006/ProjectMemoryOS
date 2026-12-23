@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -39,8 +40,13 @@ from app.classification.validation_manager import ValidationEvidenceType, Valida
 from app.core.facets import (
     FACET_LABELS,
     FACET_ORDER,
+    USER_RATING_DESCRIPTIONS,
+    USER_RATING_LABELS,
     AssetScope,
     classify_asset_facet,
+    format_user_rating_badge,
+    format_user_rating_stars,
+    user_rating_label,
 )
 from app.core.models import AssetType, ImportMode, ValidationStatus
 from app.desktop.service_bridge import DesktopServiceBridge
@@ -62,6 +68,22 @@ _VAL_TONES: dict[str, str] = {
     "candidate": "warn",
     "deprecated": "neutral",
     "rejected": "danger",
+}
+
+_RATING_TONES: dict[int, str] = {
+    5: "success",
+    4: "info",
+    3: "neutral",
+    2: "warn",
+    1: "danger",
+}
+
+_RATING_TEXT_COLORS: dict[int, str] = {
+    5: "#1E5E3E",
+    4: "#2F4A8A",
+    3: "#4A4640",
+    2: "#9A6217",
+    1: "#A4332C",
 }
 
 _PAGE_SIZE = 60
@@ -119,9 +141,12 @@ class AssetsView(QWidget):
         self._current_facet: str | None = None
         self._current_sub_tag: str | None = None
         self._min_reusability: float | None = None
+        self._min_user_rating: int | None = None
+        self._only_rated: bool = False
         self._unassigned_only: bool = False
         self._offset: int = 0
         self._total_count: int = 0
+        self._selected_rating_value: int | None = None
 
         self._syncing_filters: bool = False
         self._sub_tag_buttons: list[QPushButton] = []
@@ -161,12 +186,16 @@ class AssetsView(QWidget):
 
         scope_row.addSpacing(12)
 
+        self.btn_smart_preferred = QPushButton("4★+ 优选")
+        self.btn_smart_rated = QPushButton("已评分")
         self.btn_smart_verified = QPushButton("高复用已验证")
         self.btn_smart_skills = QPushButton("自建 Skill")
         self.btn_smart_paper = QPushButton("科研图例")
         self.btn_smart_unassigned = QPushButton("待归属")
         self.btn_reset_filters = QPushButton("重置")
         for btn in (
+            self.btn_smart_preferred,
+            self.btn_smart_rated,
             self.btn_smart_verified,
             self.btn_smart_skills,
             self.btn_smart_paper,
@@ -177,6 +206,8 @@ class AssetsView(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             scope_row.addWidget(btn)
 
+        self.btn_smart_preferred.clicked.connect(self._apply_smart_preferred)
+        self.btn_smart_rated.clicked.connect(self._apply_smart_rated)
         self.btn_smart_verified.clicked.connect(self._apply_smart_verified)
         self.btn_smart_skills.clicked.connect(self._apply_smart_skills)
         self.btn_smart_paper.clicked.connect(self._apply_smart_paper)
@@ -210,6 +241,7 @@ class AssetsView(QWidget):
 
         self.cmb_sort = QComboBox()
         self.cmb_sort.addItem("最近更新", "updated")
+        self.cmb_sort.addItem("我的评分优先", "rating")
         self.cmb_sort.addItem("复用分优先", "reusability")
         self.cmb_sort.addItem("已验证优先", "verified")
         self.cmb_sort.addItem("按名称", "name")
@@ -267,11 +299,12 @@ class AssetsView(QWidget):
         t_layout.setSpacing(6)
 
         self.assets_table = QTableWidget()
-        configure_table(self.assets_table, ["资产名称", "业务分类", "验证状态", "版本", "复用分"])
-        self.assets_table.setColumnWidth(0, 188)
-        self.assets_table.setColumnWidth(1, 114)
-        self.assets_table.setColumnWidth(2, 78)
-        self.assets_table.setColumnWidth(3, 44)
+        configure_table(self.assets_table, ["资产名称", "业务分类", "权重评分", "验证状态", "版本", "复用分"])
+        self.assets_table.setColumnWidth(0, 172)
+        self.assets_table.setColumnWidth(1, 108)
+        self.assets_table.setColumnWidth(2, 82)
+        self.assets_table.setColumnWidth(3, 72)
+        self.assets_table.setColumnWidth(4, 42)
         self.assets_table.itemSelectionChanged.connect(self._on_select_asset)
         t_layout.addWidget(self.assets_table, 1)
 
@@ -315,6 +348,9 @@ class AssetsView(QWidget):
         name_col.addWidget(self.lbl_asset_name)
         name_col.addWidget(self.lbl_asset_meta)
 
+        self.badge_rating = Badge("", "neutral", right_card)
+        self.badge_rating.setVisible(False)
+
         self.badge_status = Badge("", "neutral", right_card)
         self.badge_status.setVisible(False)
 
@@ -328,6 +364,7 @@ class AssetsView(QWidget):
         self.btn_validate.clicked.connect(self._record_validation_action)
 
         header_row.addLayout(name_col, 1)
+        header_row.addWidget(self.badge_rating, 0, Qt.AlignmentFlag.AlignVCenter)
         header_row.addWidget(self.badge_status, 0, Qt.AlignmentFlag.AlignVCenter)
         header_row.addWidget(self.btn_copy_ai_ref)
         header_row.addWidget(self.btn_validate)
@@ -337,10 +374,77 @@ class AssetsView(QWidget):
 
         overview_tab = QWidget()
         ov_layout = QVBoxLayout(overview_tab)
-        ov_layout.setContentsMargins(0, 4, 0, 0)
+        ov_layout.setContentsMargins(0, 6, 0, 0)
+        ov_layout.setSpacing(8)
+
+        # 内联「我的权重评分与态度评语」面板（选中资产即可直接打分与表态）
+        rating_box = QFrame()
+        rating_box.setObjectName("SubCard")
+        rb_layout = QVBoxLayout(rating_box)
+        rb_layout.setContentsMargins(10, 8, 10, 8)
+        rb_layout.setSpacing(6)
+
+        rb_top = QHBoxLayout()
+        rb_top.setSpacing(5)
+        lbl_rb = QLabel("我的态度权重：")
+        lbl_rb.setObjectName("StrongText")
+        rb_top.addWidget(lbl_rb)
+
+        self._rating_group = QButtonGroup(self)
+        self._rating_group.setExclusive(True)
+        self._rating_buttons: dict[int | None, QPushButton] = {}
+        rating_choices: list[tuple[int | None, str, str]] = [
+            (None, "未评", "清除权重评分，回归中性"),
+            (1, "1★ 避雷", f"1★ {USER_RATING_LABELS[1]}：{USER_RATING_DESCRIPTIONS[1]}"),
+            (2, "2★ 慎用", f"2★ {USER_RATING_LABELS[2]}：{USER_RATING_DESCRIPTIONS[2]}"),
+            (3, "3★ 可用", f"3★ {USER_RATING_LABELS[3]}：{USER_RATING_DESCRIPTIONS[3]}"),
+            (4, "4★ 推荐", f"4★ {USER_RATING_LABELS[4]}：{USER_RATING_DESCRIPTIONS[4]}"),
+            (5, "5★ 主力", f"5★ {USER_RATING_LABELS[5]}：{USER_RATING_DESCRIPTIONS[5]}"),
+        ]
+        for idx, (val, label, tip) in enumerate(rating_choices):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setProperty("chip", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tip)
+            btn.setEnabled(False)
+            if val is None:
+                btn.setChecked(True)
+            self._rating_group.addButton(btn, idx)
+            self._rating_buttons[val] = btn
+            rb_top.addWidget(btn)
+        self._rating_group.idClicked.connect(self._on_rating_button_clicked)
+        rb_top.addStretch()
+        rb_layout.addLayout(rb_top)
+
+        rb_note_row = QHBoxLayout()
+        rb_note_row.setSpacing(6)
+        self.inp_attitude_note = QLineEdit()
+        self.inp_attitude_note.setPlaceholderText(
+            "写一句你对这个文件的态度（如：主力首选直接复用 / 配色太土仅参考布局 / 已过时避雷）…"
+        )
+        self.inp_attitude_note.setEnabled(False)
+        self.inp_attitude_note.returnPressed.connect(self._save_rating_action)
+
+        self.btn_save_rating = QPushButton("保存态度")
+        self.btn_save_rating.setProperty("primary", True)
+        self.btn_save_rating.setEnabled(False)
+        self.btn_save_rating.clicked.connect(self._save_rating_action)
+
+        self.btn_clear_rating = QPushButton("清空")
+        self.btn_clear_rating.setEnabled(False)
+        self.btn_clear_rating.clicked.connect(self._clear_rating_action)
+
+        rb_note_row.addWidget(self.inp_attitude_note, 1)
+        rb_note_row.addWidget(self.btn_save_rating)
+        rb_note_row.addWidget(self.btn_clear_rating)
+        rb_layout.addLayout(rb_note_row)
+
+        ov_layout.addWidget(rating_box)
+
         self.txt_overview = QTextEdit()
         self.txt_overview.setReadOnly(True)
-        ov_layout.addWidget(self.txt_overview)
+        ov_layout.addWidget(self.txt_overview, 1)
         self.detail_tabs.addTab(overview_tab, "概览与说明")
 
         self.versions_table = QTableWidget()
@@ -412,6 +516,33 @@ class AssetsView(QWidget):
         self._offset = 0
         self.refresh_data()
 
+    def _apply_smart_preferred(self) -> None:
+        self._reset_all_filters(refresh=False)
+        self._syncing_filters = True
+        try:
+            self._min_user_rating = 4
+            self._only_rated = True
+            for i in range(self.cmb_sort.count()):
+                if self.cmb_sort.itemData(i) == "rating":
+                    self.cmb_sort.setCurrentIndex(i)
+                    break
+        finally:
+            self._syncing_filters = False
+        self.refresh_data()
+
+    def _apply_smart_rated(self) -> None:
+        self._reset_all_filters(refresh=False)
+        self._syncing_filters = True
+        try:
+            self._only_rated = True
+            for i in range(self.cmb_sort.count()):
+                if self.cmb_sort.itemData(i) == "rating":
+                    self.cmb_sort.setCurrentIndex(i)
+                    break
+        finally:
+            self._syncing_filters = False
+        self.refresh_data()
+
     def _apply_smart_verified(self) -> None:
         self._syncing_filters = True
         try:
@@ -420,6 +551,8 @@ class AssetsView(QWidget):
             self._current_facet = None
             self._current_sub_tag = None
             self._unassigned_only = False
+            self._min_user_rating = None
+            self._only_rated = False
             self._min_reusability = 80.0
             for i in range(self.cmb_status.count()):
                 if self.cmb_status.itemData(i) == ValidationStatus.VERIFIED:
@@ -457,6 +590,8 @@ class AssetsView(QWidget):
             self._current_facet = None
             self._current_sub_tag = None
             self._min_reusability = None
+            self._min_user_rating = None
+            self._only_rated = False
             self._unassigned_only = False
             self._offset = 0
             self.search_input.clear()
@@ -570,6 +705,8 @@ class AssetsView(QWidget):
             validation_status=self.cmb_status.currentData(),
             tag=self._current_sub_tag,
             min_reusability_score=self._min_reusability,
+            min_user_rating=self._min_user_rating,
+            only_rated=self._only_rated,
             unassigned_only=self._unassigned_only,
             sort_by=str(self.cmb_sort.currentData() or "updated"),
             limit=_PAGE_SIZE,
@@ -603,15 +740,23 @@ class AssetsView(QWidget):
 
             self.assets_table.setItem(r, 0, QTableWidgetItem(a.name))
             self.assets_table.setItem(r, 1, QTableWidgetItem(facet_lbl))
+
+            rating_item = QTableWidgetItem(format_user_rating_badge(a.user_rating))
+            if a.user_rating is not None and a.user_rating in _RATING_TEXT_COLORS:
+                rating_item.setForeground(QColor(_RATING_TEXT_COLORS[a.user_rating]))
+            if a.user_attitude_note:
+                rating_item.setToolTip(f"态度评语：{a.user_attitude_note}")
+            self.assets_table.setItem(r, 2, rating_item)
+
             self.assets_table.setItem(
                 r,
-                2,
+                3,
                 QTableWidgetItem(
                     VALIDATION_STATUS_LABELS.get(a.validation_status.value, a.validation_status.value)
                 ),
             )
-            self.assets_table.setItem(r, 3, QTableWidgetItem(f"v{a.current_version}"))
-            self.assets_table.setItem(r, 4, QTableWidgetItem(f"{a.reusability_score:.0f}"))
+            self.assets_table.setItem(r, 4, QTableWidgetItem(f"v{a.current_version}"))
+            self.assets_table.setItem(r, 5, QTableWidgetItem(f"{a.reusability_score:.0f}"))
 
         if page.items:
             self.assets_table.selectRow(0)
@@ -622,7 +767,10 @@ class AssetsView(QWidget):
             self._current_ai_ref = ""
             self.btn_validate.setEnabled(False)
             self.btn_copy_ai_ref.setEnabled(False)
+            self.badge_rating.setVisible(False)
             self.badge_status.setVisible(False)
+            self._set_rating_controls_enabled(False)
+            self._sync_rating_controls(None, "")
             self.lbl_asset_name.setText("未匹配到符合条件的资产")
             self.lbl_asset_meta.setText("")
             self.preview.clear_preview()
@@ -657,25 +805,48 @@ class AssetsView(QWidget):
         proj_name = bundle.project.name if bundle.project else "未归属项目"
         type_lbl = ASSET_TYPE_LABELS.get(a.asset_type.value, a.asset_type.value)
         val_lbl = VALIDATION_STATUS_LABELS.get(a.validation_status.value, a.validation_status.value)
+        rating_summary = (
+            f"{format_user_rating_stars(a.user_rating)} {user_rating_label(a.user_rating)}"
+            if a.user_rating is not None
+            else "未评分"
+        )
         self.lbl_asset_meta.setText(
-            f"{facet_lbl} ({type_lbl}) · v{a.current_version} · 复用分 {a.reusability_score:.0f} · 所属：{proj_name}"
+            f"{facet_lbl} ({type_lbl}) · v{a.current_version} · 复用分 {a.reusability_score:.0f} · 权重 {rating_summary} · 所属：{proj_name}"
+        )
+        rating_ref_part = (
+            f" | {a.user_rating}★{user_rating_label(a.user_rating)}"
+            if a.user_rating is not None
+            else ""
         )
         self._current_ai_ref = (
-            f"[PMOS资产: {a.id} | {a.name} | {facet_lbl} | v{a.current_version} | {a.validation_status.value}]"
+            f"[PMOS资产: {a.id} | {a.name} | {facet_lbl} | v{a.current_version} | {a.validation_status.value}{rating_ref_part}]"
         )
+        if a.user_rating is not None:
+            self.badge_rating.setText(format_user_rating_badge(a.user_rating))
+            self.badge_rating.set_tone(_RATING_TONES.get(a.user_rating, "neutral"))
+            self.badge_rating.setVisible(True)
+        else:
+            self.badge_rating.setVisible(False)
+
         self.badge_status.setText(val_lbl)
         self.badge_status.set_tone(_VAL_TONES.get(a.validation_status.value, "neutral"))
         self.badge_status.setVisible(True)
+
+        self._set_rating_controls_enabled(True)
+        self._sync_rating_controls(a.user_rating, a.user_attitude_note)
 
         text_excerpt = self._bridge.read_safe_text_preview(a)
         self.preview.show_asset(a.source_location, a.name, text_excerpt=text_excerpt)
 
         tags_str = "、".join(tag_names) if tag_names else "无"
         path_state = "文件在线可访问" if bundle.source_file_exists else "仅托管记录或原路径不可访问"
+        rated_time_str = f"（{short_ts(a.rated_at)}）" if a.rated_at else ""
         overview_lines = [
             f"所属项目：{proj_name}",
             f"业务大类：{facet_lbl}（底层：{type_lbl}）  |  当前版本：v{a.current_version}",
             f"验证状态：{val_lbl}  |  复用评分：{a.reusability_score:.1f}",
+            f"权重评分：{rating_summary}{rated_time_str}",
+            f"态度评语：{a.user_attitude_note or '（尚未填写态度评语）'}",
             f"安全分级：{a.security_classification.value}  |  标签：{tags_str}",
             f"原始路径：{a.source_location or '—'}（{path_state}）",
             f"托管存储：{a.storage_location or '引用模式（原文件只读不动）'}",
@@ -716,6 +887,68 @@ class AssetsView(QWidget):
             )
             self.related_table.setItem(i, 2, QTableWidgetItem(rel.relation_type.value))
             self.related_table.setItem(i, 3, QTableWidgetItem("出向" if rel.direction == "outgoing" else "入向"))
+
+    def _set_rating_controls_enabled(self, enabled: bool) -> None:
+        for btn in self._rating_buttons.values():
+            btn.setEnabled(enabled)
+        self.inp_attitude_note.setEnabled(enabled)
+        self.btn_save_rating.setEnabled(enabled)
+        self.btn_clear_rating.setEnabled(enabled)
+
+    def _sync_rating_controls(self, rating: int | None, note: str) -> None:
+        self._selected_rating_value = rating
+        target_btn = self._rating_buttons.get(rating, self._rating_buttons.get(None))
+        if target_btn is not None:
+            target_btn.setChecked(True)
+        self.inp_attitude_note.setText(note or "")
+
+    def _on_rating_button_clicked(self, idx: int) -> None:
+        mapping: list[int | None] = [None, 1, 2, 3, 4, 5]
+        if 0 <= idx < len(mapping):
+            self._selected_rating_value = mapping[idx]
+
+    def _save_rating_action(self) -> None:
+        if not self._current_asset_id:
+            return
+        cur_id = self._current_asset_id
+        rating_val = self._selected_rating_value
+        note_text = self.inp_attitude_note.text().strip()
+        try:
+            updated = self._bridge.rate_asset(
+                asset_id=cur_id,
+                user_rating=rating_val,
+                user_attitude_note=note_text,
+                clear_rating=(rating_val is None),
+            )
+            self.refresh_data()
+            self.select_asset_by_id(cur_id)
+            if updated.user_rating is not None:
+                notify(
+                    self,
+                    f"已保存态度：{format_user_rating_badge(updated.user_rating)}",
+                )
+            elif updated.user_attitude_note:
+                notify(self, "已保存态度评语（未设星级）")
+            else:
+                notify(self, "已清空该资产的评分与态度评语")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "保存评分失败", str(exc))
+
+    def _clear_rating_action(self) -> None:
+        if not self._current_asset_id:
+            return
+        cur_id = self._current_asset_id
+        try:
+            self._bridge.rate_asset(
+                asset_id=cur_id,
+                user_attitude_note="",
+                clear_rating=True,
+            )
+            self.refresh_data()
+            self.select_asset_by_id(cur_id)
+            notify(self, "已清空评分与态度评语")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "清空评分失败", str(exc))
 
     def _copy_ai_reference(self) -> None:
         if not self._current_ai_ref:

@@ -167,6 +167,9 @@ class Asset(BaseModel):
     content_hash: str
     validation_status: ValidationStatus = ValidationStatus.UNVERIFIED
     reusability_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    user_rating: int | None = Field(default=None, ge=1, le=5)
+    user_attitude_note: str = ""
+    rated_at: str | None = None
     security_classification: SecurityClassification = SecurityClassification.INTERNAL
     usage_instructions: str = ""
     current_version: int = Field(default=1, ge=1)
@@ -274,10 +277,13 @@ class SearchQuery(BaseModel):
     asset_type: AssetType | None = None
     validation_status: ValidationStatus | None = None
     min_reusability_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    min_user_rating: int | None = Field(default=None, ge=1, le=5)
+    max_user_rating: int | None = Field(default=None, ge=1, le=5)
+    only_rated: bool = False
     related_to_asset_id: str | None = None
     scope: str | None = None  # "curated" | "ppt_library" | "all" | None
     facet: str | None = None  # AssetFacet value
-    sort_by: str = "relevance"  # "relevance" | "updated" | "reusability" | "verified" | "name"
+    sort_by: str = "relevance"  # "relevance" | "updated" | "reusability" | "rating" | "verified" | "name"
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -294,6 +300,9 @@ class SearchResultItem(BaseModel):
     asset_type: AssetType
     validation_status: ValidationStatus
     reusability_info: ReusabilityInfo
+    user_rating: int | None = Field(default=None, ge=1, le=5)
+    user_attitude_note: str = ""
+    rated_at: str | None = None
     source_location: str
     storage_location: str = ""
     version: VersionSummary

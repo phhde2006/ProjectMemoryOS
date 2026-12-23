@@ -30,6 +30,14 @@ import {
   statuses,
 } from "./ui";
 
+const RATING_LABELS: Record<number, string> = {
+  1: "1★ 避雷弃用",
+  2: "2★ 慎用参考",
+  3: "3★ 普通可用",
+  4: "4★ 推荐复用",
+  5: "5★ 主力首选",
+};
+
 function Thumbnail({ item }) {
   const el = useRef<HTMLDivElement>(null);
   const [visible, show] = useState(false);
@@ -73,6 +81,19 @@ function Editions({ item }) {
     [compare, toggle] = useState(false),
     [x, move] = useState(50);
   const [adding, add] = useState(false);
+  const [rating, setRating] = useState<number | null>(item.user_rating ?? null);
+  const [attitude, setAttitude] = useState<string>(item.user_attitude_note || "");
+  useEffect(() => {
+    setRating(item.user_rating ?? null);
+    setAttitude(item.user_attitude_note || "");
+  }, [item.id, item.user_rating, item.user_attitude_note]);
+  async function saveAttitude() {
+    const payload =
+      rating === null
+        ? { clear_user_rating: true, user_attitude_note: attitude.trim() }
+        : { user_rating: rating, user_attitude_note: attitude.trim() };
+    await change("edit_asset", payload, path, item.rev, "态度与权重评分已保存");
+  }
   const edition = list.items.find((m) => m.id === v),
     other = list.items.find((m) => m.id !== v);
   const proof = usePages("evidence", {}, { ...path, version_id: v });
@@ -162,6 +183,33 @@ function Editions({ item }) {
       <p>
         {item.description} {item.usage_instructions}
       </p>
+      <div className="paper" style={{ padding: "10px 12px", margin: "8px 0" }}>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <small>我的态度权重：</small>
+          {[null, 1, 2, 3, 4, 5].map((lv) => (
+            <button
+              key={String(lv)}
+              type="button"
+              className={"key small " + (rating === lv ? "blue" : "")}
+              onClick={() => setRating(lv)}
+            >
+              {lv === null ? "未评" : RATING_LABELS[lv]}
+            </button>
+          ))}
+        </div>
+        <div className="row" style={{ gap: 6, marginTop: 8 }}>
+          <input
+            aria-label="态度评语"
+            className="full"
+            value={attitude}
+            onChange={(e) => setAttitude(e.target.value)}
+            placeholder="记录你对这个文件的态度（如：主力首选 / 配色太土避雷）…"
+          />
+          <button type="button" className="key blue" onClick={() => void saveAttitude()}>
+            保存态度
+          </button>
+        </div>
+      </div>
       <div className="actions">
         <InlineEdit
           label="整理标本"
@@ -282,6 +330,7 @@ export function Lightbox() {
                     <b>{item.name}</b>
                     <small>
                       {facets[item.facet]} · {statuses[item.validation_status]}
+                      {item.user_rating ? " · " + RATING_LABELS[item.user_rating] : ""}
                     </small>
                   </button>
                 ))}

@@ -339,6 +339,8 @@ class Tile(Item):
     version_id: Id
     version_number: Rev
     validation_status: ValidationStatus
+    user_rating: int | None = Field(default=None, ge=1, le=5)
+    user_attitude_note: str = ""
     preview: PreviewKind
     updated_at: Time
 
@@ -347,6 +349,7 @@ class Specimen(Tile):
     description: str
     tags: list[str]
     usage_instructions: str
+    rated_at: Time | None = None
     related: list[Hit]
 
 
@@ -354,6 +357,9 @@ class AssetPatch(Patch):
     name: Name | None = None
     description: str | None = None
     usage_instructions: str | None = None
+    user_rating: int | None = Field(None, ge=1, le=5)
+    user_attitude_note: str | None = Field(None, max_length=2000)
+    clear_user_rating: bool | None = None
     add_tags: list[Name] | None = None
 
 

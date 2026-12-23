@@ -41,7 +41,9 @@ def create_mcp_server(
             "2. 检索资产默认使用 `search_assets(..., scope='curated', view='index')` 仅聚焦核心精选资产并返回精简索引；"
             "需要统计摸底传 `view='counts'`；只有找 PPT 模板或复用大宗素材时才传 `scope='ppt_library'`；"
             "选中 1~3 条后再调用 `get_asset` / `get_asset_usage_guide` 深读详情。\n"
-            "3. 严格遵守只读保护原文件、严禁伪造 `user_stated` 记忆、知识必附出处、敏感内容拦截与分级权限策略。"
+            "3. 高度尊重用户的资产权重评分（1~5 星）与态度评语：5★主力首选/4★推荐复用优先推荐；1★避雷弃用严禁直接套用；"
+            "严禁 AI 擅自替用户打分，仅在用户明确表态后通过 `update_asset_metadata` 代为记录。\n"
+            "4. 严格遵守只读保护原文件、严禁伪造 `user_stated` 记忆、知识必附出处、敏感内容拦截与分级权限策略。"
         ),
         host=host,
         port=port,
@@ -52,8 +54,8 @@ def create_mcp_server(
     @mcp.tool(
         name="search_assets",
         description=(
-            "检索跨项目资产库（默认 scope='curated' 仅查核心精选，view='index' 返回省 Token 索引）。"
-            "找 PPT 模板请传 scope='ppt_library'；支持 9 大业务分类 facet、any_tags/exclude_tags、offset 分页与 view='counts'|'index'|'full'。"
+            "检索跨项目资产库（默认 scope='curated' 仅查核心精选，view='index' 返回省 Token 索引，并按用户 1~5 星权重分提权/降权）。"
+            "找 PPT 模板请传 scope='ppt_library'；支持 9 大业务分类 facet、min_user_rating/only_rated、sort_by='rating'、offset 分页与 view='counts'|'index'|'full'。"
         ),
     )
     def search_assets(
@@ -70,6 +72,8 @@ def create_mcp_server(
         asset_type: str | None = None,
         validation_status: str | None = None,
         min_reusability_score: float | None = None,
+        min_user_rating: int | None = None,
+        only_rated: bool = False,
         scope: str | None = None,
         facet: str | None = None,
         offset: int = 0,
@@ -92,6 +96,8 @@ def create_mcp_server(
             asset_type=asset_type,
             validation_status=validation_status,
             min_reusability_score=min_reusability_score,
+            min_user_rating=min_user_rating,
+            only_rated=only_rated,
             scope=scope,
             facet=facet,
             offset=offset,
@@ -182,6 +188,8 @@ def create_mcp_server(
         usage_instructions: str = "",
         tags: list[str] | None = None,
         reusability_score: float = 0.0,
+        user_rating: int | None = None,
+        user_attitude_note: str = "",
         mark_as_candidate: bool = True,
         import_mode: str = "managed_copy",
     ) -> dict[str, Any]:
@@ -196,6 +204,8 @@ def create_mcp_server(
             usage_instructions=usage_instructions,
             tags=tags,
             reusability_score=reusability_score,
+            user_rating=user_rating,
+            user_attitude_note=user_attitude_note,
             mark_as_candidate=mark_as_candidate,
             import_mode=import_mode,
         )
@@ -248,7 +258,10 @@ def create_mcp_server(
 
     @mcp.tool(
         name="update_asset_metadata",
-        description="更新已有资产的描述性元数据与标签（绝不修改历史版本，也不可直接伪造 verified；需 metadata_update 权限）。",
+        description=(
+            "更新已有资产的描述性元数据、标签，或按用户明确表态代记权重评分（1~5 星）与态度评语"
+            "（严禁擅自替用户打分，绝不修改历史版本，不可伪造 verified；需 metadata_update 权限）。"
+        ),
     )
     def update_asset_metadata(
         asset_id: str,
@@ -257,6 +270,9 @@ def create_mcp_server(
         project_id: str | None = None,
         asset_type: str | None = None,
         reusability_score: float | None = None,
+        user_rating: int | None = None,
+        user_attitude_note: str | None = None,
+        clear_user_rating: bool = False,
         usage_instructions: str | None = None,
         add_tags: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -267,6 +283,9 @@ def create_mcp_server(
             project_id=project_id,
             asset_type=asset_type,
             reusability_score=reusability_score,
+            user_rating=user_rating,
+            user_attitude_note=user_attitude_note,
+            clear_user_rating=clear_user_rating,
             usage_instructions=usage_instructions,
             add_tags=add_tags,
         )

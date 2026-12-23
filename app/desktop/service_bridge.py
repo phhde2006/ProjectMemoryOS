@@ -382,6 +382,8 @@ class DesktopServiceBridge:
         validation_status: ValidationStatus | str | None = None,
         tag: str | None = None,
         min_reusability_score: float | None = None,
+        min_user_rating: int | None = None,
+        only_rated: bool = False,
         unassigned_only: bool = False,
         sort_by: str = "updated",
         limit: int = 60,
@@ -417,6 +419,8 @@ class DesktopServiceBridge:
             asset_type=parsed_type,
             validation_status=parsed_status,
             min_reusability_score=min_reusability_score,
+            min_user_rating=min_user_rating,
+            only_rated=only_rated,
             scope=parsed_scope.value,
             facet=parsed_facet.value if parsed_facet else None,
             sort_by="relevance" if query.strip() and sort_by == "updated" else sort_by,
@@ -550,6 +554,35 @@ class DesktopServiceBridge:
             actor=self.ACTOR,
         )
         return imp.asset
+
+    def rate_asset(
+        self,
+        *,
+        asset_id: str,
+        user_rating: int | None = None,
+        user_attitude_note: str | None = None,
+        clear_rating: bool = False,
+    ) -> Asset:
+        if user_attitude_note and user_attitude_note.strip():
+            screen = self._runtime.screener.screen_text(user_attitude_note)
+            if screen.is_blocked:
+                self._runtime.audit.record(
+                    actor=self.ACTOR,
+                    action="desktop.rate_asset.blocked_sensitive",
+                    target_type="asset",
+                    target_id=asset_id,
+                    details={"findings": screen.findings},
+                )
+                raise SecurityPolicyError(
+                    f"态度评语中包含敏感凭据特征，已拒绝保存: {', '.join(screen.findings)}"
+                )
+        return self._runtime.assets.rate_asset(
+            asset_id,
+            user_rating=user_rating,
+            user_attitude_note=user_attitude_note,
+            clear_rating=clear_rating,
+            actor=self.ACTOR,
+        )
 
     def record_validation(
         self,

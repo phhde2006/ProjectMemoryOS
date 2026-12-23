@@ -25,12 +25,15 @@ from app.core.exceptions import EntityNotFoundError, SecurityPolicyError, Valida
 from app.core.facets import (
     AssetFacet,
     AssetScope,
+    build_user_attitude_caution,
+    build_user_attitude_payload,
     compact_search_item,
     compute_asset_taxonomy,
     is_bulk_archive_asset,
     parse_facet,
     parse_scope,
     resolve_doc_path,
+    user_rating_weight_delta,
 )
 from app.core.job_manager import JobType
 from app.core.models import (
@@ -112,6 +115,8 @@ class PMOSMCPTools:
         asset_type: str | None = None,
         validation_status: str | None = None,
         min_reusability_score: float | None = None,
+        min_user_rating: int | None = None,
+        only_rated: bool = False,
         scope: str | None = None,
         facet: str | None = None,
         offset: int = 0,
@@ -125,14 +130,16 @@ class PMOSMCPTools:
             raise ValidationError("limit 必须在 1 到 200 之间")
         if offset < 0:
             raise ValidationError("offset 不能小于 0")
+        if min_user_rating is not None and not (1 <= int(min_user_rating) <= 5):
+            raise ValidationError("min_user_rating 必须在 1 到 5 之间")
 
         view_mode = (view or "index").strip().lower()
         if view_mode not in ("counts", "index", "full"):
             raise ValidationError("view 仅支持 'counts' | 'index' | 'full'")
 
         sort_mode = (sort_by or "relevance").strip().lower()
-        if sort_mode not in ("relevance", "updated", "reusability", "verified", "name"):
-            raise ValidationError("sort_by 仅支持 relevance/updated/reusability/verified/name")
+        if sort_mode not in ("relevance", "updated", "reusability", "rating", "verified", "name"):
+            raise ValidationError("sort_by 仅支持 relevance/updated/reusability/rating/verified/name")
 
         # 精确查找或指定项目时若未显式限定 scope，默认穿透全库以免漏检
         has_exact_target = bool(exact_id or content_hash or exact_name or project_id or project_name)
@@ -162,6 +169,8 @@ class PMOSMCPTools:
             asset_type=_parse_enum(AssetType, asset_type, "asset_type"),
             validation_status=_parse_enum(ValidationStatus, validation_status, "validation_status"),
             min_reusability_score=min_reusability_score,
+            min_user_rating=min_user_rating,
+            only_rated=bool(only_rated),
             scope=parsed_scope.value,
             facet=parsed_facet.value if parsed_facet else None,
             sort_by=sort_mode,
@@ -200,6 +209,10 @@ class PMOSMCPTools:
 
         if view_mode == "full":
             full_dict = resp.model_dump()
+            for raw_item, item_obj in zip(full_dict.get("items", []), resp.items):
+                caution = build_user_attitude_caution(item_obj.user_rating, item_obj.user_attitude_note)
+                if caution:
+                    raw_item["attitude_warning"] = caution
             full_dict["view"] = "full"
             full_dict["scope"] = parsed_scope.value
             full_dict["returned_count"] = len(resp.items)
@@ -248,6 +261,11 @@ class PMOSMCPTools:
         related = self._runtime.assets.get_related_assets(asset_id)
         return {
             "asset": asset.model_dump(),
+            "user_attitude": build_user_attitude_payload(
+                asset.user_rating,
+                asset.user_attitude_note,
+                asset.rated_at,
+            ),
             "versions": [v.model_dump() for v in versions],
             "latest_version_validations": [r.model_dump() for r in validations],
             "related_assets": [rel.model_dump() for rel in related],
@@ -374,10 +392,12 @@ class PMOSMCPTools:
         usage_instructions: str = "",
         tags: list[str] | None = None,
         reusability_score: float = 0.0,
+        user_rating: int | None = None,
+        user_attitude_note: str = "",
         mark_as_candidate: bool = True,
         import_mode: str = "managed_copy",
     ) -> dict[str, Any]:
-        """由 Agent 提交候选资产（严格敏感筛查，绝不绕过证据自封 verified）。"""
+        """由 Agent 提交候选资产（严格敏感筛查，绝不绕过证据自封 verified；评分仅按用户口头表态代记）。"""
         self._policy.enforce("register_asset")
         has_file = bool(file_path and file_path.strip())
         has_content = content is not None
@@ -387,6 +407,12 @@ class PMOSMCPTools:
             raise ValidationError("register_asset 不能同时提供 file_path 与 content")
         if not (0.0 <= reusability_score <= 100.0):
             raise ValidationError("reusability_score 必须在 0.0 到 100.0 之间")
+        if user_attitude_note.strip():
+            note_screen = self._runtime.screener.screen_text(user_attitude_note)
+            if note_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"态度评语中检测到敏感凭据，已阻止录入: {', '.join(note_screen.findings)}"
+                )
 
         parsed_type: AssetType = _parse_enum(AssetType, asset_type, "asset_type") or AssetType.OTHER
         parsed_mode: ImportMode = (
@@ -427,6 +453,8 @@ class PMOSMCPTools:
                 import_mode=parsed_mode,
                 validation_status=initial_status,
                 reusability_score=reusability_score,
+                user_rating=user_rating,
+                user_attitude_note=user_attitude_note,
                 security_classification=sec_cls,
                 usage_instructions=usage_instructions,
                 tags=tags,
@@ -465,6 +493,8 @@ class PMOSMCPTools:
                 source_location=source_location,
                 validation_status=initial_status,
                 reusability_score=reusability_score,
+                user_rating=user_rating,
+                user_attitude_note=user_attitude_note,
                 security_classification=sec_cls,
                 usage_instructions=usage_instructions,
                 tags=tags,
@@ -572,11 +602,20 @@ class PMOSMCPTools:
         project_id: str | None = None,
         asset_type: str | None = None,
         reusability_score: float | None = None,
+        user_rating: int | None = None,
+        user_attitude_note: str | None = None,
+        clear_user_rating: bool = False,
         usage_instructions: str | None = None,
         add_tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """更新资产描述性元数据与标签（禁止篡改不可变版本，禁止绕过证据伪造 verified）。"""
+        """更新资产描述性元数据、用户权重评分（1~5 星）与态度评语（严禁篡改历史版本，评分仅按用户口头表态代记）。"""
         self._policy.enforce("update_asset_metadata")
+        if user_attitude_note is not None and user_attitude_note.strip():
+            note_screen = self._runtime.screener.screen_text(user_attitude_note)
+            if note_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"态度评语中检测到敏感凭据，已拒绝写入: {', '.join(note_screen.findings)}"
+                )
         parsed_type = _parse_enum(AssetType, asset_type, "asset_type")
         updated = self._runtime.assets.update_metadata(
             asset_id,
@@ -585,6 +624,9 @@ class PMOSMCPTools:
             project_id=project_id,
             asset_type=parsed_type,
             reusability_score=reusability_score,
+            user_rating=user_rating,
+            user_attitude_note=user_attitude_note,
+            clear_user_rating=clear_user_rating,
             usage_instructions=usage_instructions,
             actor=self.actor,
         )
@@ -593,7 +635,13 @@ class PMOSMCPTools:
             refreshed = self._runtime.assets.get_asset(asset_id)
             assert refreshed is not None
             updated = refreshed
-        return updated.model_dump()
+        payload = updated.model_dump()
+        payload["user_attitude"] = build_user_attitude_payload(
+            updated.user_rating,
+            updated.user_attitude_note,
+            updated.rated_at,
+        )
+        return payload
 
     # =========================================================================
     # Group 3: Automation (4 tools)
@@ -691,7 +739,7 @@ class PMOSMCPTools:
             limit=limit,
         )
         resp = self._runtime.search.search(sq)
-        # 优先排序：已验证 > 部分验证 > 其他，其次按复用评分降序
+        # 优先排序：用户权重正向优先、避雷(1★)垫底；其次按验证状态与复用分降序
         priority = {
             ValidationStatus.VERIFIED: 3,
             ValidationStatus.PARTIALLY_VERIFIED: 2,
@@ -701,17 +749,26 @@ class PMOSMCPTools:
         sorted_items = sorted(
             resp.items,
             key=lambda it: (
+                0 if it.user_rating == 1 else 1,
+                user_rating_weight_delta(it.user_rating),
                 priority.get(it.validation_status, -1),
                 it.reusability_info.score,
                 it.rank_score,
             ),
             reverse=True,
         )
+        dumped_items: list[dict[str, Any]] = []
+        for it in sorted_items:
+            row = it.model_dump()
+            caution = build_user_attitude_caution(it.user_rating, it.user_attitude_note)
+            if caution:
+                row["attitude_warning"] = caution
+            dumped_items.append(row)
         return {
-            "total_count": len(sorted_items),
+            "total_count": len(dumped_items),
             "verified_only": verified_only,
             "min_reusability_score": min_reusability_score,
-            "items": [it.model_dump() for it in sorted_items],
+            "items": dumped_items,
         }
 
     def get_asset_usage_guide(self, *, asset_id: str) -> dict[str, Any]:
@@ -740,6 +797,14 @@ class PMOSMCPTools:
             "project": project.model_dump() if project else None,
             "validation_status": asset.validation_status.value,
             "reusability_score": asset.reusability_score,
+            "user_rating": asset.user_rating,
+            "user_attitude_note": asset.user_attitude_note,
+            "rated_at": asset.rated_at,
+            "user_attitude": build_user_attitude_payload(
+                asset.user_rating,
+                asset.user_attitude_note,
+                asset.rated_at,
+            ),
             "source_location": asset.source_location,
             "storage_location": asset.storage_location,
             "usage_instructions": asset.usage_instructions,

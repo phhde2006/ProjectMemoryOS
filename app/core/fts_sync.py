@@ -54,6 +54,7 @@ def sync_asset_fts_in_tx(conn: sqlite3.Connection, asset_id: str) -> None:
             a.asset_type,
             a.source_location,
             a.usage_instructions,
+            COALESCE(a.user_attitude_note, '') AS user_attitude_note,
             COALESCE(p.name, '') AS project_name
         FROM assets a
         LEFT JOIN projects p ON a.project_id = p.id
@@ -69,6 +70,11 @@ def sync_asset_fts_in_tx(conn: sqlite3.Connection, asset_id: str) -> None:
         (asset_id,),
     ).fetchall()
     tags_text = " ".join(f"{t['tag']} {t['category']}" for t in tag_rows)
+
+    combined_desc = row["description"] or ""
+    attitude_note = (row["user_attitude_note"] or "").strip()
+    if attitude_note:
+        combined_desc = f"{combined_desc}\n{attitude_note}".strip()
 
     conn.execute(
         """
@@ -87,7 +93,7 @@ def sync_asset_fts_in_tx(conn: sqlite3.Connection, asset_id: str) -> None:
         (
             row["id"],
             row["name"],
-            row["description"],
+            combined_desc,
             row["asset_type"],
             row["source_location"],
             row["usage_instructions"],

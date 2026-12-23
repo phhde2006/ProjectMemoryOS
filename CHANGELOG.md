@@ -11,7 +11,8 @@
 - 新增统一业务分类与精简投影底座 `app/core/facets.py`：定义 3 大作用域（`curated` 核心精选 / `ppt_library` PPT 模板索引库 / `all`）与 9 大互斥中文业务分类（独立拆分 `paper_chart` 科研与论文图例，自动纠偏历史错标为 `image` 的 `.svg` 文件）。
 - 升级 `SearchEngine` 与 FastMCP `search_assets`（保持 39 工具零破坏）：新增 `scope`、`facet`、`any_tags`/`exclude_tags`、`offset`、`sort_by`、轻量分页仅水合当前页，以及 `view="counts"|"index"|"full"` 三级省 Token 投影与 `ppt_library` 智能提示；新增 4 个只读 MCP Resources（`pmos://guide`、`pmos://taxonomy`、`pmos://profile/brief`、`pmos://projects/active`）。
 - 升级桌面端经典资产库视图 `app/desktop/views/assets.py`：默认聚焦核心精选并隔离大宗 PPT 索引库，新增左侧 9 大业务分类栏、动态二级细分标签条、智能集合、每页 60 条真分页（彻底修复 400 条硬截断）及「复制给 AI」一键引用按钮。
-- 新增 `docs/FIRST_PRINCIPLES_AND_PLAN.md`（第一性原则与演进计划）与 `docs/AI_AGENT_PLAYBOOK.md`（面向 AI Agent 的操作说明，明确入库须尽量填写来源文件地址），同步对齐 `docs/MCP_DESIGN.md`（39 工具 + 4 Resources），新增 `tests/test_facets_and_ai_calling.py`（全量 128 项测试通过）。
+- 新增 `docs/FIRST_PRINCIPLES_AND_PLAN.md`（第一性原则与演进计划）与 `docs/AI_AGENT_PLAYBOOK.md`（面向 AI Agent 的操作说明，明确入库须尽量填写来源文件地址），同步对齐 `docs/MCP_DESIGN.md`（39 工具 + 4 Resources），新增 `tests/test_facets_and_ai_calling.py`。
+- 新增 **资产 1~5 星主观权重评分与态度评语全链路**：新增无损迁移 `migrations/015_asset_user_rating.sql`（`user_rating` / `user_attitude_note` / `rated_at`）、`AssetManager.rate_asset` 与 `asset.rate` 审计；检索引擎支持 5★/4★ 显著提权、1★（避雷弃用）强降权但保留可见性并附 `attitude_warning`、态度评语纳入 FTS5/子串搜索、支持 `min_user_rating`/`only_rated`/`sort_by="rating"`；MCP（`search_assets`/`get_asset`/`get_asset_usage_guide`/`find_reusable_components`/`register_asset`/`update_asset_metadata`，保持 39 工具）、REST API（`POST /api/v1/assets/{id}/rating`）、PySide6 桌面端右侧内联打分卡与「4★+ 优选」「已评分」快捷集合、以及 Web 工作台灯箱双端同步支持；新增 `tests/test_asset_user_rating.py`（全量 132 项测试通过）。
 
 ### 仓库许可
 

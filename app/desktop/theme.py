@@ -304,6 +304,12 @@ QFrame#Card, QFrame#MetricCard {{
     border-radius: {p.radius_card}px;
 }}
 
+QFrame#SubCard {{
+    background-color: {p.bg_subtle};
+    border: 1px solid {p.border};
+    border-radius: {p.radius_control}px;
+}}
+
 QFrame#MetricCard:hover {{
     border-color: {p.border_strong};
 }}

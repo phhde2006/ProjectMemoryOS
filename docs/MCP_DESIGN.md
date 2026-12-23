@@ -57,9 +57,9 @@
 ### 2.3 v1.0 保留兼容工具（19 个，签名与行为零破坏）
 
 - 检索只读（7）：
-  - `search_assets`（**v2.1+ AI 友好升级**）：新增 `scope='curated'|'ppt_library'|'all'`（默认 `curated`，精确查找自动穿透 `all`）、`facet`（9 大业务分类）、`any_tags`、`exclude_tags`、`offset`、`view='counts'|'index'|'full'`（默认 `index` 省 80%+ Token）、`include_facets`、`sort_by` 与智能 `hint`
-  - `get_asset`, `search_projects`*(兼容别名，推荐 `project_search`)*, `get_project_context`*(兼容别名，推荐 `project_read`)*, `get_related_assets`, `search_knowledge`*(兼容别名，推荐 `knowledge_search`)*, `list_recent_assets`
-- 提交维护（4）：`register_asset`, `record_validation`, `register_knowledge`*(兼容别名，推荐 `knowledge_create`)*, `update_asset_metadata`
+  - `search_assets`（**v2.1+ AI 友好升级**）：新增 `scope='curated'|'ppt_library'|'all'`（默认 `curated`，精确查找自动穿透 `all`）、`facet`（9 大业务分类）、`any_tags`、`exclude_tags`、`min_user_rating`、`only_rated`、`offset`、`view='counts'|'index'|'full'`（默认 `index` 省 80%+ Token）、`include_facets`、`sort_by`（支持 `rating` 按用户权重分优先）与智能 `hint`；默认相关性排序自动按用户 1~5 星权重提权/降权，1★ 资产透出 `attitude_warning`
+  - `get_asset`（含 `user_attitude` 完整评分与态度评语区块）, `search_projects`*(兼容别名，推荐 `project_search`)*, `get_project_context`*(兼容别名，推荐 `project_read`)*, `get_related_assets`, `search_knowledge`*(兼容别名，推荐 `knowledge_search`)*, `list_recent_assets`
+- 提交维护（4）：`register_asset`（支持可选 `user_rating`/`user_attitude_note`）, `record_validation`, `register_knowledge`*(兼容别名，推荐 `knowledge_create`)*, `update_asset_metadata`（支持按用户口头表态代记 `user_rating`/`user_attitude_note`/`clear_user_rating`，严禁 AI 擅自打分，经敏感词筛查与审计）
 - 自动化（4）：`scan_source`, `get_job_status`, `sync_notion`, `list_registered_sources`
 - 复用上下文（4）：`find_reusable_components`, `get_asset_usage_guide`, `get_knowledge_context`, `create_project_context`
 

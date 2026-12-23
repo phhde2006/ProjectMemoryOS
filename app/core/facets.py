@@ -76,6 +76,97 @@ FACET_DESCRIPTIONS: dict[str, str] = {
     AssetFacet.VIDEO.value: "视觉短片与动态演示录像（MP4/WebM）",
 }
 
+# 用户 1~5 星主观权重评分体系（未评分 = None）
+USER_RATING_LABELS: dict[int, str] = {
+    1: "避雷弃用",
+    2: "慎用参考",
+    3: "普通可用",
+    4: "推荐复用",
+    5: "主力首选",
+}
+
+USER_RATING_DESCRIPTIONS: dict[int, str] = {
+    1: "严禁直接套用，仅作反面参考或历史留档",
+    2: "存在明显短板，需人工改造后才可谨慎参考",
+    3: "质量正常，按场景按需使用",
+    4: "质量可靠，推荐优先复用",
+    5: "核心主力资产，同类需求强烈首选",
+}
+
+# 权重分对 AI 相关性检索排序的加权/降权修正值
+USER_RATING_WEIGHT_DELTAS: dict[int, float] = {
+    1: -45.0,
+    2: -12.0,
+    3: 0.0,
+    4: 12.0,
+    5: 24.0,
+}
+
+
+def normalize_user_rating(value: int | None) -> int | None:
+    """校验并规范化 1~5 星整数评分（允许 None 表示未评分）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 5):
+        raise ValueError("user_rating 必须是 1 到 5 之间的整数，或留空表示未评分")
+    return int(value)
+
+
+def user_rating_label(rating: int | None) -> str:
+    if rating is None:
+        return "未评"
+    return USER_RATING_LABELS.get(int(rating), f"{rating}星")
+
+
+def format_user_rating_stars(rating: int | None) -> str:
+    if rating is None:
+        return "—"
+    r = max(1, min(5, int(rating)))
+    return "★" * r + "☆" * (5 - r)
+
+
+def format_user_rating_badge(rating: int | None) -> str:
+    if rating is None:
+        return "未评"
+    r = max(1, min(5, int(rating)))
+    return f"{r}★ {USER_RATING_LABELS.get(r, '')}".strip()
+
+
+def user_rating_weight_delta(rating: int | None) -> float:
+    if rating is None:
+        return 0.0
+    return USER_RATING_WEIGHT_DELTAS.get(int(rating), 0.0)
+
+
+def build_user_attitude_caution(rating: int | None, note: str = "") -> str:
+    """当用户标为低分（尤其是 1★ 避雷弃用）时，生成面向 AI 的明确警示语。"""
+    cleaned_note = " ".join((note or "").split())
+    if rating == 1:
+        suffix = f" 评语：{cleaned_note}" if cleaned_note else ""
+        return f"【避雷警示】用户已将该资产标为 1★（避雷弃用），请勿直接复用或默认推荐！{suffix}"
+    if rating == 2:
+        suffix = f" 评语：{cleaned_note}" if cleaned_note else ""
+        return f"【慎用提示】用户已将该资产标为 2★（慎用参考），复用前请先说明局限并征求确认。{suffix}"
+    return ""
+
+
+def build_user_attitude_payload(
+    rating: int | None,
+    note: str = "",
+    rated_at: str | None = None,
+) -> dict[str, Any]:
+    """构建面向 MCP/API 详情响应的结构化用户态度摘要。"""
+    cleaned_note = (note or "").strip()
+    return {
+        "user_rating": rating,
+        "rating_label": user_rating_label(rating),
+        "stars": format_user_rating_stars(rating),
+        "user_attitude_note": cleaned_note,
+        "rated_at": rated_at,
+        "weight_delta": user_rating_weight_delta(rating),
+        "caution": build_user_attitude_caution(rating, cleaned_note),
+    }
+
 _SKILL_ASSET_TYPES = frozenset(
     {
         AssetType.AGENT_WORKFLOW.value,
@@ -326,6 +417,14 @@ def compact_search_item(item: SearchResultItem) -> dict[str, Any]:
         "source_ext": ext,
         "is_bulk_archive": is_bulk,
     }
+    if item.user_rating is not None:
+        payload["user_rating"] = item.user_rating
+        payload["user_rating_label"] = user_rating_label(item.user_rating)
+    if item.user_attitude_note and item.user_attitude_note.strip():
+        payload["user_attitude_note"] = _brief_text(item.user_attitude_note, 80)
+    caution = build_user_attitude_caution(item.user_rating, item.user_attitude_note)
+    if caution:
+        payload["attitude_warning"] = caution
     if item.source_path_exists is not None:
         payload["source_path_exists"] = item.source_path_exists
     return payload

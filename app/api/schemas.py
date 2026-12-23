@@ -71,6 +71,8 @@ class CreateAssetRequest(BaseModel):
     content: str | None = None
     import_mode: ImportMode = ImportMode.MANAGED_COPY
     reusability_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    user_rating: int | None = Field(default=None, ge=1, le=5)
+    user_attitude_note: str = Field(default="", max_length=2000)
     security_classification: SecurityClassification = SecurityClassification.INTERNAL
     usage_instructions: str = ""
     tags: list[str] = Field(default_factory=list)
@@ -109,9 +111,21 @@ class UpdateAssetMetadataRequest(BaseModel):
     project_id: str | None = None
     asset_type: AssetType | None = None
     reusability_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    user_rating: int | None = Field(default=None, ge=1, le=5)
+    user_attitude_note: str | None = Field(default=None, max_length=2000)
+    clear_user_rating: bool = False
     security_classification: SecurityClassification | None = None
     usage_instructions: str | None = None
     add_tags: list[str] = Field(default_factory=list)
+    actor: str = "api_client"
+
+
+class RateAssetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_rating: int | None = Field(default=None, ge=1, le=5)
+    user_attitude_note: str | None = Field(default=None, max_length=2000)
+    clear_rating: bool = False
     actor: str = "api_client"
 
 

@@ -34,6 +34,7 @@ from app.api.schemas import (
     MergeMemoriesRequest,
     NotionSyncRequest,
     ProjectListResponse,
+    RateAssetRequest,
     RecordValidationRequest,
     ResolveConflictRequest,
     ReviewGenerateRequest,
@@ -238,6 +239,12 @@ def create_app(
         tags=["assets"],
     )
     def create_asset(req: CreateAssetRequest) -> AssetCreateResponse:
+        if req.user_attitude_note and req.user_attitude_note.strip():
+            note_screen = runtime.screener.screen_text(req.user_attitude_note)
+            if note_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"态度评语包含敏感凭据，已拒绝录入资产库: {', '.join(note_screen.findings)}"
+                )
         # 强制安全筛查：拦截私钥、API Key 等敏感凭据写入资产库
         if req.file_path:
             target = Path(req.file_path).expanduser()
@@ -268,6 +275,8 @@ def create_app(
                 import_mode=req.import_mode,
                 validation_status=ValidationStatus.UNVERIFIED,
                 reusability_score=req.reusability_score,
+                user_rating=req.user_rating,
+                user_attitude_note=req.user_attitude_note,
                 security_classification=effective_sec,
                 usage_instructions=req.usage_instructions,
                 tags=req.tags,
@@ -303,6 +312,8 @@ def create_app(
                 source_location=req.source_location,
                 validation_status=ValidationStatus.UNVERIFIED,
                 reusability_score=req.reusability_score,
+                user_rating=req.user_rating,
+                user_attitude_note=req.user_attitude_note,
                 security_classification=effective_sec,
                 usage_instructions=req.usage_instructions,
                 tags=req.tags,
@@ -328,6 +339,12 @@ def create_app(
 
     @app.patch("/api/v1/assets/{asset_id}", response_model=Asset, dependencies=auth_dep, tags=["assets"])
     def update_asset_metadata(asset_id: str, req: UpdateAssetMetadataRequest) -> Asset:
+        if req.user_attitude_note and req.user_attitude_note.strip():
+            note_screen = runtime.screener.screen_text(req.user_attitude_note)
+            if note_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"态度评语包含敏感凭据，已拒绝写入: {', '.join(note_screen.findings)}"
+                )
         updated = runtime.assets.update_metadata(
             asset_id,
             name=req.name,
@@ -335,6 +352,9 @@ def create_app(
             project_id=req.project_id,
             asset_type=req.asset_type,
             reusability_score=req.reusability_score,
+            user_rating=req.user_rating,
+            user_attitude_note=req.user_attitude_note,
+            clear_user_rating=req.clear_user_rating,
             security_classification=req.security_classification,
             usage_instructions=req.usage_instructions,
             actor=req.actor,
@@ -345,6 +365,22 @@ def create_app(
             assert refreshed is not None
             return refreshed
         return updated
+
+    @app.post("/api/v1/assets/{asset_id}/rating", response_model=Asset, dependencies=auth_dep, tags=["assets"])
+    def rate_asset(asset_id: str, req: RateAssetRequest) -> Asset:
+        if req.user_attitude_note and req.user_attitude_note.strip():
+            note_screen = runtime.screener.screen_text(req.user_attitude_note)
+            if note_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"态度评语包含敏感凭据，已拒绝写入: {', '.join(note_screen.findings)}"
+                )
+        return runtime.assets.rate_asset(
+            asset_id,
+            user_rating=req.user_rating,
+            user_attitude_note=req.user_attitude_note,
+            clear_rating=req.clear_rating,
+            actor=req.actor,
+        )
 
     @app.post(
         "/api/v1/assets/{asset_id}/validate",
