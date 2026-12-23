@@ -307,3 +307,7 @@ ProjectMemoryOS/
 - **架构与协议**：[2.0 六层总体架构](docs/ARCHITECTURE_V2.md) · [数据库无损迁移方案](docs/DATABASE_MIGRATION.md) · [统一 Memory REST API 规范](docs/API_DESIGN.md) · [跨 AI MCP Server 设计](docs/MCP_DESIGN.md) · [个人知识模型与图谱 Schema](docs/KNOWLEDGE_SCHEMA.md)
 - **安装、使用与灾备**：[部署与安全授权指南](docs/DEPLOYMENT_GUIDE.md) · [日常使用与跨 AI 协作手册](docs/USER_GUIDE.md) · [备份校验与灾难恢复指南](docs/RECOVERY_GUIDE.md) · [故障排查与诊断手册](docs/TROUBLESHOOTING.md)
 - **安全与外部接入**：[安全架构与合规说明](docs/SECURITY.md) · [MCP 多客户端配置](docs/MCP_SETUP.md) · [ChatGPT 便携协议与提示词](docs/CHATGPT_PROMPT_AND_SETUP.md) · [OpenAI 配置](docs/OPENAI_SETUP.md) · [Gemini 配置](docs/GEMINI_SETUP.md) · [GitHub 集成](docs/GITHUB_SETUP.md) · [Notion 同步配置](docs/NOTION_SETUP.md)
+
+## 许可 / License
+
+本仓库中由 phhde2006 持有版权的原创内容采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE）。第三方代码、依赖、数据和素材仍按原许可使用，原有署名与声明保留。
