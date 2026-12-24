@@ -40,6 +40,181 @@ class AssetFacet(StrEnum):
     VIDEO = "video"
 
 
+class TagCategory(StrEnum):
+    """资产/知识多维结构化标签分类维度（复用 asset_tags.category 列，兼容旧 general 标签）。"""
+
+    PROJECT = "project"
+    TYPE = "type"
+    ISSUE = "issue"
+    SOLUTION = "solution"
+    TOPIC = "topic"
+    GENERAL = "general"
+
+
+TAG_CATEGORY_ORDER: tuple[TagCategory, ...] = (
+    TagCategory.PROJECT,
+    TagCategory.TYPE,
+    TagCategory.ISSUE,
+    TagCategory.SOLUTION,
+    TagCategory.TOPIC,
+    TagCategory.GENERAL,
+)
+
+TAG_CATEGORY_LABELS: dict[str, str] = {
+    TagCategory.PROJECT.value: "项目",
+    TagCategory.TYPE.value: "类型",
+    TagCategory.ISSUE.value: "问题/Bug",
+    TagCategory.SOLUTION.value: "解决方法",
+    TagCategory.TOPIC.value: "主题/技术",
+    TagCategory.GENERAL.value: "通用",
+}
+
+TAG_CATEGORY_HINTS: dict[str, str] = {
+    TagCategory.PROJECT.value: "所属项目名（如 ProjectMemoryOS、WebApp）",
+    TagCategory.TYPE.value: "记录类型或用途（如 bug、排障、脚本、模板、决策）",
+    TagCategory.ISSUE.value: "具体问题或 Bug 名称（如 SQLite锁表、打包缺依赖）",
+    TagCategory.SOLUTION.value: "对应修复或解法名称（如 WAL重试、隐藏导入修复）",
+    TagCategory.TOPIC.value: "技术栈、领域或风格主题（如 PySide6、SVG、科研绘图）",
+    TagCategory.GENERAL.value: "自由补充标签（如 待整理、常用、答辩）",
+}
+
+TAG_CATEGORY_ALIASES: dict[str, str] = {
+    "project": TagCategory.PROJECT.value,
+    "proj": TagCategory.PROJECT.value,
+    "项目": TagCategory.PROJECT.value,
+    "项目名": TagCategory.PROJECT.value,
+    "type": TagCategory.TYPE.value,
+    "kind": TagCategory.TYPE.value,
+    "scene": TagCategory.TYPE.value,
+    "类型": TagCategory.TYPE.value,
+    "场景": TagCategory.TYPE.value,
+    "分类": TagCategory.TYPE.value,
+    "issue": TagCategory.ISSUE.value,
+    "bug": TagCategory.ISSUE.value,
+    "problem": TagCategory.ISSUE.value,
+    "error": TagCategory.ISSUE.value,
+    "问题": TagCategory.ISSUE.value,
+    "故障": TagCategory.ISSUE.value,
+    "缺陷": TagCategory.ISSUE.value,
+    "bug名": TagCategory.ISSUE.value,
+    "solution": TagCategory.SOLUTION.value,
+    "fix": TagCategory.SOLUTION.value,
+    "workaround": TagCategory.SOLUTION.value,
+    "解法": TagCategory.SOLUTION.value,
+    "解决": TagCategory.SOLUTION.value,
+    "解决方法": TagCategory.SOLUTION.value,
+    "修复": TagCategory.SOLUTION.value,
+    "方案": TagCategory.SOLUTION.value,
+    "topic": TagCategory.TOPIC.value,
+    "tech": TagCategory.TOPIC.value,
+    "domain": TagCategory.TOPIC.value,
+    "主题": TagCategory.TOPIC.value,
+    "技术": TagCategory.TOPIC.value,
+    "领域": TagCategory.TOPIC.value,
+    "general": TagCategory.GENERAL.value,
+    "tag": TagCategory.GENERAL.value,
+    "通用": TagCategory.GENERAL.value,
+}
+
+# 桌面端快捷贴标预设（点击即贴）
+TAG_QUICK_PRESETS: tuple[tuple[str, str], ...] = (
+    ("bug", TagCategory.TYPE.value),
+    ("排障", TagCategory.TYPE.value),
+    ("解决方案", TagCategory.TYPE.value),
+    ("主力模板", TagCategory.TYPE.value),
+    ("可复用脚本", TagCategory.TYPE.value),
+    ("待整理", TagCategory.GENERAL.value),
+)
+
+
+def normalize_tag_category(raw_category: str | None) -> str:
+    """将中英文分类名归一化为标准 TagCategory 值（未知非空值保留小写以兼容扩展）。"""
+    cleaned = (raw_category or "").strip()
+    if not cleaned:
+        return TagCategory.GENERAL.value
+    mapped = TAG_CATEGORY_ALIASES.get(cleaned.lower())
+    if mapped:
+        return mapped
+    return cleaned.lower()
+
+
+def parse_tag_spec(
+    item: tuple[str, str] | dict[str, Any] | str,
+    *,
+    default_category: str = TagCategory.GENERAL.value,
+) -> tuple[str, str] | None:
+    """解析单个标签规格为 `(tag, category)`。
+
+    支持：
+    - `("锁表", "issue")`
+    - `{"tag": "锁表", "category": "issue"}`
+    - `"问题:锁表"` / `"issue:锁表"` / `"项目：ProjectMemoryOS"`
+    - `"bug"`（自动识别为 `("bug", "general")` 或按 `default_category` 归类）
+    """
+    base_cat = normalize_tag_category(default_category)
+    if isinstance(item, tuple) and len(item) == 2:
+        raw_tag, raw_cat = str(item[0] or ""), str(item[1] or "")
+        tag = raw_tag.strip()
+        cat = normalize_tag_category(raw_cat or base_cat)
+        return (tag, cat) if tag else None
+    if isinstance(item, dict):
+        tag = str(item.get("tag") or "").strip()
+        cat = normalize_tag_category(str(item.get("category") or base_cat))
+        return (tag, cat) if tag else None
+
+    text = str(item or "").strip()
+    if not text:
+        return None
+
+    # 支持中英文冒号分隔的 "分类:标签" 语法（仅当前缀命中已知分类别名时拆分，避免误拆普通标题）
+    for sep in (":", "："):
+        if sep in text:
+            prefix, rest = text.split(sep, 1)
+            mapped = TAG_CATEGORY_ALIASES.get(prefix.strip().lower())
+            if mapped and rest.strip():
+                return (rest.strip(), mapped)
+
+    return (text, base_cat)
+
+
+def format_categorized_tag(tag: str, category: str = TagCategory.GENERAL.value) -> str:
+    """格式化带分类标识的可读标签（general 直接输出原标签名）。"""
+    cat = normalize_tag_category(category)
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return ""
+    if cat == TagCategory.GENERAL.value:
+        return clean_tag
+    label = TAG_CATEGORY_LABELS.get(cat, cat)
+    return f"{label}:{clean_tag}"
+
+
+def build_tagging_hint(
+    tags: Iterable[str] | None,
+    *,
+    entity_kind: str = "asset",
+) -> str | None:
+    """当 Agent 写入记录未提供标签时，返回结构化多维打标提示。"""
+    cleaned = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip()]
+    if cleaned:
+        return None
+    if entity_kind == "knowledge":
+        return (
+            "建议补充结构化多维标签（如 `项目:<项目名>`, `类型:bug`, `问题:<bug名>`, `解法:<解决方法>`），"
+            "便于跨项目按问题和解法精准召回；可阅读 `pmos://skills/tagging-and-writing` 查看完整规范。"
+        )
+    if entity_kind == "memory":
+        return (
+            "建议补充 2~5 个简短标签（如项目名、场景类型、主题词），便于后续跨对话检索；"
+            "详见 `pmos://skills/tagging-and-writing`。"
+        )
+    return (
+        "当前资产尚未打标。建议通过 `update_asset_metadata(asset_id=..., add_tags=[...])` 补充多维分类标签，"
+        "格式支持 `分类:标签`（例如 `['项目:<项目名>', '类型:bug', '问题:<bug名>', '解法:<解决方法>']`），"
+        "完整写法见 `pmos://skills/tagging-and-writing`。"
+    )
+
+
 FACET_ORDER: tuple[AssetFacet, ...] = (
     AssetFacet.SKILL_CODE,
     AssetFacet.PAPER_CHART,
@@ -383,7 +558,42 @@ def compute_asset_taxonomy(
         "facet_labels": dict(FACET_LABELS),
         "facet_descriptions": dict(FACET_DESCRIPTIONS),
         "sub_tags": filter_sub_tags(sub_tag_counter, limit=top_tag_limit),
+        "tag_categories": {
+            cat.value: {
+                "label": TAG_CATEGORY_LABELS[cat.value],
+                "hint": TAG_CATEGORY_HINTS[cat.value],
+            }
+            for cat in TAG_CATEGORY_ORDER
+        },
+        "tag_catalog": _compute_tag_catalog_by_category(db),
     }
+
+
+def _compute_tag_catalog_by_category(
+    db: DatabaseManager,
+    *,
+    per_category_limit: int = 12,
+) -> dict[str, list[dict[str, Any]]]:
+    """按标签分类统计全库高频已有标签，供 AI 在写入时复用统一命名。"""
+    grouped: dict[str, list[dict[str, Any]]] = {cat.value: [] for cat in TAG_CATEGORY_ORDER}
+    with db.read_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT tag, category, COUNT(DISTINCT asset_id) AS cnt
+            FROM asset_tags
+            GROUP BY LOWER(tag), LOWER(category)
+            ORDER BY cnt DESC, tag ASC
+            """
+        ).fetchall()
+    for row in rows:
+        tag = str(row["tag"] or "").strip()
+        if not tag or tag.lower() in _NOISE_TAGS:
+            continue
+        cat = normalize_tag_category(row["category"])
+        bucket = grouped.setdefault(cat, [])
+        if len(bucket) < per_category_limit:
+            bucket.append({"tag": tag, "count": int(row["cnt"])})
+    return grouped
 
 
 def _brief_text(text: str | None, max_len: int = 80) -> str:

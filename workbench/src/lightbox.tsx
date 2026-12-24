@@ -83,9 +83,11 @@ function Editions({ item }) {
   const [adding, add] = useState(false);
   const [rating, setRating] = useState<number | null>(item.user_rating ?? null);
   const [attitude, setAttitude] = useState<string>(item.user_attitude_note || "");
+  const [tagDraft, setTagDraft] = useState<string>("");
   useEffect(() => {
     setRating(item.user_rating ?? null);
     setAttitude(item.user_attitude_note || "");
+    setTagDraft("");
   }, [item.id, item.user_rating, item.user_attitude_note]);
   async function saveAttitude() {
     const payload =
@@ -93,6 +95,19 @@ function Editions({ item }) {
         ? { clear_user_rating: true, user_attitude_note: attitude.trim() }
         : { user_rating: rating, user_attitude_note: attitude.trim() };
     await change("edit_asset", payload, path, item.rev, "态度与权重评分已保存");
+  }
+  async function addTagsFromDraft() {
+    const parts = tagDraft
+      .replace(/[，；;]/g, ",")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!parts.length) return;
+    await change("edit_asset", { add_tags: parts }, path, item.rev, `已贴上 ${parts.length} 个标签`);
+    setTagDraft("");
+  }
+  async function removeSingleTag(tag: string) {
+    await change("edit_asset", { remove_tags: [tag] }, path, item.rev, `已移除标签 ${tag}`);
   }
   const edition = list.items.find((m) => m.id === v),
     other = list.items.find((m) => m.id !== v);
@@ -207,6 +222,44 @@ function Editions({ item }) {
           />
           <button type="button" className="key blue" onClick={() => void saveAttitude()}>
             保存态度
+          </button>
+        </div>
+      </div>
+      <div className="paper" style={{ padding: "10px 12px", margin: "8px 0" }}>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <small>标签分类：</small>
+          {(item.tags || []).length === 0 ? (
+            <small>暂无标签</small>
+          ) : (
+            (item.tags || []).map((tag: string) => (
+              <button
+                key={tag}
+                type="button"
+                className="key small"
+                title="点击移除该标签"
+                onClick={() => void removeSingleTag(tag)}
+              >
+                {tag} ×
+              </button>
+            ))
+          )}
+        </div>
+        <div className="row" style={{ gap: 6, marginTop: 8 }}>
+          <input
+            aria-label="添加分类标签"
+            className="full"
+            value={tagDraft}
+            onChange={(e) => setTagDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void addTagsFromDraft();
+              }
+            }}
+            placeholder="输入标签（支持逗号分隔与 项目:名, 类型:bug, 问题:名, 解法:名）…"
+          />
+          <button type="button" className="key blue" onClick={() => void addTagsFromDraft()}>
+            贴标签
           </button>
         </div>
       </div>

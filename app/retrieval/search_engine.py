@@ -28,6 +28,7 @@ from app.core.facets import (
     is_bulk_archive_asset,
     parse_facet,
     parse_scope,
+    parse_tag_spec,
     user_rating_weight_delta,
 )
 from app.core.models import (
@@ -264,59 +265,57 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "project_name", 45.0)
 
-            # 6. 标签维度检索
-            normalized_tags = [t.strip().lower() for t in query.tags if t and t.strip()]
-            if normalized_tags:
-                placeholders = ",".join("?" for _ in normalized_tags)
-                if query.match_all_tags:
+            # 6. 标签维度检索（兼容纯标签名与 `分类:标签` / `项目:xxx` 精准匹配）
+            def _resolve_tag_filter_ids(raw_tag: str) -> set[str]:
+                text = raw_tag.strip()
+                parsed = parse_tag_spec(text)
+                has_explicit_cat = (
+                    parsed is not None
+                    and (":" in text or "：" in text)
+                    and parsed[0].lower() != text.lower()
+                )
+                if has_explicit_cat and parsed is not None:
+                    t_val, c_val = parsed
                     rows = conn.execute(
-                        f"""
-                        SELECT asset_id
+                        """
+                        SELECT DISTINCT asset_id
                         FROM asset_tags
-                        WHERE LOWER(tag) IN ({placeholders})
-                        GROUP BY asset_id
-                        HAVING COUNT(DISTINCT LOWER(tag)) = ?
+                        WHERE LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)
                         """,
-                        (*normalized_tags, len(set(normalized_tags))),
+                        (t_val, c_val),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        f"""
-                        SELECT DISTINCT asset_id
-                        FROM asset_tags
-                        WHERE LOWER(tag) IN ({placeholders})
-                        """,
-                        tuple(normalized_tags),
+                        "SELECT DISTINCT asset_id FROM asset_tags WHERE LOWER(tag) = LOWER(?)",
+                        (text,),
                     ).fetchall()
-                matched = {row["asset_id"] for row in rows}
+                return {row["asset_id"] for row in rows}
+
+            raw_tags = [t.strip() for t in query.tags if t and t.strip()]
+            if raw_tags:
+                per_tag_sets = [_resolve_tag_filter_ids(t) for t in raw_tags]
+                if query.match_all_tags:
+                    matched = set.intersection(*per_tag_sets) if per_tag_sets else set()
+                else:
+                    matched = set.union(*per_tag_sets) if per_tag_sets else set()
                 restricted_id_sets.append(matched)
                 for aid in matched:
                     _add_reason(aid, "tags", 50.0)
 
             # 6b. 任意标签 OR 匹配与排除标签
-            normalized_any_tags = [t.strip().lower() for t in query.any_tags if t and t.strip()]
-            if normalized_any_tags:
-                placeholders = ",".join("?" for _ in normalized_any_tags)
-                rows = conn.execute(
-                    f"SELECT DISTINCT asset_id FROM asset_tags WHERE LOWER(tag) IN ({placeholders})",
-                    tuple(normalized_any_tags),
-                ).fetchall()
-                matched = {row["asset_id"] for row in rows}
+            raw_any_tags = [t.strip() for t in query.any_tags if t and t.strip()]
+            if raw_any_tags:
+                any_sets = [_resolve_tag_filter_ids(t) for t in raw_any_tags]
+                matched = set.union(*any_sets) if any_sets else set()
                 restricted_id_sets.append(matched)
                 for aid in matched:
                     _add_reason(aid, "any_tags", 35.0)
 
-            normalized_exclude_tags = [
-                t.strip().lower() for t in query.exclude_tags if t and t.strip()
-            ]
+            raw_exclude_tags = [t.strip() for t in query.exclude_tags if t and t.strip()]
             excluded_ids: set[str] = set()
-            if normalized_exclude_tags:
-                placeholders = ",".join("?" for _ in normalized_exclude_tags)
-                rows = conn.execute(
-                    f"SELECT DISTINCT asset_id FROM asset_tags WHERE LOWER(tag) IN ({placeholders})",
-                    tuple(normalized_exclude_tags),
-                ).fetchall()
-                excluded_ids = {row["asset_id"] for row in rows}
+            if raw_exclude_tags:
+                ex_sets = [_resolve_tag_filter_ids(t) for t in raw_exclude_tags]
+                excluded_ids = set.union(*ex_sets) if ex_sets else set()
 
             # 7. 资产关联关系检索
             if query.related_to_asset_id:

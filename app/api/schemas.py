@@ -117,6 +117,18 @@ class UpdateAssetMetadataRequest(BaseModel):
     security_classification: SecurityClassification | None = None
     usage_instructions: str | None = None
     add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    replace_tags: list[str] | None = None
+    actor: str = "api_client"
+
+
+class UpdateAssetTagsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    replace_tags: list[str] | None = None
+    default_category: str = "general"
     actor: str = "api_client"
 
 

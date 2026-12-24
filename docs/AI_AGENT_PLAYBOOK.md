@@ -30,13 +30,20 @@
 
 ---
 
-## 2. 开局先读的资源（MCP Resources，低开销零写入）
+## 2. 开局先读的资源与服务端内置技能（无需客户端单独装 Skill）
 
-若当前客户端支持读取 MCP Resources，开局或迷茫时优先读取：
-1. `pmos://guide` — 本操作说明（Markdown）。
-2. `pmos://taxonomy` — 实时资产总数、各 `scope` 与 9 大 `facet` 计数、高频子标签统计（JSON）。
-3. `pmos://profile/brief` — 已通过敏感过滤的 `user_stated` / `source_backed` 用户底色与偏好摘要（JSON）。
-4. `pmos://projects/active` — 全部 `active` 活跃项目清单及资产计数、是否大宗模板库（JSON）。
+PMOS MCP 服务端已原生内置专属操作技能与只读资源，**任意接入本 MCP 的 Agent 无需再在客户端重复安装 PMOS Skill**，按需直接读取：
+1. `pmos://guide` — 本总操作说明（Markdown）。
+2. `pmos://skills` — PMOS 服务端内置技能目录（JSON），以及按名直读：
+   - `pmos://skills/tagging-and-writing` — **写入格式与多维结构化标签规范**（含 Bug/排障标准 4 维标签模板）。
+   - `pmos://skills/asset-retrieval` — 资产三步漏斗与 1~5 星主观权重规则。
+   - `pmos://skills/inbox-curator` — `00-Inbox/` 收件箱剪藏整理与入库流程。
+   - `pmos://skills/memory-steward` — 长期记忆治理、周报复盘与巡检流程。
+3. `pmos://taxonomy` — 实时资产总数、各 `scope` 与 9 大 `facet` 计数、高频子标签与**全库已有标签分类词典（`tag_catalog`）**（JSON）。
+4. `pmos://profile/brief` — 已通过敏感过滤的 `user_stated` / `source_backed` 用户底色与偏好摘要（JSON）。
+5. `pmos://projects/active` — 全部 `active` 活跃项目清单及资产计数、是否大宗模板库（JSON）。
+
+> 同时服务端注册了 3 个原生 MCP Prompts：`pmos_log_bug_fix`、`pmos_curate_inbox`、`pmos_memory_review`，支持在 Claude Code / Codex 等客户端直接触发。
 
 ---
 
@@ -89,10 +96,15 @@
 
 ---
 
-## 6. 写操作前先征询（标准收尾习惯）
+## 6. 多维结构化标签写入规范与收尾习惯
+
+写入资产（`register_asset` / `update_asset_metadata`）、知识（`knowledge_create`）或记忆（`memory_create`）时，**必须主动编写结构化多维标签**（支持 `分类:标签` 中英文前缀，兼容自由标签；写入前可先看 `pmos://taxonomy` 的 `tag_catalog` 复用已有命名）：
+- **6 大标准标签分类**：`项目:`（`project`）、`类型:`（`type`）、`问题:`/`bug:`（`issue`）、`解法:`/`修复:`（`solution`）、`主题:`/`技术:`（`topic`）、无前缀自由标签（`general`）。
+- **项目 Bug 排障标准 4 维标签**：`["项目:<项目名>", "类型:bug", "问题:<Bug名>", "解法:<解决方法名>"]`（可补 1~2 个 `主题:<技术栈>`）。
+- **防误删铁律**：为已有资产补打标签时务必使用 `add_tags` / `remove_tags`，**切勿用 `replace_tags` 覆盖清空用户手动贴好的标签**。
 
 每次完成关键任务后，简短询问用户是否沉淀以下内容，获同意后再写入：
-- 确认的新偏好或架构决策 → `memory_create`（先标 `ai_inferred`，用户确认后方可升为 `user_stated`；有对应文档/记录时填写 `source_id`）
-- 可复用经验与踩坑总结 → `knowledge_create`（务必在 `source_citations` 中填写来源文件地址）+ `knowledge_link`
+- 确认的新偏好或架构决策 → `memory_create`（先标 `ai_inferred`，用户确认后方可升为 `user_stated`；附标签与 `source_id`）
+- 可复用经验与 Bug 排障总结 → `knowledge_create`（必填 `source_citations` 与多维 `tags`）+ `knowledge_link`
 - 项目阶段进展更新 → `project_update`
-- 新产出脚本/组件/素材 → `register_asset`（务必填写 `source_location` 或 `file_path` 来源文件地址）+ 实测证据 `record_validation`
+- 新产出脚本/组件/素材 → `register_asset`（必填来源文件地址与多维 `tags`）+ 实测证据 `record_validation`

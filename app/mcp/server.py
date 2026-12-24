@@ -12,6 +12,10 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from app.core.container import MemoryOSRuntime
+from app.mcp.builtin_skills import (
+    build_bug_fix_prompt,
+    get_builtin_skill_markdown,
+)
 from app.mcp.permissions import MCPPermissionLevel
 from app.mcp.tools import PMOSMCPTools
 
@@ -35,15 +39,22 @@ def create_mcp_server(
         name="project-memory-os",
         instructions=(
             "Project Memory OS 个人跨项目 AI 资产与长期记忆中枢 MCP Server。\n"
-            "【第一要义：省 Token、先只读摸底、再精准深读】\n"
-            "1. 开局可读取只读资源：`pmos://guide`（操作手册）、`pmos://taxonomy`（9 大资产分类统计）、"
+            "【无需客户端重复装 Skill：PMOS 专属技能已原生内置于本服务端】\n"
+            "1. 开局可读取只读资源：`pmos://guide`（总操作手册）、`pmos://skills`（内置技能目录，含 "
+            "`pmos://skills/tagging-and-writing`、`pmos://skills/asset-retrieval`、`pmos://skills/inbox-curator`、"
+            "`pmos://skills/memory-steward`）、`pmos://taxonomy`（9 大资产分类与已有标签词典）、"
             "`pmos://profile/brief`（用户底色偏好）、`pmos://projects/active`（活跃项目清单）。\n"
             "2. 检索资产默认使用 `search_assets(..., scope='curated', view='index')` 仅聚焦核心精选资产并返回精简索引；"
             "需要统计摸底传 `view='counts'`；只有找 PPT 模板或复用大宗素材时才传 `scope='ppt_library'`；"
+            "支持按纯标签或 `分类:标签`（如 `项目:PMOS`、`类型:bug`、`问题:锁表`）精准过滤；"
             "选中 1~3 条后再调用 `get_asset` / `get_asset_usage_guide` 深读详情。\n"
-            "3. 高度尊重用户的资产权重评分（1~5 星）与态度评语：5★主力首选/4★推荐复用优先推荐；1★避雷弃用严禁直接套用；"
+            "3. 【结构化多维打标写入规范】调用 `register_asset`、`update_asset_metadata`、`knowledge_create`、`memory_create` 时，"
+            "必须主动编写结构化分类标签（支持 `项目:` / `类型:` / `问题:` / `解法:` / `主题:` 前缀或纯标签）；"
+            "例如记录项目 Bug 与排障经验时，务必打上 `['项目:<项目名>', '类型:bug', '问题:<Bug名>', '解法:<解决方法名>']`；"
+            "给已有资产增删标签请用 `add_tags` / `remove_tags`，切勿误覆盖用户手动贴的标签；入库尽量填写来源文件地址。\n"
+            "4. 高度尊重用户的资产权重评分（1~5 星）与态度评语：5★主力首选/4★推荐复用优先推荐；1★避雷弃用严禁直接套用；"
             "严禁 AI 擅自替用户打分，仅在用户明确表态后通过 `update_asset_metadata` 代为记录。\n"
-            "4. 严格遵守只读保护原文件、严禁伪造 `user_stated` 记忆、知识必附出处、敏感内容拦截与分级权限策略。"
+            "5. 严格遵守只读保护原文件、严禁伪造 `user_stated` 记忆、知识必附出处、敏感内容拦截与分级权限策略。"
         ),
         host=host,
         port=port,
@@ -175,7 +186,10 @@ def create_mcp_server(
 
     @mcp.tool(
         name="register_asset",
-        description="提交新候选资产（支持只读引用/复制 file_path 或直接提交托管 content；自动执行敏感密钥筛查，需 candidate_submission 权限）。",
+        description=(
+            "提交新候选资产（支持只读引用/复制 file_path 或托管 content；自动敏感筛查，需 candidate_submission 权限）。"
+            "请务必在 tags 中填写多维分类标签（如 ['项目:<项目名>', '类型:bug|脚本|模板', '问题:<Bug名>', '解法:<解决方法>']）并填写来源地址。"
+        ),
     )
     def register_asset(
         name: str | None = None,
@@ -259,8 +273,8 @@ def create_mcp_server(
     @mcp.tool(
         name="update_asset_metadata",
         description=(
-            "更新已有资产的描述性元数据、标签，或按用户明确表态代记权重评分（1~5 星）与态度评语"
-            "（严禁擅自替用户打分，绝不修改历史版本，不可伪造 verified；需 metadata_update 权限）。"
+            "更新已有资产的描述性元数据、增量增删/替换分类标签（add_tags/remove_tags/replace_tags，支持 `项目:`/`类型:`/`问题:`/`解法:`/`主题:` 前缀），"
+            "或按用户明确表态代记权重评分（1~5 星）与态度评语（严禁擅自替用户打分，绝不修改历史版本，不可伪造 verified；需 metadata_update 权限）。"
         ),
     )
     def update_asset_metadata(
@@ -275,6 +289,8 @@ def create_mcp_server(
         clear_user_rating: bool = False,
         usage_instructions: str | None = None,
         add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        replace_tags: list[str] | None = None,
     ) -> dict[str, Any]:
         return tools.update_asset_metadata(
             asset_id=asset_id,
@@ -288,6 +304,8 @@ def create_mcp_server(
             clear_user_rating=clear_user_rating,
             usage_instructions=usage_instructions,
             add_tags=add_tags,
+            remove_tags=remove_tags,
+            replace_tags=replace_tags,
         )
 
     # ---------------- Automation (4) ----------------
@@ -537,7 +555,10 @@ def create_mcp_server(
 
     @mcp.tool(
         name="knowledge_create",
-        description="创建结构化知识笔记并同步至 Obsidian Vault（强制保留来源引用且默认 unverified；需 candidate_submission 权限）。",
+        description=(
+            "创建结构化知识笔记并同步至 Obsidian Vault（强制保留来源引用且默认 unverified；需 candidate_submission 权限）。"
+            "请务必在 tags 或 core_concepts 中填入多维标签（如项目排错传 ['项目:<项目名>', '类型:bug', '问题:<Bug名>', '解法:<解决方法>']）。"
+        ),
     )
     def knowledge_create(
         title: str,
@@ -547,6 +568,7 @@ def create_mcp_server(
         source_asset_ids: list[str] | None = None,
         source_citations: list[str] | None = None,
         core_concepts: list[str] | None = None,
+        tags: list[str] | None = None,
         applicable_conditions: str = "",
         limitations: str = "",
         confidence: float = 0.65,
@@ -559,6 +581,7 @@ def create_mcp_server(
             source_asset_ids=source_asset_ids,
             source_citations=source_citations,
             core_concepts=core_concepts,
+            tags=tags,
             applicable_conditions=applicable_conditions,
             limitations=limitations,
             confidence=confidence,
@@ -838,5 +861,46 @@ def create_mcp_server(
     )
     def resource_active_projects() -> str:
         return json.dumps(tools.get_active_projects_resource(), ensure_ascii=False, indent=2)
+
+    @mcp.resource(
+        "pmos://skills",
+        name="PMOS 内置技能清单",
+        description="PMOS MCP 服务端原生内置的操作规程技能目录（Agent 连上即用，无需在各客户端重复安装 PMOS Skill）。",
+        mime_type="application/json",
+    )
+    def resource_builtin_skills() -> str:
+        return json.dumps(tools.get_builtin_skills_index(), ensure_ascii=False, indent=2)
+
+    @mcp.resource(
+        "pmos://skills/{skill_name}",
+        name="PMOS 内置技能全文",
+        description="按名称读取 PMOS 服务端内置技能手册（tagging-and-writing / asset-retrieval / inbox-curator / memory-steward）。",
+        mime_type="text/markdown",
+    )
+    def resource_builtin_skill_detail(skill_name: str) -> str:
+        return tools.get_builtin_skill_markdown(skill_name)
+
+    # ---------------- MCP Prompts (3 原生内置工作流提示词) ----------------
+
+    @mcp.prompt(
+        name="pmos_log_bug_fix",
+        description="按 PMOS 多维标签格式（项目/类型/问题/解法）记录一个项目 Bug 及其解决方法。",
+    )
+    def prompt_log_bug_fix(project_name: str, bug_name: str, solution_name: str = "") -> str:
+        return build_bug_fix_prompt(project_name, bug_name, solution_name)
+
+    @mcp.prompt(
+        name="pmos_curate_inbox",
+        description="启动 PMOS 收件箱（data/vault/00-Inbox/）剪藏整理与四象限入库工作流。",
+    )
+    def prompt_curate_inbox() -> str:
+        return get_builtin_skill_markdown("inbox-curator")
+
+    @mcp.prompt(
+        name="pmos_memory_review",
+        description="启动 PMOS 个人长期记忆治理、周报复盘与单一权威源巡检工作流。",
+    )
+    def prompt_memory_review() -> str:
+        return get_builtin_skill_markdown("memory-steward")
 
     return mcp, tools

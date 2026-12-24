@@ -361,6 +361,8 @@ class AssetPatch(Patch):
     user_attitude_note: str | None = Field(None, max_length=2000)
     clear_user_rating: bool | None = None
     add_tags: list[Name] | None = None
+    remove_tags: list[Name] | None = None
+    replace_tags: list[Name] | None = None
 
 
 class Edition(Data):

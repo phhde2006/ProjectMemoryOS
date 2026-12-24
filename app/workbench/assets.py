@@ -9,6 +9,7 @@ import sys
 import threading
 
 from fastapi.responses import StreamingResponse
+from app.core.facets import format_categorized_tag
 from app.core.version_manager import _uri_to_local_path
 from app.workbench.common import Fault, need, screen, hit
 from app.workbench.catalog import FACET, PUBLIC
@@ -97,14 +98,24 @@ def asset(c):
     if c.op == "edit_asset":
         c.check(r["rev"])
         data = dict(c.body)
-        tags = data.pop("add_tags", [])
+        add_tags = data.pop("add_tags", [])
+        remove_tags = data.pop("remove_tags", [])
+        replace_tags = data.pop("replace_tags", None)
         note_val = data.get("user_attitude_note")
         if note_val and str(note_val).strip():
             screen(c.rt, str(note_val))
+        for candidate_tags in (add_tags, replace_tags or []):
+            if candidate_tags:
+                screen(c.rt, "\n".join(str(t) for t in candidate_tags))
         if data:
             c.rt.assets.update_metadata(c.ident, **data, actor=c.author)
-        if tags:
-            c.rt.assets.add_tags(c.ident, tags, actor=c.author)
+        if replace_tags is not None:
+            c.rt.assets.set_tags(c.ident, replace_tags, actor=c.author)
+        else:
+            if remove_tags:
+                c.rt.assets.remove_tags(c.ident, remove_tags, actor=c.author)
+            if add_tags:
+                c.rt.assets.add_tags(c.ident, add_tags, actor=c.author)
         r = item(c)
     a = c.rt.assets.get_asset(c.ident)
     related = c.all(
@@ -119,7 +130,7 @@ def asset(c):
         description=a.description,
         usage_instructions=a.usage_instructions,
         rated_at=a.rated_at,
-        tags=[t.tag for t in a.tags],
+        tags=[format_categorized_tag(t.tag, t.category) for t in a.tags],
         related=[hit("asset", x["id"], x["name"]) for x in related],
     )
 

@@ -194,6 +194,7 @@ def test_mcp_search_views_scope_hint_and_resources(runtime, tmp_path: Path) -> N
         "pmos://taxonomy",
         "pmos://profile/brief",
         "pmos://projects/active",
+        "pmos://skills",
     }
 
     guide_content = asyncio.run(mcp_server.read_resource("pmos://guide"))

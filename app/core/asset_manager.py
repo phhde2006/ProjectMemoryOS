@@ -24,6 +24,7 @@ from app.core.exceptions import (
     SourceNotFoundError,
     ValidationError,
 )
+from app.core.facets import normalize_tag_category, parse_tag_spec
 from app.core.fts_sync import sync_asset_fts_in_tx
 from app.core.models import (
     Asset,
@@ -66,20 +67,21 @@ class AssetManager:
         self._audit = audit
         self._logger = logger or logging.getLogger("pmos.assets")
 
-    def _normalize_tags(self, tags: list[tuple[str, str] | str] | None) -> list[tuple[str, str]]:
+    def _normalize_tags(
+        self,
+        tags: list[tuple[str, str] | dict[str, Any] | str] | None,
+        *,
+        default_category: str = "general",
+    ) -> list[tuple[str, str]]:
         if not tags:
             return []
         result: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for item in tags:
-            if isinstance(item, tuple):
-                raw_tag, raw_cat = item
-            else:
-                raw_tag, raw_cat = item, "general"
-            tag = raw_tag.strip()
-            cat = raw_cat.strip() or "general"
-            if not tag:
+            parsed = parse_tag_spec(item, default_category=default_category)
+            if parsed is None:
                 continue
+            tag, cat = parsed
             key = (tag.lower(), cat.lower())
             if key not in seen:
                 seen.add(key)
@@ -972,11 +974,12 @@ class AssetManager:
     def add_tags(
         self,
         asset_id: str,
-        tags: list[tuple[str, str] | str],
+        tags: list[tuple[str, str] | dict[str, Any] | str],
         *,
+        default_category: str = "general",
         actor: str = "system",
     ) -> list[AssetTag]:
-        normalized = self._normalize_tags(tags)
+        normalized = self._normalize_tags(tags, default_category=default_category)
         if not normalized:
             return self.get_tags(asset_id)
 
@@ -1005,6 +1008,167 @@ class AssetManager:
             return self._load_tags_in_conn(conn, asset_id)
 
         return self._db.write_transaction(_insert_tags)
+
+    def remove_tags(
+        self,
+        asset_id: str,
+        tags: list[tuple[str, str] | dict[str, Any] | str],
+        *,
+        actor: str = "system",
+    ) -> list[AssetTag]:
+        """从指定资产移除一个或多个标签（支持纯标签名或 `分类:标签` 精准移除）。"""
+        raw_items = [item for item in (tags or []) if item]
+        if not raw_items:
+            return self.get_tags(asset_id)
+
+        def _delete_tags(conn: sqlite3.Connection) -> list[AssetTag]:
+            exists = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            if exists is None:
+                raise EntityNotFoundError(f"资产不存在: {asset_id}")
+
+            removed_desc: list[str] = []
+            for item in raw_items:
+                if isinstance(item, tuple) and len(item) == 2:
+                    t_val = str(item[0] or "").strip()
+                    c_val = normalize_tag_category(str(item[1] or ""))
+                    if not t_val:
+                        continue
+                    cur = conn.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)",
+                        (asset_id, t_val, c_val),
+                    )
+                    if cur.rowcount:
+                        removed_desc.append(f"{c_val}:{t_val}")
+                elif isinstance(item, dict):
+                    t_val = str(item.get("tag") or "").strip()
+                    raw_cat = item.get("category")
+                    if not t_val:
+                        continue
+                    if raw_cat:
+                        c_val = normalize_tag_category(str(raw_cat))
+                        cur = conn.execute(
+                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)",
+                            (asset_id, t_val, c_val),
+                        )
+                        if cur.rowcount:
+                            removed_desc.append(f"{c_val}:{t_val}")
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                            (asset_id, t_val),
+                        )
+                        if cur.rowcount:
+                            removed_desc.append(t_val)
+                else:
+                    text = str(item).strip()
+                    if not text:
+                        continue
+                    parsed = parse_tag_spec(text)
+                    has_explicit_cat = (
+                        parsed is not None
+                        and (":" in text or "：" in text)
+                        and parsed[0].lower() != text.lower()
+                    )
+                    if has_explicit_cat and parsed is not None:
+                        t_val, c_val = parsed
+                        cur = conn.execute(
+                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)",
+                            (asset_id, t_val, c_val),
+                        )
+                        if cur.rowcount:
+                            removed_desc.append(f"{c_val}:{t_val}")
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                            (asset_id, text),
+                        )
+                        if cur.rowcount:
+                            removed_desc.append(text)
+
+            if removed_desc:
+                sync_asset_fts_in_tx(conn, asset_id)
+                self._audit.record_in_tx(
+                    conn,
+                    actor=actor,
+                    action="asset.tags_remove",
+                    target_type="asset",
+                    target_id=asset_id,
+                    details={"removed_tags": removed_desc},
+                )
+            return self._load_tags_in_conn(conn, asset_id)
+
+        return self._db.write_transaction(_delete_tags)
+
+    def set_tags(
+        self,
+        asset_id: str,
+        tags: list[tuple[str, str] | dict[str, Any] | str],
+        *,
+        default_category: str = "general",
+        actor: str = "system",
+    ) -> list[AssetTag]:
+        """原子替换指定资产的全部标签集合并同步 FTS5 索引。"""
+        normalized = self._normalize_tags(tags, default_category=default_category)
+
+        def _replace(conn: sqlite3.Connection) -> list[AssetTag]:
+            exists = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            if exists is None:
+                raise EntityNotFoundError(f"资产不存在: {asset_id}")
+
+            conn.execute("DELETE FROM asset_tags WHERE asset_id = ?", (asset_id,))
+            for tag, category in normalized:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO asset_tags (id, asset_id, tag, category)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (str(uuid.uuid4()), asset_id, tag, category),
+                )
+            sync_asset_fts_in_tx(conn, asset_id)
+            self._audit.record_in_tx(
+                conn,
+                actor=actor,
+                action="asset.tags_replace",
+                target_type="asset",
+                target_id=asset_id,
+                details={"tags": [f"{c}:{t}" for t, c in normalized]},
+            )
+            return self._load_tags_in_conn(conn, asset_id)
+
+        return self._db.write_transaction(_replace)
+
+    def list_tag_catalog(
+        self,
+        *,
+        category: str | None = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        """统计全库资产高频标签（含分类与引用计数），用于前端自动补全与 AI 标签复用。"""
+        params: list[Any] = []
+        where_sql = ""
+        if category and category.strip():
+            where_sql = "WHERE LOWER(category) = LOWER(?)"
+            params.append(normalize_tag_category(category))
+        params.append(int(max(1, min(limit, 500))))
+        rows = self._db.query_all(
+            f"""
+            SELECT tag, category, COUNT(DISTINCT asset_id) AS asset_count
+            FROM asset_tags
+            {where_sql}
+            GROUP BY LOWER(tag), LOWER(category)
+            ORDER BY asset_count DESC, category ASC, tag ASC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        return [
+            {
+                "tag": row["tag"],
+                "category": row["category"],
+                "count": int(row["asset_count"]),
+            }
+            for row in rows
+        ]
 
     def get_tags(self, asset_id: str) -> list[AssetTag]:
         with self._db.read_connection() as conn:

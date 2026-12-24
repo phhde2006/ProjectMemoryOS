@@ -25,13 +25,16 @@ from app.core.exceptions import EntityNotFoundError, SecurityPolicyError, Valida
 from app.core.facets import (
     AssetFacet,
     AssetScope,
+    build_tagging_hint,
     build_user_attitude_caution,
     build_user_attitude_payload,
     compact_search_item,
     compute_asset_taxonomy,
+    format_categorized_tag,
     is_bulk_archive_asset,
     parse_facet,
     parse_scope,
+    parse_tag_spec,
     resolve_doc_path,
     user_rating_weight_delta,
 )
@@ -45,6 +48,10 @@ from app.core.models import (
     SecurityClassification,
     SourceType,
     ValidationStatus,
+)
+from app.mcp.builtin_skills import (
+    get_builtin_skill_markdown as _get_builtin_skill_md,
+    list_builtin_skills_payload,
 )
 from app.mcp.permissions import MCPPermissionLevel, MCPPermissionPolicy, parse_permission_level
 from app.memory.models import (
@@ -413,6 +420,7 @@ class PMOSMCPTools:
                 raise SecurityPolicyError(
                     f"态度评语中检测到敏感凭据，已阻止录入: {', '.join(note_screen.findings)}"
                 )
+        self._screen_tag_list(tags)
 
         parsed_type: AssetType = _parse_enum(AssetType, asset_type, "asset_type") or AssetType.OTHER
         parsed_mode: ImportMode = (
@@ -502,7 +510,11 @@ class PMOSMCPTools:
                 actor=self.actor,
             )
 
-        return result.model_dump()
+        payload = result.model_dump()
+        tag_hint = build_tagging_hint(tags, entity_kind="asset")
+        if tag_hint:
+            payload["tagging_hint"] = tag_hint
+        return payload
 
     def record_validation(
         self,
@@ -607,8 +619,10 @@ class PMOSMCPTools:
         clear_user_rating: bool = False,
         usage_instructions: str | None = None,
         add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        replace_tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """更新资产描述性元数据、用户权重评分（1~5 星）与态度评语（严禁篡改历史版本，评分仅按用户口头表态代记）。"""
+        """更新资产描述性元数据、分类标签、用户权重评分（1~5 星）与态度评语（严禁篡改历史版本，评分仅按用户口头表态代记）。"""
         self._policy.enforce("update_asset_metadata")
         if user_attitude_note is not None and user_attitude_note.strip():
             note_screen = self._runtime.screener.screen_text(user_attitude_note)
@@ -616,6 +630,8 @@ class PMOSMCPTools:
                 raise SecurityPolicyError(
                     f"态度评语中检测到敏感凭据，已拒绝写入: {', '.join(note_screen.findings)}"
                 )
+        self._screen_tag_list(add_tags)
+        self._screen_tag_list(replace_tags)
         parsed_type = _parse_enum(AssetType, asset_type, "asset_type")
         updated = self._runtime.assets.update_metadata(
             asset_id,
@@ -630,8 +646,18 @@ class PMOSMCPTools:
             usage_instructions=usage_instructions,
             actor=self.actor,
         )
-        if add_tags:
-            self._runtime.assets.add_tags(asset_id, add_tags, actor=self.actor)
+        tags_changed = False
+        if replace_tags is not None:
+            self._runtime.assets.set_tags(asset_id, replace_tags, actor=self.actor)
+            tags_changed = True
+        else:
+            if remove_tags:
+                self._runtime.assets.remove_tags(asset_id, remove_tags, actor=self.actor)
+                tags_changed = True
+            if add_tags:
+                self._runtime.assets.add_tags(asset_id, add_tags, actor=self.actor)
+                tags_changed = True
+        if tags_changed:
             refreshed = self._runtime.assets.get_asset(asset_id)
             assert refreshed is not None
             updated = refreshed
@@ -1057,6 +1083,7 @@ class PMOSMCPTools:
             _parse_enum(MemoryVerificationStatus, verification_status, "verification_status")
             or MemoryVerificationStatus.AI_INFERRED
         )
+        self._screen_tag_list(tags)
         rec = self._runtime.memories.create_memory(
             title=title,
             content=content,
@@ -1073,11 +1100,15 @@ class PMOSMCPTools:
         if self._runtime.config.settings.obsidian.auto_sync_on_write:
             self._runtime.vault.write_memory_note(rec)
             self._runtime.vault.refresh_homepage()
-        return {
+        payload = {
             **rec.model_dump(),
             "verification_grade": rec.verification_grade,
             "undo_hint": f"可通过 memory_rollback(memory_id='{rec.memory_id}', target_revision=1) 或归档操作恢复",
         }
+        tag_hint = build_tagging_hint(tags, entity_kind="memory")
+        if tag_hint:
+            payload["tagging_hint"] = tag_hint
+        return payload
 
     def memory_update(
         self,
@@ -1220,17 +1251,30 @@ class PMOSMCPTools:
         source_asset_ids: list[str] | None = None,
         source_citations: list[str] | None = None,
         core_concepts: list[str] | None = None,
+        tags: list[str] | None = None,
         applicable_conditions: str = "",
         limitations: str = "",
         confidence: float = 0.65,
     ) -> dict[str, Any]:
         self._policy.enforce("knowledge_create")
+        self._screen_tag_list(tags)
+        self._screen_tag_list(core_concepts)
         screen = self._runtime.screener.screen_text(f"{title}\n{content}")
         if screen.is_blocked:
             raise SecurityPolicyError(f"知识内容含敏感密钥特征，已拒绝写入: {', '.join(screen.findings)}")
         citations = list(source_citations or [])
         if not citations:
             citations = [f"agent_submission:{self.actor}"]
+        merged_concepts: list[str] = []
+        seen_c: set[str] = set()
+        for raw in [*(core_concepts or []), *(tags or [])]:
+            parsed = parse_tag_spec(raw)
+            if parsed is None:
+                continue
+            formatted = format_categorized_tag(parsed[0], parsed[1])
+            if formatted and formatted.lower() not in seen_c:
+                seen_c.add(formatted.lower())
+                merged_concepts.append(formatted)
         rec = self._runtime.knowledge.create_knowledge(
             title=title,
             content=content,
@@ -1238,7 +1282,7 @@ class PMOSMCPTools:
             source_project_id=source_project_id,
             source_asset_ids=source_asset_ids,
             source_citations=citations,
-            core_concepts=core_concepts,
+            core_concepts=merged_concepts,
             confidence=confidence,
             validation_status=ValidationStatus.UNVERIFIED,
             applicable_conditions=applicable_conditions,
@@ -1251,7 +1295,11 @@ class PMOSMCPTools:
             self._runtime.vault.write_knowledge_note(rec)
             self._runtime.vault.refresh_knowledge_map()
             self._runtime.vault.refresh_homepage()
-        return rec.model_dump()
+        payload = rec.model_dump()
+        tag_hint = build_tagging_hint(merged_concepts, entity_kind="knowledge")
+        if tag_hint:
+            payload["tagging_hint"] = tag_hint
+        return payload
 
     def knowledge_link(
         self,
@@ -1627,3 +1675,25 @@ class PMOSMCPTools:
                 }
             )
         return {"total_count": len(items), "items": items}
+
+    def get_builtin_skills_index(self) -> dict[str, Any]:
+        """返回 PMOS 服务端内置技能目录（pmos://skills）。"""
+        self._policy.enforce("search_assets")
+        return list_builtin_skills_payload()
+
+    def get_builtin_skill_markdown(self, skill_name: str) -> str:
+        """按名称读取 PMOS 服务端内置技能手册（pmos://skills/{skill_name}）。"""
+        self._policy.enforce("search_assets")
+        return _get_builtin_skill_md(skill_name)
+
+    def _screen_tag_list(self, tags: list[str] | None) -> None:
+        if not tags:
+            return
+        joined = "\n".join(str(t) for t in tags if t is not None)
+        if not joined.strip():
+            return
+        screen = self._runtime.screener.screen_text(joined)
+        if screen.is_blocked:
+            raise SecurityPolicyError(
+                f"标签内容中检测到敏感凭据，已拒绝写入: {', '.join(screen.findings)}"
+            )

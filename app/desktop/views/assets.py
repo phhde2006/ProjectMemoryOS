@@ -9,12 +9,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QRect, QSize, QStringListModel, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QComboBox,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -22,11 +23,14 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -40,15 +44,22 @@ from app.classification.validation_manager import ValidationEvidenceType, Valida
 from app.core.facets import (
     FACET_LABELS,
     FACET_ORDER,
+    TAG_CATEGORY_HINTS,
+    TAG_CATEGORY_LABELS,
+    TAG_CATEGORY_ORDER,
+    TAG_QUICK_PRESETS,
     USER_RATING_DESCRIPTIONS,
     USER_RATING_LABELS,
     AssetScope,
+    TagCategory,
     classify_asset_facet,
+    format_categorized_tag,
     format_user_rating_badge,
     format_user_rating_stars,
+    normalize_tag_category,
     user_rating_label,
 )
-from app.core.models import AssetType, ImportMode, ValidationStatus
+from app.core.models import AssetTag, AssetType, ImportMode, ValidationStatus
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import (
     ASSET_TYPE_LABELS,
@@ -86,7 +97,88 @@ _RATING_TEXT_COLORS: dict[int, str] = {
     1: "#A4332C",
 }
 
+# 标签分类淡彩纸感配色（背景, 边框, 文字）
+_TAG_CATEGORY_STYLES: dict[str, tuple[str, str, str]] = {
+    TagCategory.PROJECT.value: ("#EAF0FA", "#C5D5EE", "#244270"),
+    TagCategory.TYPE.value: ("#FAF2E4", "#E6D2AF", "#7F5113"),
+    TagCategory.ISSUE.value: ("#FBECEB", "#EAC5C2", "#9A2F28"),
+    TagCategory.SOLUTION.value: ("#E8F5EE", "#BDE0CC", "#1B5A3B"),
+    TagCategory.TOPIC.value: ("#F2EEFA", "#D7CCE8", "#4F3978"),
+    TagCategory.GENERAL.value: ("#F2F0EC", "#DDD8CE", "#4A4640"),
+}
+
 _PAGE_SIZE = 60
+
+
+class _FlowLayout(QLayout):
+    """轻量自动折行流式布局，用于自然排布资产分类标签芯片。"""
+
+    def __init__(self, parent: QWidget | None = None, margin: int = 0, h_spacing: int = 6, v_spacing: int = 5) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_spacing
+            if next_x - self._h_spacing > eff.right() and line_h > 0:
+                x = eff.x()
+                y = y + line_h + self._v_spacing
+                next_x = x + hint.width() + self._h_spacing
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
 
 
 class _RecordValidationDialog(QDialog):
@@ -442,6 +534,83 @@ class AssetsView(QWidget):
 
         ov_layout.addWidget(rating_box)
 
+        # 内联「标签分类」编辑卡（支持按项目/类型/问题/解法/主题/通用手动贴标、点×删除与一键筛选）
+        tag_box = QFrame()
+        tag_box.setObjectName("SubCard")
+        tb_layout = QVBoxLayout(tag_box)
+        tb_layout.setContentsMargins(10, 8, 10, 8)
+        tb_layout.setSpacing(6)
+
+        tb_head = QHBoxLayout()
+        tb_head.setSpacing(6)
+        lbl_tb = QLabel("标签分类：")
+        lbl_tb.setObjectName("StrongText")
+        self.lbl_tag_summary = QLabel("（未贴标签）")
+        self.lbl_tag_summary.setObjectName("MutedText")
+        tb_head.addWidget(lbl_tb)
+        tb_head.addWidget(self.lbl_tag_summary, 1)
+        tb_layout.addLayout(tb_head)
+
+        self._tag_chips_host = QWidget()
+        self._tag_chips_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self._tag_chips_layout = _FlowLayout(self._tag_chips_host, margin=0, h_spacing=6, v_spacing=5)
+        tb_layout.addWidget(self._tag_chips_host)
+
+        tb_add_row = QHBoxLayout()
+        tb_add_row.setSpacing(6)
+        self.cmb_tag_category = QComboBox()
+        for cat in TAG_CATEGORY_ORDER:
+            self.cmb_tag_category.addItem(TAG_CATEGORY_LABELS[cat.value], cat.value)
+        self.cmb_tag_category.setToolTip(
+            "选择标签所属分类维度（也可直接在输入框打 `项目:xxx`、`问题:xxx`、`解法:xxx` 自动识别）"
+        )
+        self.cmb_tag_category.setEnabled(False)
+
+        self.inp_new_tag = QLineEdit()
+        self.inp_new_tag.setPlaceholderText(
+            "输入标签（逗号分隔可多贴，支持 `项目:名, 类型:bug, 问题:名, 解法:名`，回车贴上）…"
+        )
+        self.inp_new_tag.setEnabled(False)
+        self.inp_new_tag.returnPressed.connect(self._add_tags_action)
+
+        self._tag_completer_model = QStringListModel(self)
+        self._tag_completer = QCompleter(self._tag_completer_model, self)
+        self._tag_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._tag_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.inp_new_tag.setCompleter(self._tag_completer)
+
+        self.btn_add_tag = QPushButton("+ 贴标签")
+        self.btn_add_tag.setProperty("primary", True)
+        self.btn_add_tag.setEnabled(False)
+        self.btn_add_tag.clicked.connect(self._add_tags_action)
+
+        tb_add_row.addWidget(self.cmb_tag_category)
+        tb_add_row.addWidget(self.inp_new_tag, 1)
+        tb_add_row.addWidget(self.btn_add_tag)
+        tb_layout.addLayout(tb_add_row)
+
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(5)
+        lbl_q = QLabel("快捷贴标：")
+        lbl_q.setObjectName("MutedText")
+        quick_row.addWidget(lbl_q)
+        self._quick_tag_buttons: list[QPushButton] = []
+        for preset_tag, preset_cat in TAG_QUICK_PRESETS:
+            qbtn = QPushButton(f"+ {preset_tag}")
+            qbtn.setProperty("chip", True)
+            qbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            qbtn.setToolTip(f"一键贴上「{TAG_CATEGORY_LABELS.get(preset_cat, preset_cat)}:{preset_tag}」")
+            qbtn.setEnabled(False)
+            qbtn.clicked.connect(
+                lambda _checked=False, t=preset_tag, c=preset_cat: self._quick_add_tag(t, c)
+            )
+            self._quick_tag_buttons.append(qbtn)
+            quick_row.addWidget(qbtn)
+        quick_row.addStretch()
+        tb_layout.addLayout(quick_row)
+
+        ov_layout.addWidget(tag_box)
+
         self.txt_overview = QTextEdit()
         self.txt_overview.setReadOnly(True)
         ov_layout.addWidget(self.txt_overview, 1)
@@ -626,10 +795,12 @@ class AssetsView(QWidget):
                 return
         self.refresh_data()
 
-    def select_asset_by_id(self, asset_id: str) -> None:
+    def select_asset_by_id(self, asset_id: str, *, force_reload: bool = False) -> None:
         if asset_id in self._asset_ids:
             idx = self._asset_ids.index(asset_id)
             self.assets_table.selectRow(idx)
+            if force_reload:
+                self._load_asset_detail(asset_id)
             return
         self._load_asset_detail(asset_id)
 
@@ -721,6 +892,7 @@ class AssetsView(QWidget):
 
         self._rebuild_facet_list(page.facet_counts)
         self._rebuild_sub_tags(page.sub_tags)
+        self._refresh_tag_completer()
 
         self._total_count = page.total_count
         self._asset_ids = [a.id for a in page.items]
@@ -771,6 +943,8 @@ class AssetsView(QWidget):
             self.badge_status.setVisible(False)
             self._set_rating_controls_enabled(False)
             self._sync_rating_controls(None, "")
+            self._set_tag_controls_enabled(False)
+            self._render_asset_tag_chips([])
             self.lbl_asset_name.setText("未匹配到符合条件的资产")
             self.lbl_asset_meta.setText("")
             self.preview.clear_preview()
@@ -834,11 +1008,14 @@ class AssetsView(QWidget):
 
         self._set_rating_controls_enabled(True)
         self._sync_rating_controls(a.user_rating, a.user_attitude_note)
+        self._set_tag_controls_enabled(True)
+        self._render_asset_tag_chips(a.tags)
 
         text_excerpt = self._bridge.read_safe_text_preview(a)
         self.preview.show_asset(a.source_location, a.name, text_excerpt=text_excerpt)
 
-        tags_str = "、".join(tag_names) if tag_names else "无"
+        formatted_tags = [format_categorized_tag(t.tag, t.category) for t in a.tags]
+        tags_str = "、".join(formatted_tags) if formatted_tags else "无"
         path_state = "文件在线可访问" if bundle.source_file_exists else "仅托管记录或原路径不可访问"
         rated_time_str = f"（{short_ts(a.rated_at)}）" if a.rated_at else ""
         overview_lines = [
@@ -895,6 +1072,157 @@ class AssetsView(QWidget):
         self.btn_save_rating.setEnabled(enabled)
         self.btn_clear_rating.setEnabled(enabled)
 
+    def _set_tag_controls_enabled(self, enabled: bool) -> None:
+        self.cmb_tag_category.setEnabled(enabled)
+        self.inp_new_tag.setEnabled(enabled)
+        self.btn_add_tag.setEnabled(enabled)
+        for btn in self._quick_tag_buttons:
+            btn.setEnabled(enabled)
+
+    def _refresh_tag_completer(self) -> None:
+        try:
+            catalog = self._bridge.list_tag_catalog(limit=120)
+        except Exception:  # noqa: BLE001
+            return
+        suggestions: list[str] = []
+        seen: set[str] = set()
+        for item in catalog:
+            formatted = format_categorized_tag(item["tag"], item["category"])
+            for cand in (formatted, item["tag"]):
+                if cand and cand.lower() not in seen:
+                    seen.add(cand.lower())
+                    suggestions.append(cand)
+        self._tag_completer_model.setStringList(suggestions)
+
+    def _clear_tag_chips(self) -> None:
+        while self._tag_chips_layout.count() > 0:
+            item = self._tag_chips_layout.takeAt(0)
+            if item is not None:
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+
+    def _render_asset_tag_chips(self, tags: list[AssetTag]) -> None:
+        self._clear_tag_chips()
+        if not tags:
+            self.lbl_tag_summary.setText("尚未贴标签（可在下方按项目 / 类型 / 问题 / 解法快速添加）")
+            self._tag_chips_host.setVisible(False)
+            return
+
+        self.lbl_tag_summary.setText(f"共 {len(tags)} 个标签（点击标签可筛选同类，点击 × 移除）")
+        self._tag_chips_host.setVisible(True)
+        for t in tags:
+            cat = normalize_tag_category(t.category)
+            bg, border, fg = _TAG_CATEGORY_STYLES.get(
+                cat, _TAG_CATEGORY_STYLES[TagCategory.GENERAL.value]
+            )
+            cat_label = TAG_CATEGORY_LABELS.get(cat, cat)
+            chip_text = f"[{cat_label}] {t.tag}" if cat != TagCategory.GENERAL.value else t.tag
+
+            chip = QFrame()
+            chip.setStyleSheet(
+                f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 10px; }}"
+            )
+            cl = QHBoxLayout(chip)
+            cl.setContentsMargins(7, 2, 4, 2)
+            cl.setSpacing(3)
+
+            btn_filter = QPushButton(chip_text)
+            btn_filter.setFlat(True)
+            btn_filter.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_filter.setStyleSheet(
+                f"QPushButton {{ border: none; background: transparent; color: {fg}; "
+                "font-size: 12px; padding: 0px 2px; }}"
+            )
+            btn_filter.setToolTip(f"点击按标签「{chip_text}」筛选左侧资产列表")
+            btn_filter.clicked.connect(
+                lambda _checked=False, tag_val=t.tag: self._filter_by_tag_chip(tag_val)
+            )
+
+            btn_del = QPushButton("×")
+            btn_del.setFlat(True)
+            btn_del.setFixedSize(16, 16)
+            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_del.setStyleSheet(
+                f"QPushButton {{ border: none; background: transparent; color: {fg}; "
+                "font-size: 13px; font-weight: 700; padding: 0px; }}"
+                "QPushButton:hover { color: #A4332C; }"
+            )
+            btn_del.setToolTip(f"移除标签「{chip_text}」")
+            btn_del.clicked.connect(
+                lambda _checked=False, tag_val=t.tag, cat_val=t.category: self._remove_tag_action(
+                    tag_val, cat_val
+                )
+            )
+
+            cl.addWidget(btn_filter)
+            cl.addWidget(btn_del)
+            self._tag_chips_layout.addWidget(chip)
+
+        self._tag_chips_host.adjustSize()
+
+    def _filter_by_tag_chip(self, tag_name: str) -> None:
+        self._current_sub_tag = tag_name
+        self._offset = 0
+        self.refresh_data()
+        notify(self, f"已按标签「{tag_name}」筛选资产（点击顶部「重置」恢复）")
+
+    def _parse_tag_input_tokens(self, raw_text: str) -> list[str]:
+        normalized = raw_text.replace("，", ",").replace("；", ",").replace(";", ",")
+        return [tok.strip() for tok in normalized.split(",") if tok.strip()]
+
+    def _add_tags_action(self) -> None:
+        if not self._current_asset_id:
+            return
+        tokens = self._parse_tag_input_tokens(self.inp_new_tag.text())
+        if not tokens:
+            return
+        cur_id = self._current_asset_id
+        default_cat = str(self.cmb_tag_category.currentData() or TagCategory.GENERAL.value)
+        try:
+            self._bridge.add_asset_tags(
+                asset_id=cur_id,
+                tags=tokens,
+                default_category=default_cat,
+            )
+            self.inp_new_tag.clear()
+            self.refresh_data()
+            self.select_asset_by_id(cur_id, force_reload=True)
+            notify(self, f"已贴上 {len(tokens)} 个标签")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "贴标签失败", str(exc))
+
+    def _quick_add_tag(self, tag: str, category: str) -> None:
+        if not self._current_asset_id:
+            return
+        cur_id = self._current_asset_id
+        try:
+            self._bridge.add_asset_tags(
+                asset_id=cur_id,
+                tags=[tag],
+                default_category=category,
+            )
+            self.refresh_data()
+            self.select_asset_by_id(cur_id, force_reload=True)
+            notify(self, f"已一键贴标「{format_categorized_tag(tag, category)}」")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "快捷贴标失败", str(exc))
+
+    def _remove_tag_action(self, tag: str, category: str) -> None:
+        if not self._current_asset_id:
+            return
+        cur_id = self._current_asset_id
+        try:
+            self._bridge.remove_asset_tags(
+                asset_id=cur_id,
+                tags=[(tag, category)],
+            )
+            self.refresh_data()
+            self.select_asset_by_id(cur_id, force_reload=True)
+            notify(self, f"已移除标签「{format_categorized_tag(tag, category)}」")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "移除标签失败", str(exc))
+
     def _sync_rating_controls(self, rating: int | None, note: str) -> None:
         self._selected_rating_value = rating
         target_btn = self._rating_buttons.get(rating, self._rating_buttons.get(None))
@@ -921,7 +1249,7 @@ class AssetsView(QWidget):
                 clear_rating=(rating_val is None),
             )
             self.refresh_data()
-            self.select_asset_by_id(cur_id)
+            self.select_asset_by_id(cur_id, force_reload=True)
             if updated.user_rating is not None:
                 notify(
                     self,
@@ -945,7 +1273,7 @@ class AssetsView(QWidget):
                 clear_rating=True,
             )
             self.refresh_data()
-            self.select_asset_by_id(cur_id)
+            self.select_asset_by_id(cur_id, force_reload=True)
             notify(self, "已清空评分与态度评语")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "清空评分失败", str(exc))

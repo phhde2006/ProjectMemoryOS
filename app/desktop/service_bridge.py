@@ -584,6 +584,83 @@ class DesktopServiceBridge:
             actor=self.ACTOR,
         )
 
+    def add_asset_tags(
+        self,
+        *,
+        asset_id: str,
+        tags: list[str],
+        default_category: str = "general",
+    ) -> Asset:
+        cleaned = [t.strip() for t in tags if t and t.strip()]
+        if cleaned:
+            screen = self._runtime.screener.screen_text("\n".join(cleaned))
+            if screen.is_blocked:
+                self._runtime.audit.record(
+                    actor=self.ACTOR,
+                    action="desktop.tags_add.blocked_sensitive",
+                    target_type="asset",
+                    target_id=asset_id,
+                    details={"findings": screen.findings},
+                )
+                raise SecurityPolicyError(
+                    f"标签中包含敏感凭据特征，已拒绝保存: {', '.join(screen.findings)}"
+                )
+            self._runtime.assets.add_tags(
+                asset_id,
+                cleaned,
+                default_category=default_category,
+                actor=self.ACTOR,
+            )
+        refreshed = self._runtime.assets.get_asset(asset_id)
+        if refreshed is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        return refreshed
+
+    def remove_asset_tags(
+        self,
+        *,
+        asset_id: str,
+        tags: list[tuple[str, str] | str],
+    ) -> Asset:
+        self._runtime.assets.remove_tags(asset_id, tags, actor=self.ACTOR)
+        refreshed = self._runtime.assets.get_asset(asset_id)
+        if refreshed is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        return refreshed
+
+    def replace_asset_tags(
+        self,
+        *,
+        asset_id: str,
+        tags: list[str],
+        default_category: str = "general",
+    ) -> Asset:
+        cleaned = [t.strip() for t in tags if t and t.strip()]
+        if cleaned:
+            screen = self._runtime.screener.screen_text("\n".join(cleaned))
+            if screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"标签中包含敏感凭据特征，已拒绝保存: {', '.join(screen.findings)}"
+                )
+        self._runtime.assets.set_tags(
+            asset_id,
+            cleaned,
+            default_category=default_category,
+            actor=self.ACTOR,
+        )
+        refreshed = self._runtime.assets.get_asset(asset_id)
+        if refreshed is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        return refreshed
+
+    def list_tag_catalog(
+        self,
+        *,
+        category: str | None = None,
+        limit: int = 120,
+    ) -> list[dict[str, Any]]:
+        return self._runtime.assets.list_tag_catalog(category=category, limit=limit)
+
     def record_validation(
         self,
         *,

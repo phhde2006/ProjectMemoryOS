@@ -45,6 +45,7 @@ from app.api.schemas import (
     SyncStatusResponse,
     SystemStatusResponse,
     UpdateAssetMetadataRequest,
+    UpdateAssetTagsRequest,
     UpdateKnowledgeRequest,
     UpdateMemoryRequest,
     UpdateProjectRequest,
@@ -345,6 +346,18 @@ def create_app(
                 raise SecurityPolicyError(
                     f"态度评语包含敏感凭据，已拒绝写入: {', '.join(note_screen.findings)}"
                 )
+        if req.add_tags:
+            tag_screen = runtime.screener.screen_text("\n".join(req.add_tags))
+            if tag_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"标签包含敏感凭据，已拒绝写入: {', '.join(tag_screen.findings)}"
+                )
+        if req.replace_tags:
+            tag_screen = runtime.screener.screen_text("\n".join(req.replace_tags))
+            if tag_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"标签包含敏感凭据，已拒绝写入: {', '.join(tag_screen.findings)}"
+                )
         updated = runtime.assets.update_metadata(
             asset_id,
             name=req.name,
@@ -359,12 +372,61 @@ def create_app(
             usage_instructions=req.usage_instructions,
             actor=req.actor,
         )
-        if req.add_tags:
-            runtime.assets.add_tags(asset_id, req.add_tags, actor=req.actor)
+        tags_changed = False
+        if req.replace_tags is not None:
+            runtime.assets.set_tags(asset_id, req.replace_tags, actor=req.actor)
+            tags_changed = True
+        else:
+            if req.remove_tags:
+                runtime.assets.remove_tags(asset_id, req.remove_tags, actor=req.actor)
+                tags_changed = True
+            if req.add_tags:
+                runtime.assets.add_tags(asset_id, req.add_tags, actor=req.actor)
+                tags_changed = True
+        if tags_changed:
             refreshed = runtime.assets.get_asset(asset_id)
             assert refreshed is not None
             return refreshed
         return updated
+
+    @app.post("/api/v1/assets/{asset_id}/tags", response_model=Asset, dependencies=auth_dep, tags=["assets"])
+    def update_asset_tags(asset_id: str, req: UpdateAssetTagsRequest) -> Asset:
+        to_screen = [*(req.add_tags or []), *(req.replace_tags or [])]
+        if to_screen:
+            tag_screen = runtime.screener.screen_text("\n".join(to_screen))
+            if tag_screen.is_blocked:
+                raise SecurityPolicyError(
+                    f"标签包含敏感凭据，已拒绝写入: {', '.join(tag_screen.findings)}"
+                )
+        if req.replace_tags is not None:
+            runtime.assets.set_tags(
+                asset_id,
+                req.replace_tags,
+                default_category=req.default_category,
+                actor=req.actor,
+            )
+        else:
+            if req.remove_tags:
+                runtime.assets.remove_tags(asset_id, req.remove_tags, actor=req.actor)
+            if req.add_tags:
+                runtime.assets.add_tags(
+                    asset_id,
+                    req.add_tags,
+                    default_category=req.default_category,
+                    actor=req.actor,
+                )
+        refreshed = runtime.assets.get_asset(asset_id)
+        if refreshed is None:
+            raise EntityNotFoundError(f"资产不存在: {asset_id}")
+        return refreshed
+
+    @app.get("/api/v1/tags/catalog", dependencies=auth_dep, tags=["assets"])
+    def get_tag_catalog(
+        category: str | None = Query(default=None),
+        limit: int = Query(default=80, ge=1, le=500),
+    ) -> dict[str, Any]:
+        items = runtime.assets.list_tag_catalog(category=category, limit=limit)
+        return {"total_count": len(items), "items": items}
 
     @app.post("/api/v1/assets/{asset_id}/rating", response_model=Asset, dependencies=auth_dep, tags=["assets"])
     def rate_asset(asset_id: str, req: RateAssetRequest) -> Asset:
