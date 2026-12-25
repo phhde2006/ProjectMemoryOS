@@ -89,13 +89,14 @@ def test_migration_idempotency_incremental_and_checksum_guard(tmp_path: Path) ->
             "014",
             "015",
             "016",
+            "017",
         ]
 
         # 重复执行应幂等，不重复应用
         second = runner.apply_pending()
         assert second == []
 
-        # 写入一行数据，再增量应用 017 迁移，验证非破坏性保留旧数据
+        # 写入一行数据，再增量应用 018 迁移，验证非破坏性保留旧数据
         db.write_transaction(
             lambda conn: conn.execute(
                 """
@@ -104,17 +105,17 @@ def test_migration_idempotency_incremental_and_checksum_guard(tmp_path: Path) ->
                 """
             )
         )
-        (mig_dir / "017_add_project_origin_index.sql").write_text(
+        (mig_dir / "018_add_project_origin_index.sql").write_text(
             "CREATE INDEX IF NOT EXISTS idx_projects_origin ON projects(origin);\n",
             encoding="utf-8",
         )
         third = runner.apply_pending()
-        assert [m.version for m in third] == ["017"]
+        assert [m.version for m in third] == ["018"]
         kept = db.query_one("SELECT name FROM projects WHERE id = 'p-keep'")
         assert kept is not None and kept["name"] == "KeepMe"
 
         # 篡改已应用的迁移脚本必须被校验拦截
-        (mig_dir / "017_add_project_origin_index.sql").write_text(
+        (mig_dir / "018_add_project_origin_index.sql").write_text(
             "-- tampered\nCREATE INDEX IF NOT EXISTS idx_projects_origin ON projects(origin);\n",
             encoding="utf-8",
         )

@@ -871,6 +871,8 @@ class BackupManager:
                     ref_drifted += 1
                     drifted_ids.append(aid)
                     cas_corrupted_ids.append(aid)
+                    if r["user_rating"] is not None and int(r["user_rating"]) >= 4:
+                        high_rated_unprotected.append(aid)
                     continue
 
                 # 尚未进 CAS，检查纯引用路径可读性与哈希匹配
@@ -906,7 +908,8 @@ class BackupManager:
 
         latest = self._db.query_one(
             """
-            SELECT created_at, verified_at, backup_path, secondary_path, offsite_path
+            SELECT created_at, verified_at, backup_path, secondary_path, offsite_path,
+                   archive_sha256, total_size_bytes, verification_status
             FROM backup_records
             WHERE status = 'completed'
             ORDER BY created_at DESC
@@ -914,9 +917,18 @@ class BackupManager:
             """
         )
 
+        expected_sha = str(latest["archive_sha256"] or "").strip().lower() if latest else ""
+        expected_size = int(latest["total_size_bytes"] or 0) if latest else 0
+        latest_verified_ok = bool(
+            latest is not None
+            and str(latest["verification_status"] or "").strip().lower() == "verified"
+            and len(expected_sha) == 64
+            and expected_size > 0
+        )
+
         def _check_existing_local_copy(raw_path: str) -> tuple[bool, str, str]:
             text = (raw_path or "").strip()
-            if not text:
+            if not text or not latest_verified_ok:
                 return False, "", ""
             lowered = text.lower()
             # 远程 URI 无法在本地离线读回核实，缺读回证据时不判为已核验存在
@@ -927,7 +939,10 @@ class BackupManager:
                 if not p.is_file():
                     return False, "", ""
                 st = p.stat()
-                if st.st_size <= 0:
+                if st.st_size <= 0 or st.st_size != expected_size:
+                    return False, "", ""
+                actual_sha, actual_size = compute_file_sha256(p)
+                if actual_size != expected_size or actual_sha != expected_sha:
                     return False, "", ""
                 resolved = str(p.resolve()).lower()
                 # 介质/卷标识：优先盘符/UNC 共享根，无盘符时取 st_dev

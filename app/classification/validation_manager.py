@@ -257,7 +257,7 @@ class ValidationManager:
         ver_id = str(asset_version_id).strip()
         ver_row = self._db.query_one(
             """
-            SELECT av.id, av.asset_id, av.content_hash, av.change_description, a.source_type
+            SELECT av.id, av.asset_id, av.content_hash, av.change_description, av.created_by, a.source_type
             FROM asset_versions av
             JOIN assets a ON a.id = av.asset_id
             WHERE av.id = ?
@@ -273,13 +273,36 @@ class ValidationManager:
                 "提交 passed 验证结果必须提供可核查证据（evidence_uri 或具体验证观察 details），严禁空证据自封 verified"
             )
 
+        def _norm_identity(raw: str) -> str:
+            text = (raw or "").strip().lower()
+            if text.startswith("mcp:"):
+                text = text[4:].strip()
+            return text
+
         sub_id = (submitter_identity or actor or "").strip()
+        norm_sub = _norm_identity(sub_id)
+        norm_actor = _norm_identity(actor)
+        created_by = str(ver_row["created_by"] or "").strip() if "created_by" in ver_row.keys() else ""
+        norm_creator = _norm_identity(created_by)
         change_desc = str(ver_row["change_description"] or "")
-        is_self_attestation = bool(
-            sub_id
-            and str(ver_row["source_type"]) == "agent_submission"
-            and (sub_id in change_desc or f"({sub_id})" in change_desc)
+        is_agent_sub = str(ver_row["source_type"]) == "agent_submission"
+
+        _GENERIC_UNBOUND_ACTORS = frozenset(
+            {"", "api_client", "mcp_client", "anonymous", "unknown", "agent", "client", "system", "default"}
         )
+        unbound_verifier = is_agent_sub and (
+            norm_sub in _GENERIC_UNBOUND_ACTORS and norm_actor in _GENERIC_UNBOUND_ACTORS
+        )
+        same_as_creator = bool(
+            is_agent_sub
+            and (
+                (norm_creator and norm_sub and norm_creator == norm_sub)
+                or (norm_creator and norm_actor and norm_creator == norm_actor)
+                or (sub_id and (sub_id in change_desc or f"({sub_id})" in change_desc))
+                or (norm_sub and f"({norm_sub})" in change_desc.lower())
+            )
+        )
+        is_self_attestation = same_as_creator or unbound_verifier
         rec, computed = self.record_validation(
             asset_version_id=ver_id,
             validation_type=validation_type,
@@ -294,27 +317,23 @@ class ValidationManager:
         return rec, computed, str(ver_row["content_hash"] or ""), is_self_attestation
 
     def has_independent_passed(self, asset_version_id: str) -> bool:
-        """精确判断指定版本是否存在至少一条独立合格（promotion_eligible=1）的 passed 实测记录。"""
-        row = self._db.query_one(
-            """
-            SELECT 1 FROM validation_records
-            WHERE asset_version_id = ?
-              AND result = 'passed'
-              AND promotion_eligible = 1
-            LIMIT 1
-            """,
-            (asset_version_id,),
-        )
-        return row is not None
+        """精确判断指定版本当前是否有效独立实测通过（须存在独立合格 passed 且无 failed 反证）。"""
+        status, effective_verified = self.get_version_validation_summary(asset_version_id)
+        return status == ValidationStatus.VERIFIED and effective_verified
 
     def get_version_validation_summary(self, asset_version_id: str) -> tuple[ValidationStatus, bool]:
-        """返回指定版本的 `(精确计算状态, 是否有独立 passed 实测记录)`。"""
+        """返回指定版本的 `(最终综合验证状态, 当前是否有效独立实测通过)`。
+
+        只要存在任意 `failed` 反证，综合状态为 `partially_verified` 或 `rejected`，
+        即使历史曾有 `passed` 记录，`effective_verified` 也必须为 `False`。
+        """
         recs = self.list_for_version(asset_version_id)
         status = self.compute_status_from_records(recs)
-        independent_passed = any(
+        has_eligible_passed = any(
             r.result == ValidationOutcome.PASSED and r.promotion_eligible for r in recs
         )
-        return status, independent_passed
+        effective_verified = status == ValidationStatus.VERIFIED and has_eligible_passed
+        return status, effective_verified
 
     def list_for_version(self, asset_version_id: str) -> list[ValidationRecord]:
         rows = self._db.query_all(

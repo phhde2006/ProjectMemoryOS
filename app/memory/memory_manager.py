@@ -301,38 +301,126 @@ class MemoryManager:
     # 读取与多维检索
     # ------------------------------------------------------------------
     @staticmethod
-    def _extract_source_lookup_id(raw_source: str) -> str:
-        text = (raw_source or "").strip()
-        if not text:
-            return ""
-        if text.startswith("pmos:"):
-            parts = [p for p in text[len("pmos:") :].split("/") if p]
-            if len(parts) >= 4 and parts[2] in ("version", "rev"):
-                return parts[3] if parts[2] == "version" else parts[1]
-            if len(parts) >= 2:
-                return parts[1]
-        return text
+    def _is_memory_expired(rec: PersonalMemoryRecord, now_iso: str) -> bool:
+        if rec.expiration_status not in (
+            MemoryExpirationStatus.ACTIVE,
+            MemoryExpirationStatus.EXPIRING_SOON,
+        ):
+            return True
+        if rec.expires_at and rec.expires_at.strip() and rec.expires_at.strip() <= now_iso:
+            return True
+        return False
 
     def is_source_resolvable(self, source_id: str) -> bool:
-        """校验记忆来源 ID 是否能在本地权威库中真实定位到受信材料或实体。"""
+        """校验记忆来源引用是否能在本地权威库中精确解析到真实存在的实体、版本或修订（与 pmos_read 同源）。"""
         raw = (source_id or "").strip()
         if not raw:
             return False
-        candidate = self._extract_source_lookup_id(raw)
-        ids_to_check = tuple(dict.fromkeys([raw, candidate]))
+
         with self._db.read_connection() as conn:
-            for cid in ids_to_check:
-                for sql in (
-                    "SELECT 1 FROM source_materials WHERE id = ? LIMIT 1",
-                    "SELECT 1 FROM assets WHERE id = ? LIMIT 1",
-                    "SELECT 1 FROM asset_versions WHERE id = ? LIMIT 1",
-                    "SELECT 1 FROM projects WHERE id = ? LIMIT 1",
-                    "SELECT 1 FROM knowledge WHERE id = ? LIMIT 1",
-                    "SELECT 1 FROM agent_sessions WHERE id = ? LIMIT 1",
-                    "SELECT 1 FROM review_reports WHERE id = ? LIMIT 1",
-                ):
-                    if conn.execute(sql, (cid,)).fetchone() is not None:
+            if raw.startswith("pmos:"):
+                body = raw[len("pmos:") :].strip()
+                parts = [p.strip() for p in body.split("/") if p.strip()]
+                if len(parts) < 2:
+                    return False
+                kind, entity_id = parts[0].lower(), parts[1]
+
+                if kind == "knowledge":
+                    krow = conn.execute(
+                        "SELECT current_revision FROM knowledge WHERE id = ?",
+                        (entity_id,),
+                    ).fetchone()
+                    if krow is None:
+                        return False
+                    if len(parts) == 2:
                         return True
+                    if len(parts) == 4 and parts[2].lower() == "rev":
+                        try:
+                            rev_num = int(parts[3])
+                            if rev_num < 1:
+                                return False
+                        except ValueError:
+                            return False
+                        if int(krow["current_revision"] or 0) == rev_num:
+                            return True
+                        return (
+                            conn.execute(
+                                "SELECT 1 FROM knowledge_revisions WHERE knowledge_id = ? AND revision_number = ? LIMIT 1",
+                                (entity_id, rev_num),
+                            ).fetchone()
+                            is not None
+                        )
+                    return False
+
+                if kind == "memory":
+                    mrow = conn.execute(
+                        "SELECT current_revision FROM personal_memories WHERE memory_id = ?",
+                        (entity_id,),
+                    ).fetchone()
+                    if mrow is None:
+                        return False
+                    if len(parts) == 2:
+                        return True
+                    if len(parts) == 4 and parts[2].lower() == "rev":
+                        try:
+                            rev_num = int(parts[3])
+                            if rev_num < 1:
+                                return False
+                        except ValueError:
+                            return False
+                        if int(mrow["current_revision"] or 0) == rev_num:
+                            return True
+                        return (
+                            conn.execute(
+                                "SELECT 1 FROM memory_revisions WHERE memory_id = ? AND revision_number = ? LIMIT 1",
+                                (entity_id, rev_num),
+                            ).fetchone()
+                            is not None
+                        )
+                    return False
+
+                if kind == "asset":
+                    if len(parts) == 2:
+                        return (
+                            conn.execute(
+                                "SELECT 1 FROM assets WHERE id = ? LIMIT 1",
+                                (entity_id,),
+                            ).fetchone()
+                            is not None
+                        )
+                    if len(parts) == 4 and parts[2].lower() == "version":
+                        ver_id = parts[3]
+                        return (
+                            conn.execute(
+                                "SELECT 1 FROM asset_versions WHERE id = ? AND asset_id = ? LIMIT 1",
+                                (ver_id, entity_id),
+                            ).fetchone()
+                            is not None
+                        )
+                    return False
+
+                if kind == "project" and len(parts) == 2:
+                    return (
+                        conn.execute(
+                            "SELECT 1 FROM projects WHERE id = ? LIMIT 1",
+                            (entity_id,),
+                        ).fetchone()
+                        is not None
+                    )
+
+                return False
+
+            for sql in (
+                "SELECT 1 FROM source_materials WHERE id = ? LIMIT 1",
+                "SELECT 1 FROM assets WHERE id = ? LIMIT 1",
+                "SELECT 1 FROM asset_versions WHERE id = ? LIMIT 1",
+                "SELECT 1 FROM projects WHERE id = ? LIMIT 1",
+                "SELECT 1 FROM knowledge WHERE id = ? LIMIT 1",
+                "SELECT 1 FROM agent_sessions WHERE id = ? LIMIT 1",
+                "SELECT 1 FROM review_reports WHERE id = ? LIMIT 1",
+            ):
+                if conn.execute(sql, (raw,)).fetchone() is not None:
+                    return True
         return False
 
     def get_memory(self, memory_id: str) -> PersonalMemoryRecord | None:
@@ -465,6 +553,7 @@ class MemoryManager:
             else (expiration_status if isinstance(expiration_status, MemoryExpirationStatus) else None)
         )
 
+        now_iso = _utc_iso()
         filtered: list[PersonalMemoryRecord] = []
         for mid in matched_ids:
             rec = by_id.get(mid)
@@ -477,10 +566,7 @@ class MemoryManager:
             if exp_val is not None:
                 if rec.expiration_status != exp_val:
                     continue
-            elif not include_inactive and rec.expiration_status not in (
-                MemoryExpirationStatus.ACTIVE,
-                MemoryExpirationStatus.EXPIRING_SOON,
-            ):
+            elif not include_inactive and self._is_memory_expired(rec, now_iso):
                 continue
             if min_confidence is not None and rec.confidence < min_confidence:
                 continue
@@ -918,6 +1004,28 @@ class MemoryManager:
             explicit_user_confirmation=True,
             actor=actor,
             operation="rollback",
+        )
+
+    def get_revision(self, memory_id: str, revision_number: int) -> MemoryRevisionRecord | None:
+        """按精确修订号直接查库读取历史快照（不受 list_revisions 默认 50 条窗口限制）。"""
+        row = self._db.query_one(
+            """
+            SELECT * FROM memory_revisions
+            WHERE memory_id = ? AND revision_number = ?
+            """,
+            (memory_id, int(revision_number)),
+        )
+        if row is None:
+            return None
+        return MemoryRevisionRecord(
+            id=row["id"],
+            memory_id=row["memory_id"],
+            revision_number=int(row["revision_number"]),
+            operation=row["operation"],
+            snapshot=json.loads(row["snapshot_json"] or "{}"),
+            change_reason=row["change_reason"],
+            actor=row["actor"],
+            created_at=row["created_at"],
         )
 
     def list_revisions(self, memory_id: str, *, limit: int = 50) -> list[MemoryRevisionRecord]:

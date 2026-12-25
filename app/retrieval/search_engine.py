@@ -151,10 +151,10 @@ def _infer_query_facet_intents(raw_text: str) -> tuple[list[AssetFacet], list[st
     if any(
         w in low
         for w in (
-            "ppt", "pptx", "幻灯片", "演示文稿", "演示稿", "演示模板", "汇报稿",
+            "ppt", "pptx", "幻灯片", "投影片", "演示文稿", "演示稿", "演示模板", "汇报稿",
             "答辩课件", "答辩ppt", "演讲稿", "路演ppt", "课件", "slide", "deck", "汇报ppt",
         )
-    ):
+    ) or ("演讲" in low and any(w in low for w in ("投影", "片", "演示", "汇报", "稿"))):
         _add(AssetFacet.SLIDES, ("演示文稿", "PPT", "汇报"))
 
     # 3. 三维模型 / 3D
@@ -172,7 +172,7 @@ def _infer_query_facet_intents(raw_text: str) -> tuple[list[AssetFacet], list[st
         w in low
         for w in (
             "svg", "矢量", "可编辑图", "线稿", "矢量图标", "矢量插画", "icon",
-            "图标素材", "logo", "徽标", "标志",
+            "图标", "logo", "徽标", "标志",
         )
     ):
         _add(AssetFacet.SVG, ("SVG", "矢量", "图标"))
@@ -207,6 +207,30 @@ def _infer_query_facet_intents(raw_text: str) -> tuple[list[AssetFacet], list[st
         _add(AssetFacet.VIDEO, ("视频", "短片", "动画"))
 
     return facets, expanded
+
+
+_KNOWN_COMMON_ALNUM = frozenset(
+    {
+        "3d", "2d", "25d", "4k", "2k", "8k", "mp4", "mp3", "h264", "h265", "utf8",
+        "fts5", "web3d", "es6", "html5", "css3", "vue3", "py3", "v1", "v2", "v3",
+        "gpt4", "gpt4o", "o200k", "b1", "a1", "p0", "p1", "p2", "m1", "m2", "m3",
+    }
+)
+
+
+def _extract_strict_identifier_tokens(raw_text: str) -> list[str]:
+    """提取查询中明确的编码/编号/强标识符（如 QAZX98765、BUG_1024），作为不可被意图放宽绕过的硬条件。"""
+    tokens: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9_-]{5,}", raw_text or ""):
+        low = tok.lower()
+        if low in _KNOWN_COMMON_ALNUM:
+            continue
+        has_alpha = any(ch.isalpha() for ch in tok)
+        has_digit = any(ch.isdigit() for ch in tok)
+        if has_alpha and has_digit:
+            if low not in {t.lower() for t in tokens}:
+                tokens.append(tok)
+    return tokens
 
 
 def _reusability_tier(score: float) -> str:
@@ -275,12 +299,31 @@ class SearchEngine:
     def search(self, query: SearchQuery) -> SearchResponse:
         """按组合条件执行检索并返回规范化结构结果。"""
         with self._db.read_connection() as conn:
+            reason_scores: dict[str, dict[str, float]] = {}
             candidate_scores: dict[str, float] = {}
             match_reasons: dict[str, list[str]] = {}
             restricted_id_sets: list[set[str]] = []
 
+            _TEXT_EVIDENCE_REASONS = frozenset(
+                {"fts5", "text_substring", "cjk_compound", "intent_expanded"}
+            )
+            _TEXT_EVIDENCE_CAP = 95.0
+
+            def _recompute_score(aid: str) -> float:
+                per = reason_scores.get(aid)
+                if not per:
+                    return 0.0
+                text_sum = sum(v for k, v in per.items() if k in _TEXT_EVIDENCE_REASONS)
+                other_sum = sum(v for k, v in per.items() if k not in _TEXT_EVIDENCE_REASONS)
+                return min(_TEXT_EVIDENCE_CAP, text_sum) + other_sum
+
             def _add_reason(aid: str, reason: str, boost: float) -> None:
-                candidate_scores[aid] = candidate_scores.get(aid, 0.0) + boost
+                # 同一证据维度取最高分，且文本证据簇（fts5/子串/二元词/扩展词）合计封顶，防止同源叠加刷分压过目标分类
+                per = reason_scores.setdefault(aid, {})
+                prev = per.get(reason)
+                if prev is None or boost > prev:
+                    per[reason] = boost
+                    candidate_scores[aid] = _recompute_score(aid)
                 reasons = match_reasons.setdefault(aid, [])
                 if reason not in reasons:
                     reasons.append(reason)
@@ -436,10 +479,11 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "relationship", 55.0)
 
-            # 8. 结构化属性过滤（类型、验证状态、最低可复用评分、用户权重评分、可见性与避雷过滤）
+            # 8. 结构化属性过滤（类型、验证状态、当前版独立实测、最低可复用评分、用户权重评分、可见性与避雷过滤）
             if (
                 query.asset_type is not None
                 or query.validation_status is not None
+                or query.require_version_verified
                 or query.min_reusability_score is not None
                 or query.min_user_rating is not None
                 or query.max_user_rating is not None
@@ -455,6 +499,28 @@ class SearchEngine:
                 if query.validation_status is not None:
                     clauses.append("validation_status = ?")
                     params.append(query.validation_status.value)
+                if query.require_version_verified:
+                    clauses.append(
+                        """
+                        EXISTS (
+                            SELECT 1
+                            FROM asset_versions av
+                            JOIN validation_records vr ON vr.asset_version_id = av.id
+                            WHERE av.asset_id = assets.id
+                              AND av.version_number = assets.current_version
+                              AND vr.result = 'passed'
+                              AND vr.promotion_eligible = 1
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM asset_versions av_f
+                            JOIN validation_records vr_f ON vr_f.asset_version_id = av_f.id
+                            WHERE av_f.asset_id = assets.id
+                              AND av_f.version_number = assets.current_version
+                              AND vr_f.result = 'failed'
+                        )
+                        """
+                    )
                 if query.min_reusability_score is not None:
                     clauses.append("reusability_score >= ?")
                     params.append(float(query.min_reusability_score))
@@ -480,16 +546,42 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "attribute_filter", 15.0)
 
-            # 9. SQLite FTS5 全文检索 + 原文优先（仅当原文无命中或目标分类缺失时才按意图规范词放宽）
+            # 9. SQLite FTS5 全文检索 + 明确编号硬约束 + 原文优先
             inferred_facets: list[AssetFacet] = []
             inferred_terms: list[str] = []
+            strict_id_tokens: list[str] = []
             if query.text and query.text.strip():
-                inferred_facets, inferred_terms = _infer_query_facet_intents(query.text.strip())
+                raw_q = query.text.strip()
+                strict_id_tokens = _extract_strict_identifier_tokens(raw_q)
+                inferred_facets, inferred_terms = _infer_query_facet_intents(raw_q)
                 text_matched = self._run_full_text_search(
                     conn,
-                    query.text.strip(),
+                    raw_q,
                     _add_reason,
                 )
+                if strict_id_tokens:
+                    # 明确编码/编号作为硬条件：必须全部命中，绝不用同类资产掩盖未找到的编号
+                    id_like_sql = """
+                        SELECT DISTINCT a.id
+                        FROM assets a
+                        LEFT JOIN projects p ON a.project_id = p.id
+                        LEFT JOIN asset_tags t ON a.id = t.asset_id
+                        WHERE LOWER(a.name) LIKE LOWER(?)
+                           OR LOWER(a.description) LIKE LOWER(?)
+                           OR LOWER(a.usage_instructions) LIKE LOWER(?)
+                           OR LOWER(a.source_location) LIKE LOWER(?)
+                           OR LOWER(COALESCE(p.name, '')) LIKE LOWER(?)
+                           OR LOWER(COALESCE(t.tag, '')) LIKE LOWER(?)
+                    """
+                    strict_sets: list[set[str]] = []
+                    for sid in strict_id_tokens:
+                        sp = f"%{sid}%"
+                        srows = conn.execute(id_like_sql, (sp,) * 6).fetchall()
+                        strict_sets.append({r["id"] for r in srows})
+                    strict_matched = set.intersection(*strict_sets) if strict_sets else set()
+                    text_matched = text_matched & strict_matched if text_matched else strict_matched
+                    for aid in text_matched:
+                        _add_reason(aid, "exact_identifier", 140.0)
                 restricted_id_sets.append(text_matched)
 
             # 合并约束集合
@@ -526,9 +618,9 @@ class SearchEngine:
 
             filtered_meta, facet_counts, sub_tag_counter = _collect_filtered_meta(final_ids)
 
-            # 仅当原文查询为空，或有明确业务分类意图却未命中目标分类资产时，才用意图规范词补充放宽
+            # 仅当无硬编码标识符冲突，且原文查询为空或明确业务分类意图未命中目标分类资产时，才用意图规范词补充放宽
             needs_intent_expand = False
-            if query.text and query.text.strip() and inferred_facets:
+            if query.text and query.text.strip() and inferred_facets and not strict_id_tokens:
                 if not filtered_meta:
                     needs_intent_expand = True
                 elif target_facet is None and not any(
@@ -547,21 +639,22 @@ class SearchEngine:
 
                 expanded_ids: set[str] = set()
                 if inferred_terms:
-                    expanded_ids = self._run_intent_term_search(conn, inferred_terms, _add_reason)
+                    expanded_ids = self._run_intent_term_search(conn, inferred_terms)
                 intent_target_facets = (
                     [target_facet]
                     if (target_facet is not None and target_facet in inferred_facets)
                     else list(inferred_facets)
                 )
-                # 将同分类意图扩展命中的目标分类资产合并进来（保留所有原有精确命中）
+                # 仅将命中目标分类的扩展候选合并进来并记分（绝不给无关跨类资产乱加 intent_expanded 分）
                 merged_pool = set(final_ids)
                 if expanded_ids:
                     exp_meta = self._fetch_candidate_metadata(conn, expanded_ids & base_pool)
                     for em in exp_meta:
                         if em["facet"] in set(intent_target_facets):
+                            _add_reason(em["id"], "intent_expanded", 22.0)
                             merged_pool.add(em["id"])
                 if not merged_pool and base_pool:
-                    # 仍为空时（如 facet=paper_chart + "论文配图"），按目标分类兜底召回
+                    # 仍为空时（如 facet=paper_chart + "论文配图" 或 "演讲用的投影片"），按目标分类兜底召回
                     fb_meta = self._fetch_candidate_metadata(conn, base_pool)
                     for fm in fb_meta:
                         if fm["facet"] in set(intent_target_facets):
@@ -578,13 +671,13 @@ class SearchEngine:
                     top_tags=[],
                 )
 
-            # 10.5 分类意图对齐加权（优先于通用质量/星级加分，防止跨类文档压过目标分类资产）
+            # 10.5 高置信分类意图对齐加权（优先于非精确跨类子串命中与通用星级加分，防止跨类资产压过目标分类）
             if inferred_facets and target_facet is None:
                 inferred_set = set(inferred_facets)
                 for m in filtered_meta:
                     aid = m["id"]
                     if m["facet"] in inferred_set:
-                        _add_reason(aid, "facet_intent_match", 95.0)
+                        _add_reason(aid, "facet_intent_match", 120.0)
                     elif m["facet"] == AssetFacet.SKILL_CODE and AssetFacet.SKILL_CODE not in inferred_set:
                         candidate_scores[aid] = candidate_scores.get(aid, 0.0) - 25.0
 
@@ -711,9 +804,8 @@ class SearchEngine:
         self,
         conn: sqlite3.Connection,
         intent_terms: list[str],
-        add_reason: Any,
     ) -> set[str]:
-        """仅在原文未命中或目标分类缺失时调用，按意图规范词补充候选并标注 intent_expanded。"""
+        """仅在原文未命中或目标分类缺失时调用，按意图规范词查找候选 ID（由外层仅对目标分类记分）。"""
         matched_ids: set[str] = set()
         like_sql = """
             SELECT DISTINCT a.id
@@ -729,9 +821,7 @@ class SearchEngine:
         for term in intent_terms[:4]:
             param = f"%{term}%"
             for row in conn.execute(like_sql, (param,) * 5).fetchall():
-                aid = row["id"]
-                matched_ids.add(aid)
-                add_reason(aid, "intent_expanded", 22.0)
+                matched_ids.add(row["id"])
         return matched_ids
 
     def _run_full_text_search(

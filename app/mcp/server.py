@@ -379,8 +379,9 @@ def create_mcp_server(
     @_tool(
         name="update_asset_metadata",
         description=(
-            "更新已有资产的描述性元数据、增量增删/替换分类标签（add_tags/remove_tags/replace_tags，支持 `项目:`/`类型:`/`问题:`/`解法:`/`主题:` 前缀），"
-            "或按用户明确表态代记权重评分（1~5 星）与态度评语（严禁擅自替用户打分，绝不修改历史版本，不可伪造 verified；需 metadata_update 权限）。"
+            "在单一事务内原子更新已有资产的描述性元数据与分类标签"
+            "（add_tags/remove_tags/remove_tag_ids/replace_tags，支持 `项目:`/`类型:`/`问题:`/`解法:`/`主题:` 前缀或精确 tag_id 删除；"
+            "歧义删标报错时连带元数据修改一并回滚；绝不修改历史版本，不可伪造 verified，且星级/个人态度评语仅限桌面端本人确认，外部 MCP 禁止修改；需 metadata_update 权限）。"
         ),
     )
     def update_asset_metadata(
@@ -390,12 +391,10 @@ def create_mcp_server(
         project_id: str | None = None,
         asset_type: str | None = None,
         reusability_score: float | None = None,
-        user_rating: int | None = None,
-        user_attitude_note: str | None = None,
-        clear_user_rating: bool = False,
         usage_instructions: str | None = None,
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
+        remove_tag_ids: list[str] | None = None,
         replace_tags: list[str] | None = None,
     ) -> dict[str, Any]:
         return tools.update_asset_metadata(
@@ -405,12 +404,10 @@ def create_mcp_server(
             project_id=project_id,
             asset_type=asset_type,
             reusability_score=reusability_score,
-            user_rating=user_rating,
-            user_attitude_note=user_attitude_note,
-            clear_user_rating=clear_user_rating,
             usage_instructions=usage_instructions,
             add_tags=add_tags,
             remove_tags=remove_tags,
+            remove_tag_ids=remove_tag_ids,
             replace_tags=replace_tags,
         )
 

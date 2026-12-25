@@ -559,6 +559,7 @@ class NotionSyncEngine:
         force_local_authoritative: bool,
         actor: str,
         expected_remote: str | None = None,
+        expected_remote_projection: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         # 1. 敏感内容强过滤（含最终序列化属性全字段出站终检，绝不允许上传）
         if sensitive_blocked_reason is None:
@@ -611,8 +612,15 @@ class NotionSyncEngine:
             if existing is not None and existing.remote_page_id:
                 remote_page = self._client.retrieve_page(existing.remote_page_id)
                 remote_edited = str(remote_page.get("last_edited_time") or "")
+                remote_proj = _extract_editable_projection(entity_type, remote_page.get("properties") or {})
+                outgoing_proj = _extract_editable_projection(entity_type, properties)
                 if expected_remote and remote_edited != expected_remote:
                     raise ValidationError("远端在核对后又有变动，请重新读取")
+                if (
+                    expected_remote_projection is not None
+                    and remote_proj != expected_remote_projection
+                ):
+                    raise ValidationError("远端内容在核对后已变化（含同时间戳改写），原裁决已作废，请重新核对")
                 # 已有未解决冲突时，未显式强制本地权威则不得绕过冲突直接覆写远端
                 if (
                     existing.sync_status == "conflict"
@@ -627,10 +635,81 @@ class NotionSyncEngine:
                         "remote_page_id": existing.remote_page_id,
                         "reason": existing.last_error or "存在未解决的远端冲突，已拒绝覆盖",
                     }
-                # 冲突检测：远端编辑时间前进，或（针对双向实体）远端可编辑投影相对上次同步基线已变化（即使时间戳未变）
-                remote_proj = _extract_editable_projection(entity_type, remote_page.get("properties") or {})
                 baseline_proj = _parse_projection(existing.synced_projection_json)
-                outgoing_proj = _extract_editable_projection(entity_type, properties)
+                time_advanced = bool(
+                    existing.remote_last_edited_time
+                    and remote_edited
+                    and _is_remote_edited_after_baseline(remote_edited, existing.remote_last_edited_time)
+                )
+                is_bidirectional = entity_type in (NotionEntityType.PROJECTS, NotionEntityType.KNOWLEDGE)
+
+                # 旧库升级无基线保护（同时覆盖直推、定时任务与中断任务恢复）：
+                # 仅当远端与本地可编辑字段完全一致且时间戳未前进时才只读建立基线；
+                # 任何差异一律保留双端快照并转入冲突队列，严禁无基线覆盖远端。
+                if is_bidirectional and not baseline_proj and not force_local_authoritative:
+                    if not time_advanced and remote_proj == outgoing_proj:
+                        now_base = _utc_iso()
+                        self._upsert_mapping(
+                            entity_type=entity_type,
+                            entity_id=entity_id,
+                            database_id=database_id,
+                            remote_page_id=existing.remote_page_id,
+                            local_fingerprint=fingerprint,
+                            local_updated_at=local_updated_at,
+                            remote_last_edited_time=remote_edited or existing.remote_last_edited_time,
+                            synced_projection_json=_dump_projection(outgoing_proj),
+                            sync_status="synced",
+                            retry_count=0,
+                            last_error="",
+                            last_synced_at=now_base,
+                        )
+                        return {
+                            "state": "synced",
+                            "entity_type": entity_type.value,
+                            "entity_id": entity_id,
+                            "page_id": existing.remote_page_id,
+                            "baseline_initialized": True,
+                        }
+                    conflict_msg = (
+                        f"旧映射缺少字段基线且本地与 Notion 远端内容存在差异"
+                        f"（远端编辑时间 {remote_edited}）；已保留远端与本地双端快照并转入冲突队列，拒绝无基线覆盖。"
+                    )
+                    self._upsert_mapping(
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        database_id=database_id,
+                        remote_page_id=existing.remote_page_id,
+                        local_fingerprint=existing.local_fingerprint,
+                        local_updated_at=local_updated_at,
+                        remote_last_edited_time=existing.remote_last_edited_time,
+                        synced_projection_json=existing.synced_projection_json,
+                        sync_status="conflict",
+                        retry_count=existing.retry_count,
+                        last_error=conflict_msg,
+                        last_synced_at=existing.last_synced_at,
+                    )
+                    self._audit.record(
+                        actor=actor,
+                        action="notion.conflict_detected",
+                        target_type=entity_type.value,
+                        target_id=entity_id,
+                        details={
+                            "remote_page_id": existing.remote_page_id,
+                            "expected_remote_time": existing.remote_last_edited_time,
+                            "actual_remote_time": remote_edited,
+                            "missing_baseline_conflict": True,
+                        },
+                    )
+                    self._save_comparison(entity_type, entity_id, remote_page)
+                    return {
+                        "state": "conflict",
+                        "entity_type": entity_type.value,
+                        "entity_id": entity_id,
+                        "remote_page_id": existing.remote_page_id,
+                        "reason": conflict_msg,
+                    }
+
+                # 冲突检测：远端编辑时间前进，或（针对双向实体）远端可编辑投影相对上次同步基线已变化（即使时间戳未变）
                 remote_proj_changed = bool(
                     baseline_proj
                     and remote_proj
@@ -639,11 +718,6 @@ class NotionSyncEngine:
                         and remote_proj.get(k, "") != outgoing_proj.get(k, "")
                         for k in baseline_proj
                     )
-                )
-                time_advanced = bool(
-                    existing.remote_last_edited_time
-                    and remote_edited
-                    and _is_remote_edited_after_baseline(remote_edited, existing.remote_last_edited_time)
                 )
                 if (time_advanced or remote_proj_changed) and not force_local_authoritative:
                     conflict_msg = (
@@ -1500,10 +1574,24 @@ class NotionSyncEngine:
                 if self._screener.screen_text(before + "\n" + after).is_blocked or len(before) + len(after) > 60000:
                     return
                 changes.append({"field": field, "before": before, "after": after})
+        remote_proj_json = _dump_projection(_extract_editable_projection(et, data))
+
         def save(conn):
-            conn.execute("INSERT OR REPLACE INTO notion_comparisons VALUES(?,?,?,?)", (
-                mapping.id, page.get("last_edited_time",""), row["updated_at"], json.dumps(changes,ensure_ascii=False)))
-            conn.execute("UPDATE notion_sync_mappings SET updated_at=? WHERE id=?", (_utc_iso(),mapping.id))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO notion_comparisons (
+                    id, remote_stamp, local_stamp, changes, remote_projection_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    mapping.id,
+                    page.get("last_edited_time", ""),
+                    row["updated_at"],
+                    json.dumps(changes, ensure_ascii=False),
+                    remote_proj_json,
+                ),
+            )
+            conn.execute("UPDATE notion_sync_mappings SET updated_at=? WHERE id=?", (_utc_iso(), mapping.id))
         self._db.write_transaction(save)
 
     def resolve_conflict(
@@ -1512,32 +1600,53 @@ class NotionSyncEngine:
     ) -> dict[str, Any]:
         """Resolve only the page that was reviewed. No database-wide force flag."""
         et = NotionEntityType(entity_type)
-        mapping = self._get_mapping(et,entity_id)
-        if not mapping or mapping.sync_status != "conflict" or et not in (NotionEntityType.PROJECTS,NotionEntityType.KNOWLEDGE):
+        mapping = self._get_mapping(et, entity_id)
+        if not mapping or mapping.sync_status != "conflict" or et not in (NotionEntityType.PROJECTS, NotionEntityType.KNOWLEDGE):
             raise ValidationError("请先核对冲突页面")
         snapshot = self._db.query_one("""SELECT n.*,v.rev FROM notion_comparisons n JOIN entity_versions v
-            ON v.kind='notion' AND v.id=n.id WHERE n.id=?""",(mapping.id,))
-        if not snapshot or not snapshot["remote_stamp"] or (expected_rev and snapshot["rev"]!=expected_rev):
+            ON v.kind='notion' AND v.id=n.id WHERE n.id=?""", (mapping.id,))
+        if not snapshot or not snapshot["remote_stamp"] or (expected_rev and snapshot["rev"] != expected_rev):
             raise ValidationError("请先拉取最新对照")
+        expected_remote_proj = _parse_projection(
+            str(snapshot["remote_projection_json"] or "")
+            if "remote_projection_json" in snapshot.keys()
+            else ""
+        )
         remote = self._client.retrieve_page(mapping.remote_page_id)
-        if (remote.get("last_edited_time") != snapshot["remote_stamp"] or remote.get("id") != mapping.remote_page_id
-            or extract_property_text(remote.get("properties",{}),"InternalUUID") != entity_id):
-            raise ValidationError("远端页面已变化，请重新核对")
+        current_remote_proj = _extract_editable_projection(et, remote.get("properties") or {})
+        if (
+            remote.get("last_edited_time") != snapshot["remote_stamp"]
+            or remote.get("id") != mapping.remote_page_id
+            or extract_property_text(remote.get("properties", {}), "InternalUUID") != entity_id
+            or not expected_remote_proj
+            or current_remote_proj != expected_remote_proj
+        ):
+            raise ValidationError("远端页面在核对后已变化（含同时间戳改写），原裁决已作废，请重新核对")
         def check_local(conn):
             row = conn.execute(f"SELECT updated_at FROM {et.value} WHERE id=?", (entity_id,)).fetchone()
             if not row or row["updated_at"] != snapshot["local_stamp"]:
                 raise ValidationError("本机内容已变化，请重新核对")
-        if resolution=="keep_local":
-            records=self._load_local_entities(et,latest_backup_ref=self._get_latest_backup_reference())
-            item=next((r for r in records if r["entity_id"]==entity_id),None)
-            if not item or item.get("blocked_reason") or item["updated_at"]!=snapshot["local_stamp"]:
+        if resolution == "keep_local":
+            records = self._load_local_entities(et, latest_backup_ref=self._get_latest_backup_reference())
+            item = next((r for r in records if r["entity_id"] == entity_id), None)
+            if not item or item.get("blocked_reason") or item["updated_at"] != snapshot["local_stamp"]:
                 raise ValidationError("本机记录已经变化或禁止同步")
-            result=self._sync_single_entity(entity_type=et,entity_id=entity_id,database_id=mapping.database_id,
-                properties=item["properties"],local_updated_at=item["updated_at"],sensitive_blocked_reason=None,
-                full_sync=True,force_local_authoritative=True,actor=actor,expected_remote=snapshot["remote_stamp"])
-            if result["state"]!="synced":
+            result = self._sync_single_entity(
+                entity_type=et,
+                entity_id=entity_id,
+                database_id=mapping.database_id,
+                properties=item["properties"],
+                local_updated_at=item["updated_at"],
+                sensitive_blocked_reason=None,
+                full_sync=True,
+                force_local_authoritative=True,
+                actor=actor,
+                expected_remote=snapshot["remote_stamp"],
+                expected_remote_projection=expected_remote_proj,
+            )
+            if result["state"] != "synced":
                 raise ValidationError("单条同步未完成")
-            return {"resolution":resolution,"report":result}
+            return {"resolution": resolution, "report": result}
         if resolution!="accept_remote":
             raise ValidationError("请选择一侧内容")
         def accept(conn):

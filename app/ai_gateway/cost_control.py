@@ -44,7 +44,12 @@ def is_known_model_pricing(model: str) -> bool:
 
 
 def estimate_tokens_from_text(text: str, model: str = "") -> int:
-    """精确或保守上界 Token 估算（优先使用 tiktoken，不可用时按 CJK 1.5x 保守上界，绝不低估中文长文本）。"""
+    """精确或字节级 BPE 严格保守上界 Token 估算。
+
+    - 优先使用本地已缓存的 `tiktoken` 分词器（绝不发网络请求）并加 128 消息包装余量；
+    - 无本地分词器回退时，采用字节级 BPE 的严格数学上界 `len(text.encode('utf-8')) + 128`
+      （每个 UTF-8 字节最多对应 1 个 Token），绝不再用字符均值猜测，杜绝数字矩阵/表格/混合文本低估穿透预算。
+    """
     if not text:
         return 0
     try:
@@ -60,12 +65,8 @@ def estimate_tokens_from_text(text: str, model: str = "") -> int:
             enc = tiktoken.get_encoding("o200k_base")
         return len(enc.encode(text, disallowed_special=())) + 128
     except Exception:
-        # 离线/无 tiktoken 回退：中文/全角等非 ASCII 字符在常见 BPE 中常为 1~1.5+ Token，取 1.5 保守上界
-        non_ascii = sum(1 for ch in text if ord(ch) > 127)
-        ascii_cnt = len(text) - non_ascii
-        import math
-
-        return max(1, math.ceil(non_ascii * 1.5 + ascii_cnt * 0.35) + 128)
+        utf8_bytes = len(text.encode("utf-8"))
+        return max(1, utf8_bytes + 128)
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
@@ -361,13 +362,6 @@ class CostController:
         expected_output_tokens: int = 1024,
     ) -> float:
         """执行调用前预算与 Token 强校验，返回本次预估费用（USD）。"""
-        planned_tokens = estimated_input_tokens + expected_output_tokens
-        if planned_tokens > self._budget.per_task_max_tokens:
-            raise BudgetExceededError(
-                f"单任务预估 Token ({planned_tokens}) 超过上限 ({self._budget.per_task_max_tokens})，任务已暂停",
-                provider=provider,
-            )
-
         planned_cost = round(
             estimate_cost_usd(model, estimated_input_tokens, expected_output_tokens)
             * _BUDGET_SAFETY_MULTIPLIER,
@@ -412,6 +406,13 @@ class CostController:
                     f"超过月上限 (${self._budget.monthly_spending_limit_usd:.2f})，任务已自动暂停",
                     provider=provider,
                 )
+
+        planned_tokens = estimated_input_tokens + expected_output_tokens
+        if planned_tokens > self._budget.per_task_max_tokens:
+            raise BudgetExceededError(
+                f"单任务预估 Token ({planned_tokens}) 超过上限 ({self._budget.per_task_max_tokens})，任务已暂停",
+                provider=provider,
+            )
 
         return planned_cost
 

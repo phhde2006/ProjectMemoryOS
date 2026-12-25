@@ -372,25 +372,50 @@ class AssetManager:
                 ),
             )
 
-            conn.execute(
-                """
-                INSERT INTO asset_versions (
-                    id, asset_id, version_number, content_hash,
-                    storage_uri, file_size, created_at, change_description
+            ver_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(asset_versions)").fetchall()
+            }
+            if "created_by" in ver_cols:
+                conn.execute(
+                    """
+                    INSERT INTO asset_versions (
+                        id, asset_id, version_number, content_hash,
+                        storage_uri, file_size, created_at, change_description, created_by
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        version_id,
+                        asset_id,
+                        1,
+                        content_hash,
+                        version_storage_uri,
+                        file_size,
+                        now,
+                        change_description.strip(),
+                        actor.strip() or "system",
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    version_id,
-                    asset_id,
-                    1,
-                    content_hash,
-                    version_storage_uri,
-                    file_size,
-                    now,
-                    change_description.strip(),
-                ),
-            )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO asset_versions (
+                        id, asset_id, version_number, content_hash,
+                        storage_uri, file_size, created_at, change_description
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        version_id,
+                        asset_id,
+                        1,
+                        content_hash,
+                        version_storage_uri,
+                        file_size,
+                        now,
+                        change_description.strip(),
+                    ),
+                )
 
             for tag, category in normalized_tags:
                 conn.execute(
@@ -622,25 +647,50 @@ class AssetManager:
                 )
 
             next_version = int(latest_row["version_number"]) + 1
-            conn.execute(
-                """
-                INSERT INTO asset_versions (
-                    id, asset_id, version_number, content_hash,
-                    storage_uri, file_size, created_at, change_description
+            ver_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(asset_versions)").fetchall()
+            }
+            if "created_by" in ver_cols:
+                conn.execute(
+                    """
+                    INSERT INTO asset_versions (
+                        id, asset_id, version_number, content_hash,
+                        storage_uri, file_size, created_at, change_description, created_by
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        version_id,
+                        asset_id,
+                        next_version,
+                        content_hash,
+                        version_storage_uri,
+                        file_size,
+                        now,
+                        change_description.strip(),
+                        actor.strip() or "system",
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    version_id,
-                    asset_id,
-                    next_version,
-                    content_hash,
-                    version_storage_uri,
-                    file_size,
-                    now,
-                    change_description.strip(),
-                ),
-            )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO asset_versions (
+                        id, asset_id, version_number, content_hash,
+                        storage_uri, file_size, created_at, change_description
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        version_id,
+                        asset_id,
+                        next_version,
+                        content_hash,
+                        version_storage_uri,
+                        file_size,
+                        now,
+                        change_description.strip(),
+                    ),
+                )
 
             old_status = ValidationStatus(asset_row["validation_status"])
             validation_reset = False
@@ -848,6 +898,151 @@ class AssetManager:
 
         return self._db.write_transaction(_update)
 
+    def update_metadata_and_tags(
+        self,
+        asset_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        project_id: str | None = None,
+        asset_type: AssetType | None = None,
+        validation_status: ValidationStatus | None = None,
+        reusability_score: float | None = None,
+        security_classification: SecurityClassification | None = None,
+        usage_instructions: str | None = None,
+        add_tags: list[tuple[str, str] | dict[str, Any] | str] | None = None,
+        remove_tags: list[tuple[str, str] | dict[str, Any] | str] | None = None,
+        remove_tag_ids: list[str] | None = None,
+        replace_tags: list[tuple[str, str] | dict[str, Any] | str] | None = None,
+        reject_ambiguous_bare: bool = True,
+        actor: str = "system",
+    ) -> tuple[Asset, int]:
+        """在单一 SQLite 事务内原子更新资产元数据与分类标签；任一标签歧义或校验失败则整体回滚（零半写入）。"""
+        if reusability_score is not None and not (0.0 <= reusability_score <= 100.0):
+            raise ValidationError("reusability_score 必须在 0.0 到 100.0 之间")
+
+        norm_replace = self._normalize_tags(replace_tags) if replace_tags is not None else None
+        norm_add = self._normalize_tags(add_tags) if add_tags else []
+        clean_remove_ids = [str(tid).strip() for tid in (remove_tag_ids or []) if str(tid).strip()]
+        raw_remove_items = list(remove_tags or [])
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _atomic_update(conn: sqlite3.Connection) -> tuple[Asset, int]:
+            existing = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            if existing is None:
+                raise EntityNotFoundError(f"资产不存在: {asset_id}")
+
+            if project_id is not None:
+                proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+                if proj is None:
+                    raise EntityNotFoundError(f"目标项目不存在: {project_id}")
+
+            new_name = existing["name"] if name is None else name.strip()
+            if not new_name:
+                raise ValidationError("资产名称不能为空")
+
+            # 先解析并执行标签校验/删除（若裸词跨维歧义则立刻抛 ValidationError，绝不先落盘元数据）
+            removed_rows = 0
+            removed_desc: list[str] = []
+            if norm_replace is not None:
+                cur_del = conn.execute("DELETE FROM asset_tags WHERE asset_id = ?", (asset_id,))
+                removed_rows = int(cur_del.rowcount or 0)
+                for tag, category in norm_replace:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO asset_tags (id, asset_id, tag, category)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (str(uuid.uuid4()), asset_id, tag, category),
+                    )
+            else:
+                if clean_remove_ids or raw_remove_items:
+                    removed_rows, removed_desc = self._apply_remove_tags_in_conn(
+                        conn,
+                        asset_id,
+                        raw_items=raw_remove_items,
+                        clean_ids=clean_remove_ids,
+                        reject_ambiguous_bare=reject_ambiguous_bare,
+                    )
+                if norm_add:
+                    for tag, category in norm_add:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO asset_tags (id, asset_id, tag, category)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (str(uuid.uuid4()), asset_id, tag, category),
+                        )
+
+            conn.execute(
+                """
+                UPDATE assets
+                SET name = ?,
+                    description = ?,
+                    project_id = ?,
+                    asset_type = ?,
+                    validation_status = ?,
+                    reusability_score = ?,
+                    security_classification = ?,
+                    usage_instructions = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    existing["description"] if description is None else description.strip(),
+                    existing["project_id"] if project_id is None else project_id,
+                    existing["asset_type"] if asset_type is None else asset_type.value,
+                    (
+                        existing["validation_status"]
+                        if validation_status is None
+                        else validation_status.value
+                    ),
+                    (
+                        existing["reusability_score"]
+                        if reusability_score is None
+                        else float(reusability_score)
+                    ),
+                    (
+                        existing["security_classification"]
+                        if security_classification is None
+                        else security_classification.value
+                    ),
+                    (
+                        existing["usage_instructions"]
+                        if usage_instructions is None
+                        else usage_instructions.strip()
+                    ),
+                    now,
+                    asset_id,
+                ),
+            )
+            sync_asset_fts_in_tx(conn, asset_id)
+            self._audit.record_in_tx(
+                conn,
+                actor=actor,
+                action="asset.metadata_update",
+                target_type="asset",
+                target_id=asset_id,
+                details={
+                    "name": new_name,
+                    "validation_status": (
+                        validation_status.value
+                        if validation_status is not None
+                        else existing["validation_status"]
+                    ),
+                    "removed_tags": removed_desc,
+                    "removed_rows": removed_rows,
+                    "added_tags": [f"{c}:{t}" for t, c in norm_add],
+                    "replaced_tags": norm_replace is not None,
+                },
+            )
+            updated = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_asset(updated, self._load_tags_in_conn(conn, asset_id)), removed_rows
+
+        return self._db.write_transaction(_atomic_update)
+
     def rate_asset(
         self,
         asset_id: str,
@@ -1047,117 +1242,13 @@ class AssetManager:
                 raise EntityNotFoundError(f"资产不存在: {asset_id}")
 
             removed_desc: list[str] = []
-            removed_rows = 0
-
-            def _delete_by_cat(t_val: str, c_val: str) -> int:
-                aliases = expand_tag_category_aliases(c_val)
-                ph = ",".join("?" for _ in aliases)
-                cur = conn.execute(
-                    f"DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) IN ({ph})",
-                    (asset_id, t_val, *aliases),
-                )
-                return int(cur.rowcount or 0)
-
-            for tid in clean_ids:
-                cur = conn.execute(
-                    "DELETE FROM asset_tags WHERE asset_id = ? AND id = ?",
-                    (asset_id, tid),
-                )
-                if cur.rowcount:
-                    removed_rows += int(cur.rowcount)
-                    removed_desc.append(f"id:{tid}")
-
-            for item in raw_items:
-                if isinstance(item, tuple) and len(item) == 2:
-                    t_val = str(item[0] or "").strip()
-                    c_val = normalize_tag_category(str(item[1] or ""))
-                    if not t_val:
-                        continue
-                    rc = _delete_by_cat(t_val, c_val)
-                    if rc:
-                        removed_rows += rc
-                        removed_desc.append(f"{c_val}:{t_val}")
-                elif isinstance(item, dict):
-                    item_id = str(item.get("id") or "").strip()
-                    if item_id:
-                        cur = conn.execute(
-                            "DELETE FROM asset_tags WHERE asset_id = ? AND id = ?",
-                            (asset_id, item_id),
-                        )
-                        if cur.rowcount:
-                            removed_rows += int(cur.rowcount)
-                            removed_desc.append(f"id:{item_id}")
-                        continue
-                    t_val = str(item.get("tag") or "").strip()
-                    raw_cat = item.get("category")
-                    if not t_val:
-                        continue
-                    if raw_cat:
-                        c_val = normalize_tag_category(str(raw_cat))
-                        rc = _delete_by_cat(t_val, c_val)
-                        if rc:
-                            removed_rows += rc
-                            removed_desc.append(f"{c_val}:{t_val}")
-                    else:
-                        if reject_ambiguous_bare:
-                            matches = conn.execute(
-                                "SELECT id, tag, category FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
-                                (asset_id, t_val),
-                            ).fetchall()
-                            distinct_cats = {normalize_tag_category(m["category"]) for m in matches}
-                            if len(distinct_cats) > 1:
-                                options = [
-                                    f"{format_categorized_tag(m['tag'], m['category'])} (tag_id={m['id']})"
-                                    for m in matches
-                                ]
-                                raise ValidationError(
-                                    f"裸词标签 '{t_val}' 同时存在于多个维度，拒绝跨维误删；请改传带分类前缀或 tag_id，可选项: {', '.join(options)}"
-                                )
-                        cur = conn.execute(
-                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
-                            (asset_id, t_val),
-                        )
-                        if cur.rowcount:
-                            removed_rows += int(cur.rowcount)
-                            removed_desc.append(t_val)
-                else:
-                    text = str(item).strip()
-                    if not text:
-                        continue
-                    parsed = parse_tag_spec(text)
-                    has_explicit_cat = (
-                        parsed is not None
-                        and (":" in text or "：" in text)
-                        and parsed[0].lower() != text.lower()
-                    )
-                    if has_explicit_cat and parsed is not None:
-                        t_val, c_val = parsed
-                        rc = _delete_by_cat(t_val, c_val)
-                        if rc:
-                            removed_rows += rc
-                            removed_desc.append(f"{c_val}:{t_val}")
-                    else:
-                        if reject_ambiguous_bare:
-                            matches = conn.execute(
-                                "SELECT id, tag, category FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
-                                (asset_id, text),
-                            ).fetchall()
-                            distinct_cats = {normalize_tag_category(m["category"]) for m in matches}
-                            if len(distinct_cats) > 1:
-                                options = [
-                                    f"{format_categorized_tag(m['tag'], m['category'])} (tag_id={m['id']})"
-                                    for m in matches
-                                ]
-                                raise ValidationError(
-                                    f"裸词标签 '{text}' 同时存在于多个维度，拒绝跨维误删；请改传带分类前缀或 tag_id，可选项: {', '.join(options)}"
-                                )
-                        cur = conn.execute(
-                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
-                            (asset_id, text),
-                        )
-                        if cur.rowcount:
-                            removed_rows += int(cur.rowcount)
-                            removed_desc.append(text)
+            removed_rows, removed_desc = self._apply_remove_tags_in_conn(
+                conn,
+                asset_id,
+                raw_items=raw_items,
+                clean_ids=clean_ids,
+                reject_ambiguous_bare=reject_ambiguous_bare,
+            )
 
             if removed_desc:
                 sync_asset_fts_in_tx(conn, asset_id)
@@ -1172,6 +1263,135 @@ class AssetManager:
             return self._load_tags_in_conn(conn, asset_id), removed_rows
 
         return self._db.write_transaction(_delete_tags)
+
+    def _apply_remove_tags_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        asset_id: str,
+        *,
+        raw_items: list[tuple[str, str] | dict[str, Any] | str],
+        clean_ids: list[str],
+        reject_ambiguous_bare: bool,
+    ) -> tuple[int, list[str]]:
+        """在当前写事务中先做全量歧义预检，再精确删除标签行（防止多条删标中途报错造成半删除）。"""
+        # 阶段 1：预检所有裸词项，任一跨维歧义立即抛 ValidationError（零写库）
+        if reject_ambiguous_bare:
+            for item in raw_items:
+                bare_text = ""
+                if isinstance(item, dict) and not str(item.get("id") or "").strip() and not item.get("category"):
+                    bare_text = str(item.get("tag") or "").strip()
+                elif isinstance(item, str):
+                    text = item.strip()
+                    if text:
+                        parsed = parse_tag_spec(text)
+                        has_explicit_cat = (
+                            parsed is not None
+                            and (":" in text or "：" in text)
+                            and parsed[0].lower() != text.lower()
+                        )
+                        if not has_explicit_cat:
+                            bare_text = text
+                if bare_text:
+                    matches = conn.execute(
+                        "SELECT id, tag, category FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                        (asset_id, bare_text),
+                    ).fetchall()
+                    distinct_cats = {normalize_tag_category(m["category"]) for m in matches}
+                    if len(distinct_cats) > 1:
+                        options = [
+                            f"{format_categorized_tag(m['tag'], m['category'])} (tag_id={m['id']})"
+                            for m in matches
+                        ]
+                        raise ValidationError(
+                            f"裸词标签 '{bare_text}' 同时存在于多个维度，拒绝跨维误删；请改传带分类前缀或 remove_tag_ids，可选项: {', '.join(options)}"
+                        )
+
+        # 阶段 2：执行删除
+        removed_desc: list[str] = []
+        removed_rows = 0
+
+        def _delete_by_cat(t_val: str, c_val: str) -> int:
+            aliases = expand_tag_category_aliases(c_val)
+            ph = ",".join("?" for _ in aliases)
+            cur = conn.execute(
+                f"DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) IN ({ph})",
+                (asset_id, t_val, *aliases),
+            )
+            return int(cur.rowcount or 0)
+
+        for tid in clean_ids:
+            cur = conn.execute(
+                "DELETE FROM asset_tags WHERE asset_id = ? AND id = ?",
+                (asset_id, tid),
+            )
+            if cur.rowcount:
+                removed_rows += int(cur.rowcount)
+                removed_desc.append(f"id:{tid}")
+
+        for item in raw_items:
+            if isinstance(item, tuple) and len(item) == 2:
+                t_val = str(item[0] or "").strip()
+                c_val = normalize_tag_category(str(item[1] or ""))
+                if not t_val:
+                    continue
+                rc = _delete_by_cat(t_val, c_val)
+                if rc:
+                    removed_rows += rc
+                    removed_desc.append(f"{c_val}:{t_val}")
+            elif isinstance(item, dict):
+                item_id = str(item.get("id") or "").strip()
+                if item_id:
+                    cur = conn.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ? AND id = ?",
+                        (asset_id, item_id),
+                    )
+                    if cur.rowcount:
+                        removed_rows += int(cur.rowcount)
+                        removed_desc.append(f"id:{item_id}")
+                    continue
+                t_val = str(item.get("tag") or "").strip()
+                raw_cat = item.get("category")
+                if not t_val:
+                    continue
+                if raw_cat:
+                    c_val = normalize_tag_category(str(raw_cat))
+                    rc = _delete_by_cat(t_val, c_val)
+                    if rc:
+                        removed_rows += rc
+                        removed_desc.append(f"{c_val}:{t_val}")
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                        (asset_id, t_val),
+                    )
+                    if cur.rowcount:
+                        removed_rows += int(cur.rowcount)
+                        removed_desc.append(t_val)
+            else:
+                text = str(item).strip()
+                if not text:
+                    continue
+                parsed = parse_tag_spec(text)
+                has_explicit_cat = (
+                    parsed is not None
+                    and (":" in text or "：" in text)
+                    and parsed[0].lower() != text.lower()
+                )
+                if has_explicit_cat and parsed is not None:
+                    t_val, c_val = parsed
+                    rc = _delete_by_cat(t_val, c_val)
+                    if rc:
+                        removed_rows += rc
+                        removed_desc.append(f"{c_val}:{t_val}")
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                        (asset_id, text),
+                    )
+                    if cur.rowcount:
+                        removed_rows += int(cur.rowcount)
+                        removed_desc.append(text)
+        return removed_rows, removed_desc
 
     def set_tags(
         self,

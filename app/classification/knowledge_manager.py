@@ -594,6 +594,31 @@ class KnowledgeManager:
             operation="rollback",
         )
 
+    def get_revision(self, knowledge_id: str, revision_number: int) -> KnowledgeRevisionRecord | None:
+        """按精确修订号直接查库读取历史快照（不受 list_revisions 默认 50 条窗口限制）。"""
+        with self._db.read_connection() as conn:
+            if not self._table_exists(conn, "knowledge_revisions"):
+                return None
+            r = conn.execute(
+                """
+                SELECT * FROM knowledge_revisions
+                WHERE knowledge_id = ? AND revision_number = ?
+                """,
+                (knowledge_id, int(revision_number)),
+            ).fetchone()
+        if r is None:
+            return None
+        return KnowledgeRevisionRecord(
+            id=r["id"],
+            knowledge_id=r["knowledge_id"],
+            revision_number=int(r["revision_number"]),
+            operation=r["operation"],
+            snapshot=json.loads(r["snapshot_json"] or "{}"),
+            change_reason=r["change_reason"],
+            actor=r["actor"],
+            created_at=r["created_at"],
+        )
+
     def list_revisions(self, knowledge_id: str, *, limit: int = 50) -> list[KnowledgeRevisionRecord]:
         with self._db.read_connection() as conn:
             if not self._table_exists(conn, "knowledge_revisions"):

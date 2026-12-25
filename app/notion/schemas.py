@@ -166,6 +166,13 @@ def _redact_local_path_for_cloud(raw: str, *, fallback_prefix: str = "local") ->
     return redact_local_path(raw, fallback_prefix=fallback_prefix)
 
 
+def _redact_cloud_text(raw: str, *, fallback_prefix: str = "local") -> str:
+    """脱敏云端自由文本中嵌入的本机目录路径、file:// URI 与上级相对路径。"""
+    from app.security.egress import redact_embedded_local_paths
+
+    return redact_embedded_local_paths(str(raw or ""), fallback_prefix=fallback_prefix)
+
+
 def serialize_asset_properties(
     asset: dict[str, Any],
     *,
@@ -189,9 +196,9 @@ def serialize_asset_properties(
         "BackupReference": _rt(backup_reference),
         "AttachmentPolicy": _select(attachment_policy),
         "Tags": _multi_select(tags),
-        "RelatedAssets": _rt(related_summary),
-        "Summary": _rt(asset.get("description", "")),
-        "UsageInstructions": _rt(asset.get("usage_instructions", "")),
+        "RelatedAssets": _rt(_redact_cloud_text(related_summary)),
+        "Summary": _rt(_redact_cloud_text(asset.get("description", ""))),
+        "UsageInstructions": _rt(_redact_cloud_text(asset.get("usage_instructions", ""))),
         "UpdatedAt": _rt(asset.get("updated_at", "")),
     }
 
@@ -205,7 +212,7 @@ def serialize_version_properties(version: dict[str, Any], *, asset_name: str) ->
         "ContentHash": _rt(version.get("content_hash", "")),
         "FileSize": {"number": int(version.get("file_size", 0))},
         "StorageURI": _rt(_redact_local_path_for_cloud(version.get("storage_uri", ""))),
-        "ChangeDescription": _rt(version.get("change_description", "")),
+        "ChangeDescription": _rt(_redact_cloud_text(version.get("change_description", ""))),
         "CreatedAt": _rt(version.get("created_at", "")),
     }
 
@@ -217,10 +224,10 @@ def serialize_knowledge_properties(record: dict[str, Any]) -> dict[str, Any]:
         "SourceProjectUUID": _rt(record.get("source_project_id") or ""),
         "ValidationStatus": _select(record.get("validation_status", "unverified")),
         "Confidence": {"number": float(record.get("confidence", 0.0))},
-        "ApplicableConditions": _rt(record.get("applicable_conditions", "")),
-        "Limitations": _rt(record.get("limitations", "")),
+        "ApplicableConditions": _rt(_redact_cloud_text(record.get("applicable_conditions", ""))),
+        "Limitations": _rt(_redact_cloud_text(record.get("limitations", ""))),
         "SourceAssets": _rt(", ".join(record.get("source_asset_ids") or [])),
-        "Content": _rt(record.get("content", "")),
+        "Content": _rt(_redact_cloud_text(record.get("content", ""))),
         "UpdatedAt": _rt(record.get("updated_at", "")),
     }
 
@@ -232,11 +239,11 @@ def serialize_validation_properties(rec: dict[str, Any]) -> dict[str, Any]:
         "AssetVersionUUID": _rt(rec["asset_version_id"]),
         "ValidationType": _select(rec["validation_type"]),
         "Result": _select(rec["result"]),
-        "Environment": _rt(rec.get("environment", "")),
+        "Environment": _rt(_redact_cloud_text(rec.get("environment", ""))),
         "EvidenceURI": _rt(
             _redact_local_path_for_cloud(rec.get("evidence_uri", ""), fallback_prefix="evidence")
         ),
-        "Details": _rt(rec.get("details", "")),
+        "Details": _rt(_redact_cloud_text(rec.get("details", ""), fallback_prefix="evidence")),
         "CreatedAt": _rt(rec.get("created_at", "")),
     }
 
