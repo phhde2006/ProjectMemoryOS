@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 
 from app.core.exceptions import PermissionDeniedError, SecurityPolicyError
-from app.mcp.permissions import TOOL_REQUIRED_PERMISSION
+from app.mcp.permissions import CORE_TOOL_REQUIRED_PERMISSION, TOOL_REQUIRED_PERMISSION
 
 
 def observe(tools, runtime):
@@ -64,5 +64,7 @@ def observe(tools, runtime):
 
         return call
 
-    for name, level in TOOL_REQUIRED_PERMISSION.items():
-        setattr(tools, name, instrument(name, getattr(tools, name), level))
+    all_observed = {**TOOL_REQUIRED_PERMISSION, **CORE_TOOL_REQUIRED_PERMISSION}
+    for name, level in all_observed.items():
+        if hasattr(tools, name):
+            setattr(tools, name, instrument(name, getattr(tools, name), level))

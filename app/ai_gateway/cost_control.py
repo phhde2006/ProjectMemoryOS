@@ -43,11 +43,29 @@ def is_known_model_pricing(model: str) -> bool:
     return model.strip().lower() in _MODEL_PRICING_USD_PER_1M
 
 
-def estimate_tokens_from_text(text: str) -> int:
-    """轻量字符估算（保守偏高，按中文/多字节友好估算，避免超预算）。"""
+def estimate_tokens_from_text(text: str, model: str = "") -> int:
+    """精确或保守上界 Token 估算（优先使用 tiktoken，不可用时按 CJK 1.5x 保守上界，绝不低估中文长文本）。"""
     if not text:
         return 0
-    return max(1, int(len(text) / 2) + 128)
+    try:
+        import tiktoken  # type: ignore[import-untyped]
+
+        enc = None
+        if model:
+            try:
+                enc = tiktoken.encoding_for_model(model.strip())
+            except Exception:
+                enc = None
+        if enc is None:
+            enc = tiktoken.get_encoding("o200k_base")
+        return len(enc.encode(text, disallowed_special=())) + 128
+    except Exception:
+        # 离线/无 tiktoken 回退：中文/全角等非 ASCII 字符在常见 BPE 中常为 1~1.5+ Token，取 1.5 保守上界
+        non_ascii = sum(1 for ch in text if ord(ch) > 127)
+        ascii_cnt = len(text) - non_ascii
+        import math
+
+        return max(1, math.ceil(non_ascii * 1.5 + ascii_cnt * 0.35) + 128)
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:

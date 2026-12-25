@@ -410,6 +410,8 @@ class ProofIn(Data):
 
 class Proof(ProofIn):
     id: Id
+    actor: str = "system"
+    promotion_eligible: bool = True
     created_at: Time
 
 

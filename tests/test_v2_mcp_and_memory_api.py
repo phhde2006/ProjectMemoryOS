@@ -30,12 +30,13 @@ def test_cross_ai_gpt_and_gemini_share_same_memory_via_mcp(
         gpt = PMOSMCPTools(rt_gpt, permission_level="metadata_update", client_name="openai_gpt")
         gemini = PMOSMCPTools(rt_gemini, permission_level="metadata_update", client_name="google_gemini")
 
-        # 1. GPT Agent 写入一条个人长期记忆（source_backed）
+        # 1. GPT Agent 写入一条绑定真实项目来源的个人长期记忆（source_backed）
+        src_proj = rt_gpt.projects.create_project(name="认知操作系统研究", description="来源项目")
         created_mem = gpt.memory_create(
             title="长期研究方向：个人认知操作系统",
             content="正在将 Project Memory OS 升级为跨模型共享的个人长期记忆与知识网络。",
             category="goals",
-            source_id="session-gpt-001",
+            source_id=src_proj.id,
             confidence=0.88,
             verification_status="source_backed",
             tags=["pmos", "cognitive-os"],

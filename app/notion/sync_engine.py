@@ -55,6 +55,7 @@ class SyncMappingRecord(BaseModel):
     local_fingerprint: str = ""
     local_updated_at: str = ""
     remote_last_edited_time: str = ""
+    synced_projection_json: str = ""
     sync_status: str
     retry_count: int = 0
     last_error: str = ""
@@ -135,6 +136,42 @@ def _merge_notion_text_field(
     if remote_val == local_value:
         return local_value, False, False
     return remote_val, True, False
+
+
+def _extract_editable_projection(
+    entity_type: NotionEntityType,
+    props: dict[str, Any],
+) -> dict[str, str]:
+    """抽取双向同步实体的可编辑字段投影，用于保存双方确认的同步基线与三方比对。"""
+    if entity_type == NotionEntityType.PROJECTS:
+        return {
+            "Description": extract_property_text(props, "Description"),
+            "Status": extract_property_text(props, "Status"),
+        }
+    if entity_type == NotionEntityType.KNOWLEDGE:
+        return {
+            "Content": extract_property_text(props, "Content"),
+            "ApplicableConditions": extract_property_text(props, "ApplicableConditions"),
+            "Limitations": extract_property_text(props, "Limitations"),
+        }
+    return {}
+
+
+def _dump_projection(proj: dict[str, str]) -> str:
+    if not proj:
+        return ""
+    return json.dumps(proj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _parse_projection(raw: str) -> dict[str, str]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        loaded = json.loads(text)
+    except Exception:
+        return {}
+    return {str(k): str(v) for k, v in loaded.items()} if isinstance(loaded, dict) else {}
 
 
 def _remote_content_differs_from_local_preview(
@@ -523,7 +560,16 @@ class NotionSyncEngine:
         actor: str,
         expected_remote: str | None = None,
     ) -> dict[str, Any]:
-        # 1. 敏感内容强过滤（绝不允许上传）
+        # 1. 敏感内容强过滤（含最终序列化属性全字段出站终检，绝不允许上传）
+        if sensitive_blocked_reason is None:
+            from app.security.egress import EgressDestination, payload_passes_egress
+
+            final_egress = payload_passes_egress(
+                self._screener, properties, destination=EgressDestination.CLOUD_NOTION
+            )
+            if not final_egress.allowed:
+                sensitive_blocked_reason = final_egress.reason
+
         if sensitive_blocked_reason:
             self._upsert_mapping(
                 entity_type=entity_type,
@@ -581,16 +627,29 @@ class NotionSyncEngine:
                         "remote_page_id": existing.remote_page_id,
                         "reason": existing.last_error or "存在未解决的远端冲突，已拒绝覆盖",
                     }
-                # 冲突检测：仅当远端编辑时间真正晚于上次同步基准且未显式强制覆盖时，标 conflict 并保护本地权威数据
-                if (
+                # 冲突检测：远端编辑时间前进，或（针对双向实体）远端可编辑投影相对上次同步基线已变化（即使时间戳未变）
+                remote_proj = _extract_editable_projection(entity_type, remote_page.get("properties") or {})
+                baseline_proj = _parse_projection(existing.synced_projection_json)
+                outgoing_proj = _extract_editable_projection(entity_type, properties)
+                remote_proj_changed = bool(
+                    baseline_proj
+                    and remote_proj
+                    and any(
+                        remote_proj.get(k, "") != baseline_proj.get(k, "")
+                        and remote_proj.get(k, "") != outgoing_proj.get(k, "")
+                        for k in baseline_proj
+                    )
+                )
+                time_advanced = bool(
                     existing.remote_last_edited_time
                     and remote_edited
                     and _is_remote_edited_after_baseline(remote_edited, existing.remote_last_edited_time)
-                    and not force_local_authoritative
-                ):
+                )
+                if (time_advanced or remote_proj_changed) and not force_local_authoritative:
                     conflict_msg = (
                         f"检测到 Notion 远端页面于 {remote_edited} 被独立编辑"
-                        f"（上次本地同步基准：{existing.remote_last_edited_time}）；"
+                        f"（上次本地同步基准：{existing.remote_last_edited_time}，"
+                        f"{'时间戳前进' if time_advanced else '同时间戳字段投影变化'}）；"
                         "已保留本地 SQLite 权威数据，拒绝静默覆盖。"
                     )
                     self._upsert_mapping(
@@ -601,6 +660,7 @@ class NotionSyncEngine:
                         local_fingerprint=existing.local_fingerprint,
                         local_updated_at=local_updated_at,
                         remote_last_edited_time=existing.remote_last_edited_time,
+                        synced_projection_json=existing.synced_projection_json,
                         sync_status="conflict",
                         retry_count=existing.retry_count,
                         last_error=conflict_msg,
@@ -615,6 +675,7 @@ class NotionSyncEngine:
                             "remote_page_id": existing.remote_page_id,
                             "expected_remote_time": existing.remote_last_edited_time,
                             "actual_remote_time": remote_edited,
+                            "same_timestamp_projection_conflict": remote_proj_changed and not time_advanced,
                         },
                     )
                     self._save_comparison(entity_type, entity_id, remote_page)
@@ -641,6 +702,7 @@ class NotionSyncEngine:
                 new_remote_time = str(created_page.get("last_edited_time") or _utc_iso())
 
             now = _utc_iso()
+            confirmed_proj_json = _dump_projection(_extract_editable_projection(entity_type, properties))
             self._upsert_mapping(
                 entity_type=entity_type,
                 entity_id=entity_id,
@@ -649,6 +711,7 @@ class NotionSyncEngine:
                 local_fingerprint=fingerprint,
                 local_updated_at=local_updated_at,
                 remote_last_edited_time=new_remote_time,
+                synced_projection_json=confirmed_proj_json,
                 sync_status="synced",
                 retry_count=0,
                 last_error="",
@@ -714,7 +777,18 @@ class NotionSyncEngine:
                     d["tech_stack"] = json.loads(d.get("tech_stack") or "[]")
                     blocked_reason = _check_cloud_egress_text(
                         self._screener,
-                        f"{d['name']}\n{d.get('description', '')}\n{d.get('progress_summary', '')}",
+                        "\n".join(
+                            str(d.get(k, "") or "")
+                            for k in (
+                                "name",
+                                "description",
+                                "progress_summary",
+                                "goals",
+                                "plan_summary",
+                                "technical_notes",
+                                "retrospective",
+                            )
+                        ),
                     )
                     results.append(
                         {
@@ -805,7 +879,10 @@ class NotionSyncEngine:
                             SecurityClassification.SENSITIVE_EXCLUDED,
                             SecurityClassification.RESTRICTED,
                         )
-                        else None
+                        else _check_cloud_egress_text(
+                            self._screener,
+                            f"{d.get('asset_name', '')}\n{d.get('change_description', '')}\n{d.get('storage_uri', '')}",
+                        )
                     )
                     results.append(
                         {
@@ -825,7 +902,16 @@ class NotionSyncEngine:
                     d["source_asset_ids"] = [kr["asset_id"] for kr in ka_rows]
                     blocked = _check_cloud_egress_text(
                         self._screener,
-                        f"{d['title']}\n{d['content']}\n{d.get('applicable_conditions', '')}\n{d.get('limitations', '')}",
+                        "\n".join(
+                            [
+                                str(d.get("title", "") or ""),
+                                str(d.get("content", "") or ""),
+                                str(d.get("applicable_conditions", "") or ""),
+                                str(d.get("limitations", "") or ""),
+                                str(d.get("source_citations", "") or ""),
+                                str(d.get("core_concepts", "") or ""),
+                            ]
+                        ),
                     )
                     results.append(
                         {
@@ -918,6 +1004,11 @@ class NotionSyncEngine:
             local_fingerprint=row["local_fingerprint"],
             local_updated_at=row["local_updated_at"],
             remote_last_edited_time=row["remote_last_edited_time"],
+            synced_projection_json=(
+                str(row["synced_projection_json"] or "")
+                if "synced_projection_json" in row.keys()
+                else ""
+            ),
             sync_status=row["sync_status"],
             retry_count=int(row["retry_count"]),
             last_error=row["last_error"],
@@ -939,9 +1030,12 @@ class NotionSyncEngine:
         retry_count: int,
         last_error: str,
         last_synced_at: str | None,
+        synced_projection_json: str | None = None,
     ) -> None:
         now = _utc_iso()
         mapping_id = str(uuid.uuid4())
+        proj_val = synced_projection_json if synced_projection_json is not None else ""
+        keep_old_proj = synced_projection_json is None
 
         def _write(conn: sqlite3.Connection) -> None:
             conn.execute(
@@ -949,16 +1043,18 @@ class NotionSyncEngine:
                 INSERT INTO notion_sync_mappings (
                     id, entity_type, entity_id, database_id, remote_page_id,
                     local_fingerprint, local_updated_at, remote_last_edited_time,
+                    synced_projection_json,
                     sync_status, retry_count, last_error, last_synced_at,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
                     database_id = excluded.database_id,
                     remote_page_id = CASE WHEN excluded.remote_page_id <> '' THEN excluded.remote_page_id ELSE notion_sync_mappings.remote_page_id END,
                     local_fingerprint = excluded.local_fingerprint,
                     local_updated_at = excluded.local_updated_at,
                     remote_last_edited_time = excluded.remote_last_edited_time,
+                    synced_projection_json = CASE WHEN ? THEN notion_sync_mappings.synced_projection_json ELSE excluded.synced_projection_json END,
                     sync_status = excluded.sync_status,
                     retry_count = excluded.retry_count,
                     last_error = excluded.last_error,
@@ -974,12 +1070,14 @@ class NotionSyncEngine:
                     local_fingerprint,
                     local_updated_at,
                     remote_last_edited_time,
+                    proj_val,
                     sync_status,
                     retry_count,
                     last_error[:500],
                     last_synced_at,
                     now,
                     now,
+                    1 if keep_old_proj else 0,
                 ),
             )
 
@@ -1112,9 +1210,22 @@ class NotionSyncEngine:
                     not mapping.remote_last_edited_time
                     or _is_remote_edited_after_baseline(remote_edited, mapping.remote_last_edited_time)
                 )
+                remote_proj = _extract_editable_projection(et, props)
+                baseline_proj = _parse_projection(mapping.synced_projection_json)
+                if baseline_proj:
+                    remote_proj_changed = any(
+                        remote_proj.get(k, "") != baseline_proj.get(k, "") for k in baseline_proj
+                    )
+                else:
+                    remote_proj_changed = _remote_content_differs_from_local_preview(et, props, local_row)
+
                 if not accepted_page and not remote_time_advanced:
-                    if not local_modified and _remote_content_differs_from_local_preview(et, props, local_row):
-                        msg = f"{et.value} {internal_uuid} 在相同远端时间戳下检测到正文变化，已转入分歧队列待核对"
+                    if remote_proj_changed:
+                        msg = (
+                            f"{et.value} {internal_uuid} 在相同远端时间戳下检测到双端并发改写，已保留双方差异转入冲突队列"
+                            if local_modified
+                            else f"{et.value} {internal_uuid} 在相同远端时间戳下检测到正文变化，已转入分歧队列待核对"
+                        )
                         self._upsert_mapping(
                             entity_type=et,
                             entity_id=internal_uuid,
@@ -1123,6 +1234,7 @@ class NotionSyncEngine:
                             local_fingerprint=mapping.local_fingerprint,
                             local_updated_at=local_updated,
                             remote_last_edited_time=mapping.remote_last_edited_time,
+                            synced_projection_json=mapping.synced_projection_json,
                             sync_status="conflict",
                             retry_count=mapping.retry_count,
                             last_error=msg,
@@ -1222,7 +1334,8 @@ class NotionSyncEngine:
                     assert refreshed is not None
                     d = dict(refreshed)
                     d["tech_stack"] = json.loads(d.get("tech_stack") or "[]")
-                    new_fp = compute_payload_fingerprint(serialize_project_properties(d))
+                    proj_props = serialize_project_properties(d)
+                    new_fp = compute_payload_fingerprint(proj_props)
                     self._upsert_mapping(
                         entity_type=et,
                         entity_id=internal_uuid,
@@ -1231,6 +1344,7 @@ class NotionSyncEngine:
                         local_fingerprint=new_fp,
                         local_updated_at=now,
                         remote_last_edited_time=remote_edited,
+                        synced_projection_json=_dump_projection(_extract_editable_projection(et, proj_props)),
                         sync_status="synced",
                         retry_count=0,
                         last_error="",
@@ -1335,7 +1449,8 @@ class NotionSyncEngine:
                             (internal_uuid,),
                         )
                     ]
-                    new_fp = compute_payload_fingerprint(serialize_knowledge_properties(kd))
+                    know_props = serialize_knowledge_properties(kd)
+                    new_fp = compute_payload_fingerprint(know_props)
                     self._upsert_mapping(
                         entity_type=et,
                         entity_id=internal_uuid,
@@ -1344,6 +1459,7 @@ class NotionSyncEngine:
                         local_fingerprint=new_fp,
                         local_updated_at=now,
                         remote_last_edited_time=remote_edited,
+                        synced_projection_json=_dump_projection(_extract_editable_projection(et, know_props)),
                         sync_status="synced",
                         retry_count=0,
                         last_error="",

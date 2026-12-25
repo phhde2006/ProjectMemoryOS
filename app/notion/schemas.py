@@ -159,25 +159,11 @@ def serialize_project_properties(project: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _redact_local_path_for_cloud(raw: str) -> str:
-    """脱敏本机绝对磁盘路径，避免向 Notion 等云端外发本机用户名或盘符目录结构。"""
-    cleaned = (raw or "").strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith("cas://") or cleaned.startswith(("http://", "https://")):
-        return cleaned
-    # 检测 Windows 盘符路径 (C:\..., D:/...) 或 UNC / POSIX 绝对路径
-    is_abs = (
-        (len(cleaned) >= 3 and cleaned[1] == ":" and cleaned[2] in ("\\", "/"))
-        or cleaned.startswith("\\\\")
-        or cleaned.startswith("/")
-    )
-    if not is_abs:
-        return cleaned
-    from pathlib import Path
+def _redact_local_path_for_cloud(raw: str, *, fallback_prefix: str = "local") -> str:
+    """脱敏本机绝对路径、file:// URI 与上级目录相对路径，避免向 Notion 云端外发目录结构。"""
+    from app.security.egress import redact_local_path
 
-    name = Path(cleaned).name
-    return f"local://{name}" if name else "[local-path-redacted]"
+    return redact_local_path(raw, fallback_prefix=fallback_prefix)
 
 
 def serialize_asset_properties(
@@ -247,7 +233,9 @@ def serialize_validation_properties(rec: dict[str, Any]) -> dict[str, Any]:
         "ValidationType": _select(rec["validation_type"]),
         "Result": _select(rec["result"]),
         "Environment": _rt(rec.get("environment", "")),
-        "EvidenceURI": _rt(rec.get("evidence_uri", "")),
+        "EvidenceURI": _rt(
+            _redact_local_path_for_cloud(rec.get("evidence_uri", ""), fallback_prefix="evidence")
+        ),
         "Details": _rt(rec.get("details", "")),
         "CreatedAt": _rt(rec.get("created_at", "")),
     }

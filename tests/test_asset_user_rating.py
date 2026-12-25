@@ -205,7 +205,7 @@ def test_mcp_and_rest_api_rating_workflow(runtime, tmp_path: Path) -> None:
     assert reusable_all["items"][-1]["asset_id"] == ids["a1"]
     assert "避雷警示" in reusable_all["items"][-1]["attitude_warning"]
 
-    # 4. P0-02 安全护栏：外部 MCP 禁止直接修改/清空用户主观星级，敏感评语仍拦截
+    # 4. P0-02 & P1-07 安全护栏：外部 MCP 禁止直接修改/清空用户主观星级与个人态度评语
     with pytest.raises(PermissionDeniedError):
         tools.update_asset_metadata(
             asset_id=ids["a3"],
@@ -214,17 +214,21 @@ def test_mcp_and_rest_api_rating_workflow(runtime, tmp_path: Path) -> None:
         )
     with pytest.raises(PermissionDeniedError):
         tools.update_asset_metadata(asset_id=ids["a5"], clear_user_rating=True)
-
-    fake_secret = "sk-" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
-    with pytest.raises(SecurityPolicyError):
+    with pytest.raises(PermissionDeniedError):
         tools.update_asset_metadata(
             asset_id=ids["a3"],
-            user_attitude_note=f"密码是 {fake_secret}",
+            user_attitude_note="外部试图覆写个人态度评语",
         )
 
-    # 5. REST API 专属评分端点与 PATCH 端点
+    # 5. REST API 专属评分端点与敏感评语拦截
     api_app = create_app(runtime, require_auth=False)
     client = TestClient(api_app)
+    fake_secret = "sk-" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
+    r_sec = client.post(
+        f"/api/v1/assets/{ids['a3']}/rating",
+        json={"user_rating": 3, "user_attitude_note": f"密码是 {fake_secret}"},
+    )
+    assert r_sec.status_code == 403
     r_post = client.post(
         f"/api/v1/assets/{ids['a3']}/rating",
         json={"user_rating": 2, "user_attitude_note": "新版替代后降为慎用"},

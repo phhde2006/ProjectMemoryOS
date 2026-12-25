@@ -625,6 +625,11 @@ def compact_search_item(item: SearchResultItem) -> dict[str, Any]:
     is_bulk = is_bulk_archive_asset(proj_name, item.tags)
     filtered_tags = [t for t in item.tags if t.lower() not in _NOISE_TAGS]
     display_tags = (filtered_tags or item.tags)[:6]
+    filtered_cat_tags = [
+        ct for ct in item.categorized_tags
+        if ct.split(":", 1)[-1].strip().lower() not in _NOISE_TAGS
+    ]
+    display_cat_tags = (filtered_cat_tags or item.categorized_tags)[:6]
     ext = extract_ext(item.asset_name, item.source_location)
 
     payload: dict[str, Any] = {
@@ -638,6 +643,7 @@ def compact_search_item(item: SearchResultItem) -> dict[str, Any]:
         "version_number": item.version.version_number,
         "project_name": proj_name,
         "tags": display_tags,
+        "categorized_tags": display_cat_tags,
         "description_brief": _brief_text(item.description, 80),
         "source_ext": ext,
         "is_bulk_archive": is_bulk,

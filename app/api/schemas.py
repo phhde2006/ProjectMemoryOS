@@ -152,6 +152,7 @@ class RecordValidationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     asset_version_id: str | None = None
+    expected_content_hash: str | None = None
     validation_type: ValidationEvidenceType
     result: ValidationOutcome
     evidence_uri: str = ""

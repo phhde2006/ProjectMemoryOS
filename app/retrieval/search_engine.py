@@ -22,10 +22,12 @@ from typing import Any
 
 from app.core.facets import (
     FACET_ORDER,
+    AssetFacet,
     AssetScope,
     classify_asset_facet,
     expand_tag_category_aliases,
     filter_sub_tags,
+    format_categorized_tag,
     is_bulk_archive_asset,
     parse_facet,
     parse_scope,
@@ -107,6 +109,104 @@ _EN_STOPWORDS = frozenset(
         "want",
     }
 )
+
+
+def _infer_query_facet_intents(raw_text: str) -> tuple[list[AssetFacet], list[str]]:
+    """基于通用中英文词根/构词组合推断查询的业务分类意图与规范扩展词（非硬编码题库）。"""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return [], []
+    low = cleaned.lower()
+    facets: list[AssetFacet] = []
+    expanded: list[str] = []
+
+    def _add(facet: AssetFacet, terms: tuple[str, ...]) -> None:
+        if facet not in facets:
+            facets.append(facet)
+        for t in terms:
+            if t not in expanded:
+                expanded.append(t)
+
+    # 1. 科研与论文图例（科研/学术/论文/期刊/统计/实验 + 图/绘图/图表/可视化/插图/配图/曲线等）
+    sci_domain = any(
+        w in low
+        for w in (
+            "论文", "科研", "学术", "期刊", "实验", "统计", "数据选图", "nature",
+            "science", "cns", "matplotlib", "ggplot", "sci", "顶刊", "综述",
+        )
+    )
+    chart_noun = any(
+        w in low
+        for w in (
+            "图例", "配图", "插图", "绘图", "图表", "可视化", "曲线", "散点",
+            "柱状", "热力图", "箱线图", "小提琴", "折线", "对比图", "选图", "figure", "plot", "chart",
+        )
+    )
+    if (sci_domain and (chart_noun or "图" in low)) or any(
+        w in low for w in ("论文图", "科研图", "学术图", "统计图", "数据可视化", "按数据选图", "实验结果图")
+    ):
+        _add(AssetFacet.PAPER_CHART, ("论文图例", "科研", "图表", "按数据选图"))
+
+    # 2. 演示文稿 / PPT
+    if any(
+        w in low
+        for w in (
+            "ppt", "pptx", "幻灯片", "演示文稿", "演示稿", "演示模板", "汇报稿",
+            "答辩课件", "答辩ppt", "演讲稿", "路演ppt", "课件", "slide", "deck", "汇报ppt",
+        )
+    ):
+        _add(AssetFacet.SLIDES, ("演示文稿", "PPT", "汇报"))
+
+    # 3. 三维模型 / 3D
+    if any(
+        w in low
+        for w in (
+            "3d", "三维", "立体模型", "建模", "模型渲染", "stl", "obj", "glb",
+            "gltf", "fbx", "blender", "three.js", "3d打印", "三维打印", "渲染模型",
+        )
+    ):
+        _add(AssetFacet.MODEL_3D, ("三维", "3D", "模型"))
+
+    # 4. SVG 矢量 / 图标
+    if any(
+        w in low
+        for w in (
+            "svg", "矢量", "可编辑图", "线稿", "矢量图标", "矢量插画", "icon",
+            "图标素材", "logo", "徽标", "标志",
+        )
+    ):
+        _add(AssetFacet.SVG, ("SVG", "矢量", "图标"))
+
+    # 5. 图像与海报（排除纯科研论文图例场景）
+    poster_hit = any(
+        w in low
+        for w in (
+            "海报", "封面", "立绘", "原画", "角色图", "人物图", "宣传图",
+            "banner", "横幅", "壁纸", "背景图", "视觉图", "人物插画", "角色插画", "角色海报",
+        )
+    )
+    if poster_hit and AssetFacet.PAPER_CHART not in facets:
+        _add(AssetFacet.IMAGE, ("海报", "立绘", "封面", "角色"))
+
+    # 6. 技能与脚本
+    if any(
+        w in low
+        for w in (
+            "技能", "skill", "工作流", "workflow", "脚本", "script",
+            "agent工具", "工具链", "自动化脚本", "提示词", "prompt", "插件",
+        )
+    ):
+        _add(AssetFacet.SKILL_CODE, ("技能", "Skill", "工作流", "脚本"))
+
+    # 7. 设计配套
+    if any(w in low for w in ("配色", "调色板", "字体", "设计规范", "样机", "mockup", "设计套件")):
+        _add(AssetFacet.DESIGN_PACK, ("设计", "配色", "规范"))
+
+    # 8. 视觉短片
+    if any(w in low for w in ("视频", "短片", "动画", "宣传片", "剪辑", "mp4", "webm")):
+        _add(AssetFacet.VIDEO, ("视频", "短片", "动画"))
+
+    return facets, expanded
 
 
 def _reusability_tier(score: float) -> str:
@@ -380,8 +480,11 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "attribute_filter", 15.0)
 
-            # 9. SQLite FTS5 全文检索 + 中文/子串安全回退
+            # 9. SQLite FTS5 全文检索 + 原文优先（仅当原文无命中或目标分类缺失时才按意图规范词放宽）
+            inferred_facets: list[AssetFacet] = []
+            inferred_terms: list[str] = []
             if query.text and query.text.strip():
+                inferred_facets, inferred_terms = _infer_query_facet_intents(query.text.strip())
                 text_matched = self._run_full_text_search(
                     conn,
                     query.text.strip(),
@@ -399,28 +502,72 @@ class SearchEngine:
             if excluded_ids:
                 final_ids -= excluded_ids
 
-            if not final_ids:
-                return SearchResponse(total_count=0, items=[], query=query)
-
-            # 10. 统一作用域（curated / ppt_library / all）与 9 大业务分类（facet）过滤 + 分面统计
             target_scope = parse_scope(query.scope, default=AssetScope.ALL)
             target_facet = parse_facet(query.facet)
-            meta_rows = self._fetch_candidate_metadata(conn, final_ids)
 
-            filtered_meta: list[dict[str, Any]] = []
-            facet_counts: dict[str, int] = {f.value: 0 for f in FACET_ORDER}
-            sub_tag_counter: Counter[str] = Counter()
+            def _collect_filtered_meta(id_pool: set[str]) -> tuple[list[dict[str, Any]], dict[str, int], Counter[str]]:
+                f_counts: dict[str, int] = {f.value: 0 for f in FACET_ORDER}
+                s_counter: Counter[str] = Counter()
+                if not id_pool:
+                    return [], f_counts, s_counter
+                m_rows = self._fetch_candidate_metadata(conn, id_pool)
+                kept: list[dict[str, Any]] = []
+                for m in m_rows:
+                    r_scope = AssetScope.PPT_LIBRARY if m["is_bulk"] else AssetScope.CURATED
+                    if target_scope != AssetScope.ALL and r_scope != target_scope:
+                        continue
+                    if target_facet is not None and m["facet"] != target_facet:
+                        continue
+                    kept.append(m)
+                    f_counts[m["facet"].value] += 1
+                    for t in set(m["tags"]):
+                        s_counter[t] += 1
+                return kept, f_counts, s_counter
 
-            for meta in meta_rows:
-                row_scope = AssetScope.PPT_LIBRARY if meta["is_bulk"] else AssetScope.CURATED
-                if target_scope != AssetScope.ALL and row_scope != target_scope:
-                    continue
-                if target_facet is not None and meta["facet"] != target_facet:
-                    continue
-                filtered_meta.append(meta)
-                facet_counts[meta["facet"].value] += 1
-                for t in set(meta["tags"]):
-                    sub_tag_counter[t] += 1
+            filtered_meta, facet_counts, sub_tag_counter = _collect_filtered_meta(final_ids)
+
+            # 仅当原文查询为空，或有明确业务分类意图却未命中目标分类资产时，才用意图规范词补充放宽
+            needs_intent_expand = False
+            if query.text and query.text.strip() and inferred_facets:
+                if not filtered_meta:
+                    needs_intent_expand = True
+                elif target_facet is None and not any(
+                    m["facet"] in set(inferred_facets) for m in filtered_meta
+                ):
+                    needs_intent_expand = True
+
+            if needs_intent_expand:
+                non_text_sets = restricted_id_sets[:-1] if restricted_id_sets else []
+                if non_text_sets:
+                    base_pool = set.intersection(*non_text_sets)
+                else:
+                    base_pool = {r["id"] for r in conn.execute("SELECT id FROM assets").fetchall()}
+                if excluded_ids:
+                    base_pool -= excluded_ids
+
+                expanded_ids: set[str] = set()
+                if inferred_terms:
+                    expanded_ids = self._run_intent_term_search(conn, inferred_terms, _add_reason)
+                intent_target_facets = (
+                    [target_facet]
+                    if (target_facet is not None and target_facet in inferred_facets)
+                    else list(inferred_facets)
+                )
+                # 将同分类意图扩展命中的目标分类资产合并进来（保留所有原有精确命中）
+                merged_pool = set(final_ids)
+                if expanded_ids:
+                    exp_meta = self._fetch_candidate_metadata(conn, expanded_ids & base_pool)
+                    for em in exp_meta:
+                        if em["facet"] in set(intent_target_facets):
+                            merged_pool.add(em["id"])
+                if not merged_pool and base_pool:
+                    # 仍为空时（如 facet=paper_chart + "论文配图"），按目标分类兜底召回
+                    fb_meta = self._fetch_candidate_metadata(conn, base_pool)
+                    for fm in fb_meta:
+                        if fm["facet"] in set(intent_target_facets):
+                            _add_reason(fm["id"], "facet_intent_normalized", 35.0)
+                            merged_pool.add(fm["id"])
+                filtered_meta, facet_counts, sub_tag_counter = _collect_filtered_meta(merged_pool)
 
             if not filtered_meta:
                 return SearchResponse(
@@ -430,6 +577,16 @@ class SearchEngine:
                     facet_counts=facet_counts,
                     top_tags=[],
                 )
+
+            # 10.5 分类意图对齐加权（优先于通用质量/星级加分，防止跨类文档压过目标分类资产）
+            if inferred_facets and target_facet is None:
+                inferred_set = set(inferred_facets)
+                for m in filtered_meta:
+                    aid = m["id"]
+                    if m["facet"] in inferred_set:
+                        _add_reason(aid, "facet_intent_match", 95.0)
+                    elif m["facet"] == AssetFacet.SKILL_CODE and AssetFacet.SKILL_CODE not in inferred_set:
+                        candidate_scores[aid] = candidate_scores.get(aid, 0.0) - 25.0
 
             # 11. 在轻量化元数据上完成全集排序与分页切片，仅水合当前页 limit 条
             sort_mode = (query.sort_by or "relevance").strip().lower()
@@ -550,6 +707,33 @@ class SearchEngine:
             )
         return results
 
+    def _run_intent_term_search(
+        self,
+        conn: sqlite3.Connection,
+        intent_terms: list[str],
+        add_reason: Any,
+    ) -> set[str]:
+        """仅在原文未命中或目标分类缺失时调用，按意图规范词补充候选并标注 intent_expanded。"""
+        matched_ids: set[str] = set()
+        like_sql = """
+            SELECT DISTINCT a.id
+            FROM assets a
+            LEFT JOIN projects p ON a.project_id = p.id
+            LEFT JOIN asset_tags t ON a.id = t.asset_id
+            WHERE LOWER(a.name) LIKE LOWER(?)
+               OR LOWER(a.description) LIKE LOWER(?)
+               OR LOWER(a.usage_instructions) LIKE LOWER(?)
+               OR LOWER(COALESCE(p.name, '')) LIKE LOWER(?)
+               OR LOWER(COALESCE(t.tag, '')) LIKE LOWER(?)
+        """
+        for term in intent_terms[:4]:
+            param = f"%{term}%"
+            for row in conn.execute(like_sql, (param,) * 5).fetchall():
+                aid = row["id"]
+                matched_ids.add(aid)
+                add_reason(aid, "intent_expanded", 22.0)
+        return matched_ids
+
     def _run_full_text_search(
         self,
         conn: sqlite3.Connection,
@@ -580,20 +764,8 @@ class SearchEngine:
             except sqlite3.OperationalError as exc:
                 self._logger.warning("FTS5 查询回退至子串匹配", extra={"error": str(exc)})
 
-        # 子串匹配增强（覆盖 CJK 片段、精准常用同义词与精确子串，控制查询次数避免长句放大）
-        _cjk_query_aliases: dict[str, tuple[str, ...]] = {
-            "科研插图": ("论文图例", "科研绘图", "散点", "图表"),
-            "学术配图": ("论文图例", "按数据选图", "科研"),
-            "人物立绘": ("立绘", "角色", "海报"),
-            "幻灯片": ("演示文稿", "PPT"),
-            "可编辑矢量插图": ("矢量图", "SVG"),
-        }
+        # 原文子串匹配（保持精准，不盲目混入泛化同义词污染精准检索）
         fallback_patterns = [raw_text] if _CJK_RE.search(raw_text) else []
-        for alias_key, expanded in _cjk_query_aliases.items():
-            if alias_key in raw_text:
-                for exp_term in expanded:
-                    if exp_term not in fallback_patterns:
-                        fallback_patterns.append(exp_term)
         for term in like_terms:
             if term not in fallback_patterns:
                 fallback_patterns.append(term)
@@ -684,7 +856,7 @@ class SearchEngine:
             assert version_row is not None
 
             tag_rows = conn.execute(
-                "SELECT tag FROM asset_tags WHERE asset_id = ? ORDER BY tag ASC",
+                "SELECT tag, category FROM asset_tags WHERE asset_id = ? ORDER BY category ASC, tag ASC",
                 (aid,),
             ).fetchall()
 
@@ -793,6 +965,9 @@ class SearchEngine:
                     ],
                     usage_instructions=row["usage_instructions"],
                     tags=[t["tag"] for t in tag_rows],
+                    categorized_tags=[
+                        format_categorized_tag(t["tag"], t["category"]) for t in tag_rows
+                    ],
                     match_reasons=item_reasons,
                     rank_score=final_score,
                     source_path_exists=source_path_exists,

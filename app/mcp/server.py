@@ -58,6 +58,7 @@ def create_mcp_server(
         runtime,
         permission_level=permission_level,
         client_name=client_name,
+        profile=parsed_profile.value,
     )
 
     if parsed_profile == MCPProfile.READONLY:

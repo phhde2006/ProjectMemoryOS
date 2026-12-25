@@ -456,32 +456,22 @@ def create_app(
         if asset is None:
             raise EntityNotFoundError(f"资产不存在: {asset_id}")
 
-        if req.asset_version_id:
-            ver = runtime.versions.get_version_by_id(req.asset_version_id)
-            if ver is None or ver.asset_id != asset_id:
-                raise EntityNotFoundError(
-                    f"资产 {asset_id} 下不存在指定版本: {req.asset_version_id}"
-                )
-            target_version_id = ver.id
-        else:
-            latest = runtime.versions.get_latest_version(asset_id)
-            if latest is None:
-                raise EntityNotFoundError(f"资产 {asset_id} 没有任何版本记录")
-            target_version_id = latest.id
-
-        record, computed = runtime.validations.record_validation(
-            asset_version_id=target_version_id,
+        record, computed, _sha, _self_att = runtime.validations.submit_client_validation(
+            asset_id=asset_id,
+            asset_version_id=req.asset_version_id,
             validation_type=req.validation_type,
             result=req.result,
             evidence_uri=req.evidence_uri,
             environment=req.environment,
             details=req.details,
+            expected_content_hash=req.expected_content_hash,
+            submitter_identity=req.actor,
             actor=req.actor,
         )
         return ValidationSubmitResponse(
             record=record,
             asset_id=asset_id,
-            asset_version_id=target_version_id,
+            asset_version_id=record.asset_version_id,
             computed_status=computed,
         )
 

@@ -218,9 +218,14 @@ class MemoryManager:
                 "外部 Agent 或自动化流程未经用户显式确认，不可直接写入 user_stated (A 级) 记忆；"
                 "请使用 ai_inferred 或 source_backed"
             )
-        # 红线：B 级（source_backed）必须绑定可定位的来源引用，缺失来源自动退回 ai_inferred（C/D 级）
-        if ver == MemoryVerificationStatus.SOURCE_BACKED and not source_id.strip():
-            ver = MemoryVerificationStatus.AI_INFERRED
+        # 红线：B 级（source_backed）必须绑定可定位且在库中真实存在的来源引用；
+        # 缺失或外部传入无法解析的合成来源 ID 自动退回 ai_inferred（C/D 级）
+        clean_source_id = source_id.strip()
+        if ver == MemoryVerificationStatus.SOURCE_BACKED:
+            if not clean_source_id:
+                ver = MemoryVerificationStatus.AI_INFERRED
+            elif _is_automated_actor(actor) and not self.is_source_resolvable(clean_source_id):
+                ver = MemoryVerificationStatus.AI_INFERRED
         if ver == MemoryVerificationStatus.AI_INFERRED:
             confidence = min(float(confidence), 0.75)
 
@@ -295,6 +300,41 @@ class MemoryManager:
     # ------------------------------------------------------------------
     # 读取与多维检索
     # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_source_lookup_id(raw_source: str) -> str:
+        text = (raw_source or "").strip()
+        if not text:
+            return ""
+        if text.startswith("pmos:"):
+            parts = [p for p in text[len("pmos:") :].split("/") if p]
+            if len(parts) >= 4 and parts[2] in ("version", "rev"):
+                return parts[3] if parts[2] == "version" else parts[1]
+            if len(parts) >= 2:
+                return parts[1]
+        return text
+
+    def is_source_resolvable(self, source_id: str) -> bool:
+        """校验记忆来源 ID 是否能在本地权威库中真实定位到受信材料或实体。"""
+        raw = (source_id or "").strip()
+        if not raw:
+            return False
+        candidate = self._extract_source_lookup_id(raw)
+        ids_to_check = tuple(dict.fromkeys([raw, candidate]))
+        with self._db.read_connection() as conn:
+            for cid in ids_to_check:
+                for sql in (
+                    "SELECT 1 FROM source_materials WHERE id = ? LIMIT 1",
+                    "SELECT 1 FROM assets WHERE id = ? LIMIT 1",
+                    "SELECT 1 FROM asset_versions WHERE id = ? LIMIT 1",
+                    "SELECT 1 FROM projects WHERE id = ? LIMIT 1",
+                    "SELECT 1 FROM knowledge WHERE id = ? LIMIT 1",
+                    "SELECT 1 FROM agent_sessions WHERE id = ? LIMIT 1",
+                    "SELECT 1 FROM review_reports WHERE id = ? LIMIT 1",
+                ):
+                    if conn.execute(sql, (cid,)).fetchone() is not None:
+                        return True
+        return False
+
     def get_memory(self, memory_id: str) -> PersonalMemoryRecord | None:
         row = self._db.query_one(
             "SELECT * FROM personal_memories WHERE memory_id = ?", (memory_id,)

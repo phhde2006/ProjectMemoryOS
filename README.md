@@ -34,11 +34,11 @@
 
 [启动与构建说明](workbench/README.md) · [前端设计稿](docs/FRONTEND_CREATIVE_DESIGN_SPEC.md) · [实际操作清单](app/workbench/routes.py)
 
-> GitHub 上已有的 `v2.1.0` 安装包和便携包仍使用经典界面。下方源码安装脚本与首次运行会执行增量迁移 `008`–`015`。接入现有数据前请先确认有可恢复的近期加密备份。`--classic` 只切换界面，两个入口共用数据库。
+> GitHub 上已有的 `v2.1.0` 安装包和便携包仍使用经典界面。下方源码安装脚本与首次运行会执行增量迁移 `008`–`016`。接入现有数据前请先确认有可恢复的近期加密备份。`--classic` 只切换界面，两个入口共用数据库。
 
 ## 核心特性
 
-- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`015` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
+- **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`016` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
 - **跨 AI 统一记忆与资产中枢（极简档位 + 内置 Skill Hub）**：内置 **FastMCP 2.0（支持 `--profile readonly|core|full` 三档按需裁剪：极简 3 读 / 4 核心工具 `pmos_brief`/`pmos_search`/`pmos_read`/`pmos_propose` 或全量 39 工具，按权限等级真实过滤 `tools/list`，零破坏性删除工具；内置 5 类只读 MCP Resources + 1 模板 + 3 个原生 Prompts）** 与 **FastAPI `/api/v1` 本机回环接口**；全部出站数据统一经 `app/security/egress.py` 出站守卫与可信度防自证校验；PMOS 专属操作技能（`pmos://skills/*`）原生托管于服务端。
 - **「先 AI，再我」资产分类、权重评分与多维标签体系**：3 大作用域分舱（`curated` 核心精选 / `ppt_library` 大宗模板索引 / `all`）+ 9 大互斥中文业务分类（星仪工坊、经典端与 MCP 三端同源）；支持 1~5 星主观权重评分与态度评语（仅本机确认，高分提权、1★ 避雷降权并默认退出推荐）；支持 6 大分类标签维度（`项目`/`类型`/`问题/Bug`/`解决方法`/`主题/技术`/`通用`），6/6 无损往返、手工按 ID 精确增删与 AI 增量协同打标。
 - **经典桌面端「暖灰纸感工作站」（Phase B1 · 15 视图）**：基于 `PySide6-Essentials` 打造的清爽低噪中文工作台——5 组线性 SVG 图标导航（含运维组折叠与实时角标）、4px 语义色边卡片与时间线、非侵入式 Toast 轻提示、交互式矢量知识图谱与高 DPI 资产预览。
@@ -83,7 +83,7 @@ Get-Content .\SHA256SUMS.txt
 
 # 作为 FastMCP Server (stdio) 接入 Antigravity / Codex / Gemini（推荐最小权限 + core 极简档位）
 .\pmos.exe mcp --transport stdio --client-name codex --profile core --permission-level candidate_submission
-# 如需完整 39 工具运维接口，可显式指定 --profile full --permission-level metadata_update
+# 如需完整运维接口，可显式指定 --profile full（metadata_update 暴露 37 工具，admin 暴露全部 39 工具）
 
 # 启动本机回环 REST API (127.0.0.1:8765)
 .\pmos.exe api --init-token
@@ -102,7 +102,7 @@ Get-Content .\SHA256SUMS.txt
 git clone https://github.com/phhde2006/ProjectMemoryOS.git
 cd ProjectMemoryOS
 
-# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–015 迁移与自检
+# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–016 迁移与自检
 #    国内网络推荐附加 -UseTsinghuaMirror
 .\scripts\install.ps1 -UseTsinghuaMirror -IncludeDev
 
@@ -162,7 +162,7 @@ flowchart TB
     end
 
     subgraph L2["L2 权威混合存储与灾备层"]
-        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–015）"]
+        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–016）"]
         CAS["SHA-256 不可变对象存储（CAS）"]
         VAULT["Obsidian 9 目录 Vault 双向同步"]
         BKP["AES-256-GCM 密钥分离 3-2-1 加密备份（默认 D 盘）"]
@@ -265,7 +265,7 @@ data/vault/
 ProjectMemoryOS/
 ├── app/                # 核心应用包（v2.1.0）
 │   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、统一分类投影（facets.py）、诊断、项目管理、资产/版本、审计、任务队列与容器
-│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–015）、SHA-256 CAS
+│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–016）、SHA-256 CAS
 │   ├── retrieval/      # FTS5 + 中文双字词元联合检索引擎
 │   ├── discovery/      # 受控目录扫描、Watchdog 实时监控、排除规则与视觉策展器
 │   ├── ingestion/      # 多源文档/网页/聊天/历史项目只读解析
@@ -286,10 +286,10 @@ ProjectMemoryOS/
 │   ├── workbench/      # 工作台私有接口、同源分类检索、预览、授权与事件
 │   └── cli.py          # 统一命令入口（pmos + pmos-init/doctor/api/mcp/desktop/search/backup）
 ├── config/             # 脱敏默认 YAML 配置与最小权限 MCP 客户端模板
-├── migrations/         # 非破坏性 SQL 迁移脚本（001–015，SHA-256 防篡改）
+├── migrations/         # 非破坏性 SQL 迁移脚本（001–016，SHA-256 防篡改）
 ├── packaging/          # Windows 打包入口、PyInstaller 多入口 spec 与 Inno Setup 6 安装向导脚本
 ├── scripts/            # install.ps1 / start.ps1 / build_release.ps1 / doctor.py 等运维与打包脚本
-├── tests/              # 31 个测试模块（140 项用例），覆盖迁移、安全护栏、计费、同步、分类、备份和工作台
+├── tests/              # 32 个测试模块（145 项用例），覆盖迁移、安全护栏、计费、同步、分类、备份和工作台
 ├── workbench/          # React、TypeScript 源码、锁文件、资源构建与离屏验收
 ├── docs/               # 架构、迁移、API、MCP、部署、使用、灾备与外部接入全套指南
 ├── CHANGELOG.md        # 完整版本变更日志（与 docs/CHANGELOG.md 同步）

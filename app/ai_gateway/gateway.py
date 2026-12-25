@@ -271,12 +271,13 @@ class AIGateway:
         group = str(uuid.uuid4())
         attempts = 0
         embedding = task_type == AITaskType.EMBEDDING
+        model_for_est = provider.embedding_model() if embedding else provider.default_model()
         if embedding:
-            estimate = estimate_tokens_from_text(content)
+            estimate = estimate_tokens_from_text(content, model=model_for_est)
             output = 0
         else:
             sys_prompt, usr_prompt = PromptManager.build_messages(task_type.value, content, context)
-            estimate = estimate_tokens_from_text(sys_prompt + "\n" + usr_prompt)
+            estimate = estimate_tokens_from_text(sys_prompt + "\n" + usr_prompt, model=model_for_est)
             output = 1024
 
         async def attempt():

@@ -26,6 +26,7 @@ from app.core.exceptions import (
 )
 from app.core.facets import (
     expand_tag_category_aliases,
+    format_categorized_tag,
     normalize_tag_category,
     parse_tag_spec,
 )
@@ -1031,6 +1032,7 @@ class AssetManager:
         tags: list[tuple[str, str] | dict[str, Any] | str],
         *,
         tag_ids: list[str] | None = None,
+        reject_ambiguous_bare: bool = False,
         actor: str = "system",
     ) -> tuple[list[AssetTag], int]:
         """移除标签并返回 `(最新标签列表, 实际删除行数)`，供工作台杜绝删除假成功。"""
@@ -1097,6 +1099,20 @@ class AssetManager:
                             removed_rows += rc
                             removed_desc.append(f"{c_val}:{t_val}")
                     else:
+                        if reject_ambiguous_bare:
+                            matches = conn.execute(
+                                "SELECT id, tag, category FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                                (asset_id, t_val),
+                            ).fetchall()
+                            distinct_cats = {normalize_tag_category(m["category"]) for m in matches}
+                            if len(distinct_cats) > 1:
+                                options = [
+                                    f"{format_categorized_tag(m['tag'], m['category'])} (tag_id={m['id']})"
+                                    for m in matches
+                                ]
+                                raise ValidationError(
+                                    f"裸词标签 '{t_val}' 同时存在于多个维度，拒绝跨维误删；请改传带分类前缀或 tag_id，可选项: {', '.join(options)}"
+                                )
                         cur = conn.execute(
                             "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
                             (asset_id, t_val),
@@ -1121,6 +1137,20 @@ class AssetManager:
                             removed_rows += rc
                             removed_desc.append(f"{c_val}:{t_val}")
                     else:
+                        if reject_ambiguous_bare:
+                            matches = conn.execute(
+                                "SELECT id, tag, category FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
+                                (asset_id, text),
+                            ).fetchall()
+                            distinct_cats = {normalize_tag_category(m["category"]) for m in matches}
+                            if len(distinct_cats) > 1:
+                                options = [
+                                    f"{format_categorized_tag(m['tag'], m['category'])} (tag_id={m['id']})"
+                                    for m in matches
+                                ]
+                                raise ValidationError(
+                                    f"裸词标签 '{text}' 同时存在于多个维度，拒绝跨维误删；请改传带分类前缀或 tag_id，可选项: {', '.join(options)}"
+                                )
                         cur = conn.execute(
                             "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?)",
                             (asset_id, text),

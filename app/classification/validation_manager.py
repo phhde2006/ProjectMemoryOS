@@ -51,6 +51,8 @@ class ValidationRecord(BaseModel):
     evidence_uri: str = ""
     environment: str = ""
     details: str = ""
+    actor: str = "system"
+    promotion_eligible: bool = True
     created_at: str
 
 
@@ -69,6 +71,7 @@ class ValidationManager:
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ValidationRecord:
+        keys = set(row.keys())
         return ValidationRecord(
             id=row["id"],
             asset_version_id=row["asset_version_id"],
@@ -77,19 +80,30 @@ class ValidationManager:
             evidence_uri=row["evidence_uri"],
             environment=row["environment"],
             details=row["details"],
+            actor=str(row["actor"] or "system") if "actor" in keys else "system",
+            promotion_eligible=(
+                bool(int(row["promotion_eligible"])) if "promotion_eligible" in keys else True
+            ),
             created_at=row["created_at"],
         )
 
     @staticmethod
     def compute_status_from_records(records: list[ValidationRecord]) -> ValidationStatus:
+        """聚合某版本的全部验证记录：仅独立合格（promotion_eligible=True）的 passed 才可升格 verified。"""
         if not records:
             return ValidationStatus.UNVERIFIED
         outcomes = [r.result for r in records]
+        has_eligible_passed = any(
+            r.result == ValidationOutcome.PASSED and r.promotion_eligible for r in records
+        )
+        has_any_positive = any(
+            r.result in (ValidationOutcome.PASSED, ValidationOutcome.PARTIAL) for r in records
+        )
         if ValidationOutcome.FAILED in outcomes:
-            if ValidationOutcome.PASSED in outcomes or ValidationOutcome.PARTIAL in outcomes:
+            if has_any_positive:
                 return ValidationStatus.PARTIALLY_VERIFIED
             return ValidationStatus.REJECTED
-        if ValidationOutcome.PASSED in outcomes:
+        if has_eligible_passed:
             return ValidationStatus.VERIFIED
         return ValidationStatus.PARTIALLY_VERIFIED
 
@@ -106,9 +120,10 @@ class ValidationManager:
         allow_auto_promote: bool = True,
         actor: str = "system",
     ) -> tuple[ValidationRecord, ValidationStatus]:
-        """为精确资产版本录入验证证据，并仅在属于最新版本且获准自动升格时同步更新资产状态。"""
+        """为精确资产版本录入验证证据，并持久化独立核验标志以防后续记录借力升格。"""
         record_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        promo_flag = 1 if allow_auto_promote else 0
 
         def _insert(conn: sqlite3.Connection) -> tuple[ValidationRecord, ValidationStatus]:
             ver_row = conn.execute(
@@ -133,9 +148,9 @@ class ValidationManager:
                 """
                 INSERT INTO validation_records (
                     id, asset_version_id, validation_type, result,
-                    evidence_uri, environment, details, created_at
+                    evidence_uri, environment, details, actor, promotion_eligible, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record_id,
@@ -145,11 +160,13 @@ class ValidationManager:
                     evidence_uri.strip(),
                     environment.strip(),
                     details.strip(),
+                    actor.strip() or "system",
+                    promo_flag,
                     now,
                 ),
             )
 
-            # 汇总该精确版本的全部验证记录
+            # 汇总该精确版本的全部验证记录（compute_status_from_records 仅采信 promotion_eligible=True 的 passed）
             ver_records_rows = conn.execute(
                 """
                 SELECT * FROM validation_records
@@ -168,11 +185,9 @@ class ValidationManager:
             assert asset_row is not None
             effective_status = computed_version_status
             if not allow_auto_promote and computed_version_status == ValidationStatus.VERIFIED:
-                # 外部提交报告未获独立核验授权时，绝不直接自封 verified
+                # 已有独立 passed 保留 verified，否则绝不通过本次未授权报告升格
                 effective_status = ValidationStatus(asset_row["validation_status"])
-                if effective_status == ValidationStatus.VERIFIED:
-                    effective_status = ValidationStatus.VERIFIED
-                elif result == ValidationOutcome.PASSED:
+                if effective_status != ValidationStatus.VERIFIED:
                     effective_status = ValidationStatus.PARTIALLY_VERIFIED
 
             if int(asset_row["current_version"]) == version_number and (
@@ -196,6 +211,7 @@ class ValidationManager:
                     "version_number": version_number,
                     "validation_type": validation_type.value,
                     "result": result.value,
+                    "promotion_eligible": bool(promo_flag),
                     "computed_status": computed_version_status.value,
                 },
             )
@@ -213,10 +229,92 @@ class ValidationManager:
                 "validation_id": rec.id,
                 "asset_version_id": asset_version_id,
                 "result": result.value,
+                "promotion_eligible": rec.promotion_eligible,
                 "status": status.value,
             },
         )
         return rec, status
+
+    def submit_client_validation(
+        self,
+        *,
+        asset_id: str,
+        asset_version_id: str | None,
+        validation_type: ValidationEvidenceType,
+        result: ValidationOutcome,
+        evidence_uri: str = "",
+        environment: str = "",
+        details: str = "",
+        expected_content_hash: str | None = None,
+        submitter_identity: str = "",
+        actor: str = "system",
+    ) -> tuple[ValidationRecord, ValidationStatus, str, bool]:
+        """MCP 与 REST 共用的统一外部验证入口：强绑定版本、拒绝空证据通过、持久化防自证。"""
+        if not asset_version_id or not str(asset_version_id).strip():
+            raise ValidationError(
+                "提交验证结果必须显式提供 asset_version_id，禁止省略版本以防跨版本误标验证状态"
+            )
+        ver_id = str(asset_version_id).strip()
+        ver_row = self._db.query_one(
+            """
+            SELECT av.id, av.asset_id, av.content_hash, av.change_description, a.source_type
+            FROM asset_versions av
+            JOIN assets a ON a.id = av.asset_id
+            WHERE av.id = ?
+            """,
+            (ver_id,),
+        )
+        if ver_row is None or str(ver_row["asset_id"]) != asset_id:
+            raise EntityNotFoundError(f"资产 {asset_id} 不存在指定版本: {asset_version_id}")
+
+        has_evidence = bool((evidence_uri or "").strip() or (details or "").strip())
+        if result == ValidationOutcome.PASSED and not has_evidence:
+            raise ValidationError(
+                "提交 passed 验证结果必须提供可核查证据（evidence_uri 或具体验证观察 details），严禁空证据自封 verified"
+            )
+
+        sub_id = (submitter_identity or actor or "").strip()
+        change_desc = str(ver_row["change_description"] or "")
+        is_self_attestation = bool(
+            sub_id
+            and str(ver_row["source_type"]) == "agent_submission"
+            and (sub_id in change_desc or f"({sub_id})" in change_desc)
+        )
+        rec, computed = self.record_validation(
+            asset_version_id=ver_id,
+            validation_type=validation_type,
+            result=result,
+            evidence_uri=evidence_uri,
+            environment=environment,
+            details=details,
+            expected_content_hash=expected_content_hash,
+            allow_auto_promote=not is_self_attestation,
+            actor=actor,
+        )
+        return rec, computed, str(ver_row["content_hash"] or ""), is_self_attestation
+
+    def has_independent_passed(self, asset_version_id: str) -> bool:
+        """精确判断指定版本是否存在至少一条独立合格（promotion_eligible=1）的 passed 实测记录。"""
+        row = self._db.query_one(
+            """
+            SELECT 1 FROM validation_records
+            WHERE asset_version_id = ?
+              AND result = 'passed'
+              AND promotion_eligible = 1
+            LIMIT 1
+            """,
+            (asset_version_id,),
+        )
+        return row is not None
+
+    def get_version_validation_summary(self, asset_version_id: str) -> tuple[ValidationStatus, bool]:
+        """返回指定版本的 `(精确计算状态, 是否有独立 passed 实测记录)`。"""
+        recs = self.list_for_version(asset_version_id)
+        status = self.compute_status_from_records(recs)
+        independent_passed = any(
+            r.result == ValidationOutcome.PASSED and r.promotion_eligible for r in recs
+        )
+        return status, independent_passed
 
     def list_for_version(self, asset_version_id: str) -> list[ValidationRecord]:
         rows = self._db.query_all(

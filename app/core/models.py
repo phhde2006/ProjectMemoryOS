@@ -311,6 +311,7 @@ class SearchResultItem(BaseModel):
     related_assets: list[RelatedAssetInfo] = Field(default_factory=list)
     usage_instructions: str = ""
     tags: list[str] = Field(default_factory=list)
+    categorized_tags: list[str] = Field(default_factory=list)
     match_reasons: list[str] = Field(default_factory=list)
     rank_score: float = 0.0
     source_path_exists: bool | None = None

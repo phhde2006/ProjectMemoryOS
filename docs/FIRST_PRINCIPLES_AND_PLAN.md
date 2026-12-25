@@ -66,10 +66,12 @@ Project Memory OS 不是网盘，也不是传统意义上的“文件管理器�
   - 注册 4 个只读 MCP Resources：`pmos://guide`、`pmos://taxonomy`、`pmos://profile/brief`、`pmos://projects/active`；
   - 保持 39 个 MCP 工具 100% 向后兼容并对 4 个 v1.0 重叠工具标注推荐替代。
 
-### Phase 3（下一阶段规划）：场景级上下文聚合与画廊预览
-- **目标**：
-  - 在需要进一步降低多轮往返时，引入 `pmos_brief(task_goal, project_hint)` 一键任务上下文包与 `pmos mcp --profile core|full|readonly` 暴露档位开关；
-  - 为桌面端资产库增加「缩略图网格画廊」切换（适合图像/SVG/3D 预览图直观挑选）。
+### Phase 3：场景级上下文聚合与精简暴露档位（已上线）
+- **核心模块**：`app/mcp/permissions.py`、`app/mcp/tools.py`、`app/mcp/server.py`、`app/cli.py`、`scripts/run_mcp.py`。
+- **已交付能力**：
+  - 引入 `pmos_brief(goal, project_id?)` 一键任务上下文聚合包（≤ 5 条、≤ 2 KiB、预留高相关知识席位）与 `pmos_search` / `pmos_read` / 跨进程持久化幂等 `pmos_propose`；
+  - 支持 `pmos mcp --profile readonly|core|full` 暴露档位开关与权限等级真实交集过滤（`scripts/run_mcp.py` 委托统一 CLI 入口）。
+- **后续可选演进**：按需为经典桌面端补充缩略图网格画廊（默认星仪工坊已具备虚拟网格灯箱）。
 
 ### Phase 4（长期演进）：融合「白昼瓷釉星仪工坊」视觉规范
 - **目标**：对照 `docs/FRONTEND_CREATIVE_DESIGN_SPEC.md` 逐步演进 L0 星仪总览、灯箱浮片与版本对光尺体验。

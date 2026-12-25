@@ -99,9 +99,13 @@ class BackupCoverageReport(BaseModel):
     high_rated_unprotected_ids: list[str] = Field(default_factory=list)
     drifted_asset_ids: list[str] = Field(default_factory=list)
     missing_asset_ids: list[str] = Field(default_factory=list)
+    cas_corrupted_asset_ids: list[str] = Field(default_factory=list)
     latest_backup_at: str | None = None
+    latest_verified_at: str | None = None
+    primary_copy_present: bool = False
     has_secondary_copy: bool = False
     has_offsite_copy: bool = False
+    distinct_media_count: int = 0
     meets_3_2_1: bool = False
 
 
@@ -826,6 +830,7 @@ class BackupManager:
         high_rated_unprotected: list[str] = []
         drifted_ids: list[str] = []
         missing_ids: list[str] = []
+        cas_corrupted_ids: list[str] = []
         total = 0
 
         with self._db.read_connection() as conn:
@@ -855,7 +860,17 @@ class BackupManager:
                 sha = str(r["content_hash"] or "").strip().lower()
                 blob = cas.get_blob_path(sha) if len(sha) >= 4 else None
                 if blob is not None and blob.is_file():
-                    cas_backed += 1
+                    try:
+                        actual_cas_sha, _ = compute_file_sha256(blob)
+                    except OSError:
+                        actual_cas_sha = ""
+                    if actual_cas_sha == sha:
+                        cas_backed += 1
+                        continue
+                    # CAS 文件存在但内容哈希受损（含同长度字节篡改），绝不计作完好可恢复
+                    ref_drifted += 1
+                    drifted_ids.append(aid)
+                    cas_corrupted_ids.append(aid)
                     continue
 
                 # 尚未进 CAS，检查纯引用路径可读性与哈希匹配
@@ -891,15 +906,71 @@ class BackupManager:
 
         latest = self._db.query_one(
             """
-            SELECT created_at, secondary_path, offsite_path
+            SELECT created_at, verified_at, backup_path, secondary_path, offsite_path
             FROM backup_records
             WHERE status = 'completed'
             ORDER BY created_at DESC
             LIMIT 1
             """
         )
-        has_sec = bool(latest and str(latest["secondary_path"] or "").strip())
-        has_off = bool(latest and str(latest["offsite_path"] or "").strip())
+
+        def _check_existing_local_copy(raw_path: str) -> tuple[bool, str, str]:
+            text = (raw_path or "").strip()
+            if not text:
+                return False, "", ""
+            lowered = text.lower()
+            # 远程 URI 无法在本地离线读回核实，缺读回证据时不判为已核验存在
+            if lowered.startswith(("s3://", "r2://", "oss://", "cos://", "http://", "https://")):
+                return False, "", ""
+            p = Path(text)
+            try:
+                if not p.is_file():
+                    return False, "", ""
+                st = p.stat()
+                if st.st_size <= 0:
+                    return False, "", ""
+                resolved = str(p.resolve()).lower()
+                # 介质/卷标识：优先盘符/UNC 共享根，无盘符时取 st_dev
+                drive = p.resolve().drive.upper()
+                media_key = drive if drive else f"dev:{st.st_dev}"
+                return True, resolved, media_key
+            except OSError:
+                return False, "", ""
+
+        primary_ok, primary_res, primary_media = _check_existing_local_copy(
+            str(latest["backup_path"] or "") if latest else ""
+        )
+        sec_ok, sec_res, sec_media = _check_existing_local_copy(
+            str(latest["secondary_path"] or "") if latest else ""
+        )
+        off_ok, off_res, off_media = _check_existing_local_copy(
+            str(latest["offsite_path"] or "") if latest else ""
+        )
+
+        distinct_paths: set[str] = set()
+        distinct_media: set[str] = set()
+        if primary_ok:
+            distinct_paths.add(primary_res)
+            distinct_media.add(primary_media)
+        has_sec = bool(sec_ok and sec_res not in distinct_paths)
+        if has_sec:
+            distinct_paths.add(sec_res)
+            distinct_media.add(sec_media)
+        has_off = bool(off_ok and off_res not in distinct_paths and off_media != primary_media)
+        if has_off:
+            distinct_paths.add(off_res)
+            distinct_media.add(off_media)
+
+        # 3-2-1 硬标准：至少 3 份当前可读且路径互异的副本、至少 2 种独立介质/卷、含 1 份跨介质/异地副本
+        meets_321 = bool(
+            latest is not None
+            and primary_ok
+            and has_sec
+            and has_off
+            and len(distinct_paths) >= 3
+            and len(distinct_media) >= 2
+        )
+
         return BackupCoverageReport(
             scope=target_scope.value,
             total_current_versions=total,
@@ -911,10 +982,14 @@ class BackupManager:
             high_rated_unprotected_ids=high_rated_unprotected,
             drifted_asset_ids=drifted_ids,
             missing_asset_ids=missing_ids,
+            cas_corrupted_asset_ids=cas_corrupted_ids,
             latest_backup_at=str(latest["created_at"]) if latest else None,
+            latest_verified_at=str(latest["verified_at"]) if (latest and latest["verified_at"]) else None,
+            primary_copy_present=primary_ok,
             has_secondary_copy=has_sec,
             has_offsite_copy=has_off,
-            meets_3_2_1=bool(latest is not None and has_sec and has_off),
+            distinct_media_count=len(distinct_media),
+            meets_3_2_1=meets_321,
         )
 
     def protect_reference_assets_to_cas(
