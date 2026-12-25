@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.audit import AuditManager
 from app.core.config import NotionConfig
 from app.core.exceptions import ValidationError
-from app.core.models import SecurityClassification
+from app.core.models import SecurityClassification, ValidationStatus
 from app.notion.client import NotionAPIClient, NotionAuthError, NotionSyncError
 from app.notion.schemas import (
     NOTION_DATABASE_TITLES,
@@ -105,6 +105,74 @@ def _parse_iso_utc(raw: str) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+_NOTION_PREVIEW_LIMIT = 1900
+
+
+def _merge_notion_text_field(
+    props: dict[str, Any],
+    prop_name: str,
+    local_value: str,
+) -> tuple[str, bool, bool]:
+    """三方安全合并单个 Notion 文本字段。
+
+    返回 `(merged_value, changed, truncated_conflict)`：
+    - 若 `prop_name` 不在远端属性中：视为未传，保持 `local_value`。
+    - 若本地原文超过 1900 字（推送时被截断）：
+      * 远端仍等于本地 1900 字预览 -> 远端未改此字段，完整保留 `local_value` 逐字节不变；
+      * 远端不等于本地 1900 字预览 -> 禁止拿截断预览覆盖超长原文，返回 `truncated_conflict=True`。
+    - 若本地原文未超 1900 字：区分未改动与显式清空（远端传空串时清空为 ""）。
+    """
+    if prop_name not in props:
+        return local_value, False, False
+    remote_val = extract_property_text(props, prop_name)
+    if len(local_value) > _NOTION_PREVIEW_LIMIT:
+        pushed_preview = local_value[:_NOTION_PREVIEW_LIMIT]
+        if remote_val == pushed_preview:
+            return local_value, False, False
+        return local_value, False, True
+    if remote_val == local_value:
+        return local_value, False, False
+    return remote_val, True, False
+
+
+def _remote_content_differs_from_local_preview(
+    entity_type: NotionEntityType,
+    props: dict[str, Any],
+    local_row: sqlite3.Row,
+) -> bool:
+    """检测远端页面内容是否相对本地推送预览存在真实差异（用于同时间戳变更检测）。"""
+    if entity_type == NotionEntityType.PROJECTS:
+        if "Description" in props:
+            local_desc = str(local_row["description"] or "")
+            if extract_property_text(props, "Description") != local_desc[:_NOTION_PREVIEW_LIMIT]:
+                return True
+        if "Status" in props:
+            r_status = extract_property_text(props, "Status")
+            if r_status and r_status != str(local_row["status"] or ""):
+                return True
+        return False
+    if entity_type == NotionEntityType.KNOWLEDGE:
+        for prop_name, col_name in (
+            ("Content", "content"),
+            ("ApplicableConditions", "applicable_conditions"),
+            ("Limitations", "limitations"),
+        ):
+            if prop_name in props:
+                local_val = str(local_row[col_name] or "")
+                if extract_property_text(props, prop_name) != local_val[:_NOTION_PREVIEW_LIMIT]:
+                    return True
+        return False
+    return False
+
+
+def _check_cloud_egress_text(screener: SensitiveContentScreener, text: str) -> str | None:
+    """统一校验出站到 Notion 云端的文本（is_blocked 与 allow_cloud_sync=False 均拦截）。"""
+    res = screener.screen_text(text)
+    if res.is_blocked or not res.allow_cloud_sync:
+        return f"内容触发出站安全策略（{res.classification.value}）: {', '.join(res.findings)}"
+    return None
 
 
 def _is_remote_edited_after_baseline(remote_edited: str, saved_baseline: str) -> bool:
@@ -499,6 +567,20 @@ class NotionSyncEngine:
                 remote_edited = str(remote_page.get("last_edited_time") or "")
                 if expected_remote and remote_edited != expected_remote:
                     raise ValidationError("远端在核对后又有变动，请重新读取")
+                # 已有未解决冲突时，未显式强制本地权威则不得绕过冲突直接覆写远端
+                if (
+                    existing.sync_status == "conflict"
+                    and existing.local_fingerprint
+                    and not force_local_authoritative
+                ):
+                    self._save_comparison(entity_type, entity_id, remote_page)
+                    return {
+                        "state": "conflict",
+                        "entity_type": entity_type.value,
+                        "entity_id": entity_id,
+                        "remote_page_id": existing.remote_page_id,
+                        "reason": existing.last_error or "存在未解决的远端冲突，已拒绝覆盖",
+                    }
                 # 冲突检测：仅当远端编辑时间真正晚于上次同步基准且未显式强制覆盖时，标 conflict 并保护本地权威数据
                 if (
                     existing.remote_last_edited_time
@@ -630,10 +712,15 @@ class NotionSyncEngine:
                 for r in rows:
                     d = dict(r)
                     d["tech_stack"] = json.loads(d.get("tech_stack") or "[]")
+                    blocked_reason = _check_cloud_egress_text(
+                        self._screener,
+                        f"{d['name']}\n{d.get('description', '')}\n{d.get('progress_summary', '')}",
+                    )
                     results.append(
                         {
                             "entity_id": d["id"],
                             "updated_at": d["updated_at"],
+                            "blocked_reason": blocked_reason,
                             "properties": serialize_project_properties(d),
                         }
                     )
@@ -643,22 +730,22 @@ class NotionSyncEngine:
                     d = dict(r)
                     sec = SecurityClassification(d["security_classification"])
                     blocked_reason: str | None = None
+                    tag_rows = conn.execute(
+                        "SELECT tag FROM asset_tags WHERE asset_id = ?", (d["id"],)
+                    ).fetchall()
+                    tags = [tr["tag"] for tr in tag_rows]
                     if sec in (
                         SecurityClassification.SENSITIVE_EXCLUDED,
                         SecurityClassification.RESTRICTED,
                     ):
                         blocked_reason = f"安全分级为 {sec.value}，禁止云端同步"
                     else:
-                        text_check = self._screener.screen_text(
-                            f"{d['name']}\n{d['description']}\n{d['usage_instructions']}"
+                        tags_text = " ".join(tags)
+                        blocked_reason = _check_cloud_egress_text(
+                            self._screener,
+                            f"{d['name']}\n{d['description']}\n{d['usage_instructions']}\n"
+                            f"{d.get('user_attitude_note', '')}\n{tags_text}",
                         )
-                        if text_check.is_blocked:
-                            blocked_reason = f"文本含敏感凭据特征: {', '.join(text_check.findings)}"
-
-                    tag_rows = conn.execute(
-                        "SELECT tag FROM asset_tags WHERE asset_id = ?", (d["id"],)
-                    ).fetchall()
-                    tags = [tr["tag"] for tr in tag_rows]
 
                     rel_rows = conn.execute(
                         """
@@ -736,11 +823,9 @@ class NotionSyncEngine:
                         "SELECT asset_id FROM knowledge_assets WHERE knowledge_id = ?", (d["id"],)
                     ).fetchall()
                     d["source_asset_ids"] = [kr["asset_id"] for kr in ka_rows]
-                    text_check = self._screener.screen_text(f"{d['title']}\n{d['content']}")
-                    blocked = (
-                        f"知识内容含敏感特征: {', '.join(text_check.findings)}"
-                        if text_check.is_blocked
-                        else None
+                    blocked = _check_cloud_egress_text(
+                        self._screener,
+                        f"{d['title']}\n{d['content']}\n{d.get('applicable_conditions', '')}\n{d.get('limitations', '')}",
                     )
                     results.append(
                         {
@@ -752,14 +837,35 @@ class NotionSyncEngine:
                     )
             elif entity_type == NotionEntityType.VALIDATION_RECORDS:
                 rows = conn.execute(
-                    "SELECT * FROM validation_records ORDER BY created_at ASC"
+                    """
+                    SELECT vr.*, a.security_classification AS sec_cls
+                    FROM validation_records vr
+                    LEFT JOIN asset_versions av ON av.id = vr.asset_version_id
+                    LEFT JOIN assets a ON a.id = av.asset_id
+                    ORDER BY vr.created_at ASC
+                    """
                 ).fetchall()
                 for r in rows:
                     d = dict(r)
+                    sec_raw = d.get("sec_cls") or SecurityClassification.INTERNAL.value
+                    sec = SecurityClassification(sec_raw)
+                    blocked = (
+                        f"所属资产安全分级为 {sec.value}，禁止云端同步验证记录"
+                        if sec
+                        in (
+                            SecurityClassification.SENSITIVE_EXCLUDED,
+                            SecurityClassification.RESTRICTED,
+                        )
+                        else _check_cloud_egress_text(
+                            self._screener,
+                            f"{d.get('details', '')}\n{d.get('environment', '')}\n{d.get('evidence_uri', '')}",
+                        )
+                    )
                     results.append(
                         {
                             "entity_id": d["id"],
                             "updated_at": d["created_at"],
+                            "blocked_reason": blocked,
                             "properties": serialize_validation_properties(d),
                         }
                     )
@@ -767,10 +873,12 @@ class NotionSyncEngine:
                 rows = conn.execute("SELECT * FROM source_registry ORDER BY id ASC").fetchall()
                 for r in rows:
                     d = dict(r)
+                    blocked = _check_cloud_egress_text(self._screener, str(d.get("source_location") or ""))
                     results.append(
                         {
                             "entity_id": d["id"],
                             "updated_at": d.get("last_scanned_at") or "",
+                            "blocked_reason": blocked,
                             "properties": serialize_source_properties(d),
                         }
                     )
@@ -921,6 +1029,24 @@ class NotionSyncEngine:
     # ------------------------------------------------------------------
     # v2.0 受控双向同步：从 Notion 拉取远端非敏感变更 + 冲突裁决
     # ------------------------------------------------------------------
+    def _query_all_database_pages(self, db_id: str) -> list[dict[str, Any]]:
+        """循环读取 Notion 数据库全部分页，避免仅拉取第一页 100 条。"""
+        pages: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            resp = self._client.query_database(db_id, start_cursor=cursor, page_size=100)
+            batch = resp.get("results") or []
+            pages.extend(p for p in batch if isinstance(p, dict))
+            if not resp.get("has_more"):
+                break
+            next_cursor = resp.get("next_cursor")
+            if not next_cursor or str(next_cursor) in seen_cursors:
+                break
+            seen_cursors.add(str(next_cursor))
+            cursor = str(next_cursor)
+        return pages
+
     def pull_remote_changes(
         self,
         *,
@@ -931,11 +1057,7 @@ class NotionSyncEngine:
         actor: str = "notion_pull",
         accepted_page: dict[str, Any] | None = None,
     ) -> NotionPullReport:
-        """双向同步拉取：检测 Notion 远端页面修改。
-
-        - 若远端与本地均修改 -> 标记 `conflict`，保留本地权威数据绝不静默覆盖。
-        - 若仅远端修改且通过敏感筛查 -> 保留修订快照后安全更新本地记录，防止重复创建。
-        """
+        """双向同步拉取：三方字段级安全比对，严防 1900 字截断回写毁掉本地超长原文。"""
         if not self._client.has_token():
             raise NotionAuthError(
                 "Blocked by external authorization: 尚未配置 Notion Token，无法执行双向拉取"
@@ -955,8 +1077,7 @@ class NotionSyncEngine:
                 if accepted_page:
                     pages = [accepted_page]
                 else:
-                    resp = self._client.query_database(db_id)
-                    pages = resp.get("results") or []
+                    pages = self._query_all_database_pages(db_id)
             except NotionSyncError as exc:
                 errors.append(f"{et.value} 拉取失败: {exc}")
                 continue
@@ -978,20 +1099,43 @@ class NotionSyncEngine:
                     self._save_comparison(et, internal_uuid, page)
                     conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": "等待人工裁决"})
                     continue
-                if not accepted_page and mapping.remote_last_edited_time and not _is_remote_edited_after_baseline(
-                    remote_edited, mapping.remote_last_edited_time
-                ):
+
+                local_row = self._db.query_one(
+                    f"SELECT * FROM {et.value} WHERE id = ?", (internal_uuid,)
+                )
+                if local_row is None:
+                    continue
+                local_updated = str(local_row["updated_at"])
+                local_modified = bool(mapping.local_updated_at and local_updated > mapping.local_updated_at)
+
+                remote_time_advanced = (
+                    not mapping.remote_last_edited_time
+                    or _is_remote_edited_after_baseline(remote_edited, mapping.remote_last_edited_time)
+                )
+                if not accepted_page and not remote_time_advanced:
+                    if not local_modified and _remote_content_differs_from_local_preview(et, props, local_row):
+                        msg = f"{et.value} {internal_uuid} 在相同远端时间戳下检测到正文变化，已转入分歧队列待核对"
+                        self._upsert_mapping(
+                            entity_type=et,
+                            entity_id=internal_uuid,
+                            database_id=db_id,
+                            remote_page_id=page_id or mapping.remote_page_id,
+                            local_fingerprint=mapping.local_fingerprint,
+                            local_updated_at=local_updated,
+                            remote_last_edited_time=mapping.remote_last_edited_time,
+                            sync_status="conflict",
+                            retry_count=mapping.retry_count,
+                            last_error=msg,
+                            last_synced_at=mapping.last_synced_at,
+                        )
+                        self._save_comparison(et, internal_uuid, page)
+                        conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
+                        continue
                     skipped += 1
                     continue
 
                 if et == NotionEntityType.PROJECTS:
-                    local_row = self._db.query_one(
-                        "SELECT * FROM projects WHERE id = ?", (internal_uuid,)
-                    )
-                    if local_row is None:
-                        continue
-                    local_updated = str(local_row["updated_at"])
-                    if not accepted_page and mapping.local_updated_at and local_updated > mapping.local_updated_at:
+                    if not accepted_page and local_modified:
                         msg = f"项目 {internal_uuid} 本地与 Notion 远端双向均有改动，保留本地权威数据"
                         self._upsert_mapping(
                             entity_type=et,
@@ -1010,19 +1154,52 @@ class NotionSyncEngine:
                         conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
                         continue
 
-                    new_desc = extract_property_text(props, "Description")
-                    new_status = extract_property_text(props, "Status")
-                    screen = self._screener.screen_text(new_desc)
+                    merged_desc, desc_changed, desc_trunc_conflict = _merge_notion_text_field(
+                        props, "Description", str(local_row["description"] or "")
+                    )
+                    if desc_trunc_conflict:
+                        msg = (
+                            f"项目 {internal_uuid} 本地描述超过 Notion 1900 字预览上限，"
+                            "远端修改了截断预览，已拒绝截断回写并转入冲突队列"
+                        )
+                        self._upsert_mapping(
+                            entity_type=et,
+                            entity_id=internal_uuid,
+                            database_id=db_id,
+                            remote_page_id=page_id or mapping.remote_page_id,
+                            local_fingerprint=mapping.local_fingerprint,
+                            local_updated_at=local_updated,
+                            remote_last_edited_time=mapping.remote_last_edited_time,
+                            sync_status="conflict",
+                            retry_count=mapping.retry_count,
+                            last_error=msg,
+                            last_synced_at=mapping.last_synced_at,
+                        )
+                        self._save_comparison(et, internal_uuid, page)
+                        conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
+                        continue
+
+                    new_status = extract_property_text(props, "Status") if "Status" in props else ""
+                    valid_status = (
+                        new_status
+                        if new_status in {"active", "archived", "paused", "completed", "deprecated"}
+                        else str(local_row["status"])
+                    )
+                    status_changed = valid_status != str(local_row["status"])
+                    if not desc_changed and not status_changed:
+                        skipped += 1
+                        continue
+
+                    screen = self._screener.screen_text(merged_desc)
                     if screen.is_blocked:
                         blocked += 1
                         continue
                     now = _utc_iso()
-                    valid_status = new_status if new_status in {"active", "archived", "paused", "completed", "deprecated"} else local_row["status"]
 
                     def _apply_proj(conn: sqlite3.Connection) -> None:
                         changed = conn.execute(
                             "UPDATE projects SET description = ?, status = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
-                            (new_desc or local_row["description"], valid_status, now, internal_uuid, local_updated),
+                            (merged_desc, valid_status, now, internal_uuid, local_updated),
                         )
                         if not changed.rowcount:
                             raise ValidationError("本机内容已经变化，请重新核对")
@@ -1032,7 +1209,12 @@ class NotionSyncEngine:
                             action="notion.pull_project",
                             target_type="project",
                             target_id=internal_uuid,
-                            details={"remote_page_id": page_id, "remote_edited": remote_edited},
+                            details={
+                                "remote_page_id": page_id,
+                                "remote_edited": remote_edited,
+                                "desc_changed": desc_changed,
+                                "status_changed": status_changed,
+                            },
                         )
 
                     self._db.write_transaction(_apply_proj)
@@ -1057,13 +1239,7 @@ class NotionSyncEngine:
                     pulled += 1
 
                 elif et == NotionEntityType.KNOWLEDGE:
-                    local_row = self._db.query_one(
-                        "SELECT * FROM knowledge WHERE id = ?", (internal_uuid,)
-                    )
-                    if local_row is None:
-                        continue
-                    local_updated = str(local_row["updated_at"])
-                    if not accepted_page and mapping.local_updated_at and local_updated > mapping.local_updated_at:
+                    if not accepted_page and local_modified:
                         msg = f"知识 {internal_uuid} 本地与 Notion 远端双向均有改动，保留本地权威数据"
                         self._upsert_mapping(
                             entity_type=et,
@@ -1082,14 +1258,50 @@ class NotionSyncEngine:
                         conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
                         continue
 
-                    new_content = extract_property_text(props, "Content")
-                    new_cond = extract_property_text(props, "ApplicableConditions")
-                    new_lim = extract_property_text(props, "Limitations")
-                    screen = self._screener.screen_text(f"{new_content}\n{new_cond}\n{new_lim}")
+                    merged_content, content_changed, content_trunc_conflict = _merge_notion_text_field(
+                        props, "Content", str(local_row["content"] or "")
+                    )
+                    merged_cond, cond_changed, cond_trunc_conflict = _merge_notion_text_field(
+                        props, "ApplicableConditions", str(local_row["applicable_conditions"] or "")
+                    )
+                    merged_lim, lim_changed, lim_trunc_conflict = _merge_notion_text_field(
+                        props, "Limitations", str(local_row["limitations"] or "")
+                    )
+
+                    if content_trunc_conflict or cond_trunc_conflict or lim_trunc_conflict:
+                        msg = (
+                            f"知识 {internal_uuid} 本地超长字段超过 Notion 1900 字预览上限，"
+                            "已拒绝截断回写并转入冲突队列"
+                        )
+                        self._upsert_mapping(
+                            entity_type=et,
+                            entity_id=internal_uuid,
+                            database_id=db_id,
+                            remote_page_id=page_id or mapping.remote_page_id,
+                            local_fingerprint=mapping.local_fingerprint,
+                            local_updated_at=local_updated,
+                            remote_last_edited_time=mapping.remote_last_edited_time,
+                            sync_status="conflict",
+                            retry_count=mapping.retry_count,
+                            last_error=msg,
+                            last_synced_at=mapping.last_synced_at,
+                        )
+                        self._save_comparison(et, internal_uuid, page)
+                        conflicts.append({"entity_type": et.value, "entity_id": internal_uuid, "reason": msg})
+                        continue
+
+                    if not (content_changed or cond_changed or lim_changed):
+                        skipped += 1
+                        continue
+
+                    screen = self._screener.screen_text(f"{merged_content}\n{merged_cond}\n{merged_lim}")
                     if screen.is_blocked:
                         blocked += 1
                         continue
-                    now = _utc_iso()
+
+                    reset_status: ValidationStatus | None = None
+                    if content_changed and str(local_row["validation_status"]) == ValidationStatus.VERIFIED.value:
+                        reset_status = ValidationStatus.UNVERIFIED
 
                     def _apply_know(conn: sqlite3.Connection) -> None:
                         from app.classification.knowledge_manager import KnowledgeManager
@@ -1097,10 +1309,18 @@ class NotionSyncEngine:
                         if not current or current["updated_at"] != local_updated:
                             raise ValidationError("知识版本已变化，请重新核对")
                         KnowledgeManager(self._db, self._audit).update_knowledge(
-                            internal_uuid, content=new_content or local_row["content"],
-                            applicable_conditions=new_cond or local_row["applicable_conditions"],
-                            limitations=new_lim or local_row["limitations"],
-                            actor=actor, operation="update", change_reason="从 Notion 受控合入",
+                            internal_uuid,
+                            content=merged_content if content_changed else None,
+                            applicable_conditions=merged_cond if cond_changed else None,
+                            limitations=merged_lim if lim_changed else None,
+                            validation_status=reset_status,
+                            actor=actor,
+                            operation="update",
+                            change_reason=(
+                                "从 Notion 受控合入（正文已变更，验证状态重置为待复核）"
+                                if reset_status is not None
+                                else "从 Notion 受控合入"
+                            ),
                         )
 
                     self._db.atomic(_apply_know)
@@ -1154,12 +1374,16 @@ class NotionSyncEngine:
             return
         changes = []
         for field, prop in fields.items():
+            if prop not in data:
+                continue
             before = str(row[field] or "")
             after = extract_property_text(data, prop)
-            if after and before != after:
-                if self._screener.screen_text(before+"\\n"+after).is_blocked or len(before)+len(after)>60000:
+            if len(before) > _NOTION_PREVIEW_LIMIT and after == before[:_NOTION_PREVIEW_LIMIT]:
+                continue
+            if before != after:
+                if self._screener.screen_text(before + "\n" + after).is_blocked or len(before) + len(after) > 60000:
                     return
-                changes.append({"field":field,"before":before,"after":after})
+                changes.append({"field": field, "before": before, "after": after})
         def save(conn):
             conn.execute("INSERT OR REPLACE INTO notion_comparisons VALUES(?,?,?,?)", (
                 mapping.id, page.get("last_edited_time",""), row["updated_at"], json.dumps(changes,ensure_ascii=False)))

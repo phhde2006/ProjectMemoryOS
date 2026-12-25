@@ -24,6 +24,7 @@ from app.core.facets import (
     FACET_ORDER,
     AssetScope,
     classify_asset_facet,
+    expand_tag_category_aliases,
     filter_sub_tags,
     is_bulk_archive_asset,
     parse_facet,
@@ -265,7 +266,7 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "project_name", 45.0)
 
-            # 6. 标签维度检索（兼容纯标签名与 `分类:标签` / `项目:xxx` 精准匹配）
+            # 6. 标签维度检索（兼容纯标签名与 `分类:标签` / `项目:xxx`，对旧分类别名等价归一）
             def _resolve_tag_filter_ids(raw_tag: str) -> set[str]:
                 text = raw_tag.strip()
                 parsed = parse_tag_spec(text)
@@ -276,13 +277,15 @@ class SearchEngine:
                 )
                 if has_explicit_cat and parsed is not None:
                     t_val, c_val = parsed
+                    cat_aliases = expand_tag_category_aliases(c_val)
+                    ph = ",".join("?" for _ in cat_aliases)
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT DISTINCT asset_id
                         FROM asset_tags
-                        WHERE LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)
+                        WHERE LOWER(tag) = LOWER(?) AND LOWER(category) IN ({ph})
                         """,
-                        (t_val, c_val),
+                        (t_val, *cat_aliases),
                     ).fetchall()
                 else:
                     rows = conn.execute(
@@ -333,7 +336,7 @@ class SearchEngine:
                 for aid in matched:
                     _add_reason(aid, "relationship", 55.0)
 
-            # 8. 结构化属性过滤（类型、验证状态、最低可复用评分、用户权重评分）
+            # 8. 结构化属性过滤（类型、验证状态、最低可复用评分、用户权重评分、可见性与避雷过滤）
             if (
                 query.asset_type is not None
                 or query.validation_status is not None
@@ -341,6 +344,8 @@ class SearchEngine:
                 or query.min_user_rating is not None
                 or query.max_user_rating is not None
                 or query.only_rated
+                or query.exclude_restricted
+                or query.exclude_caution
             ):
                 clauses: list[str] = []
                 params: list[Any] = []
@@ -361,6 +366,11 @@ class SearchEngine:
                 if query.max_user_rating is not None:
                     clauses.append("user_rating <= ?")
                     params.append(int(query.max_user_rating))
+                if query.exclude_restricted:
+                    clauses.append("security_classification IN ('public', 'internal')")
+                if query.exclude_caution:
+                    clauses.append("(user_rating IS NULL OR user_rating > 1)")
+                    clauses.append("validation_status != 'rejected'")
                 rows = conn.execute(
                     f"SELECT id FROM assets WHERE {' AND '.join(clauses)}",
                     tuple(params),
@@ -570,8 +580,20 @@ class SearchEngine:
             except sqlite3.OperationalError as exc:
                 self._logger.warning("FTS5 查询回退至子串匹配", extra={"error": str(exc)})
 
-        # 子串匹配增强（覆盖 CJK 片段与精确子串）
+        # 子串匹配增强（覆盖 CJK 片段、精准常用同义词与精确子串，控制查询次数避免长句放大）
+        _cjk_query_aliases: dict[str, tuple[str, ...]] = {
+            "科研插图": ("论文图例", "科研绘图", "散点", "图表"),
+            "学术配图": ("论文图例", "按数据选图", "科研"),
+            "人物立绘": ("立绘", "角色", "海报"),
+            "幻灯片": ("演示文稿", "PPT"),
+            "可编辑矢量插图": ("矢量图", "SVG"),
+        }
         fallback_patterns = [raw_text] if _CJK_RE.search(raw_text) else []
+        for alias_key, expanded in _cjk_query_aliases.items():
+            if alias_key in raw_text:
+                for exp_term in expanded:
+                    if exp_term not in fallback_patterns:
+                        fallback_patterns.append(exp_term)
         for term in like_terms:
             if term not in fallback_patterns:
                 fallback_patterns.append(term)
@@ -590,7 +612,7 @@ class SearchEngine:
                OR LOWER(COALESCE(t.tag, '')) LIKE LOWER(?)
         """
 
-        for pattern_term in fallback_patterns[:8]:
+        for pattern_term in fallback_patterns[:6]:
             like_param = f"%{pattern_term}%"
             rows = conn.execute(like_sql, (like_param,) * 7).fetchall()
             for row in rows:
@@ -598,16 +620,16 @@ class SearchEngine:
                 matched_ids.add(aid)
                 add_reason(aid, "text_substring", 25.0 if pattern_term == raw_text else 20.0)
 
-        # 中文无空格组合词增强（如 "品牌海报" -> 命中同时包含 "品牌" 与 "海报" 的资产）
+        # 中文无空格组合词增强（如 "品牌海报" -> 命中同时包含 "品牌" 与 "海报" 的资产，控制长句 LIKE 次数）
         cjk_runs = re.findall(r"[\u4e00-\u9fff]{4,}", raw_text)
-        for run in cjk_runs[:3]:
+        for run in cjk_runs[:2]:
             bigrams: list[str] = []
-            for idx in range(len(run) - 1):
+            for idx in range(0, len(run) - 1, 2 if len(run) > 6 else 1):
                 bg = run[idx : idx + 2]
                 if bg not in bigrams:
                     bigrams.append(bg)
             bigram_hits: dict[str, int] = {}
-            for bg in bigrams[:10]:
+            for bg in bigrams[:5]:
                 like_param = f"%{bg}%"
                 rows = conn.execute(like_sql, (like_param,) * 7).fetchall()
                 for row in rows:

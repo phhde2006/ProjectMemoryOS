@@ -218,6 +218,9 @@ class MemoryManager:
                 "外部 Agent 或自动化流程未经用户显式确认，不可直接写入 user_stated (A 级) 记忆；"
                 "请使用 ai_inferred 或 source_backed"
             )
+        # 红线：B 级（source_backed）必须绑定可定位的来源引用，缺失来源自动退回 ai_inferred（C/D 级）
+        if ver == MemoryVerificationStatus.SOURCE_BACKED and not source_id.strip():
+            ver = MemoryVerificationStatus.AI_INFERRED
         if ver == MemoryVerificationStatus.AI_INFERRED:
             confidence = min(float(confidence), 0.75)
 
@@ -332,6 +335,8 @@ class MemoryManager:
             params.append(exp.value)
         elif not include_inactive:
             clauses.append("expiration_status IN ('active', 'expiring_soon')")
+            clauses.append("(expires_at IS NULL OR expires_at = '' OR expires_at > ?)")
+            params.append(_utc_iso())
         if min_confidence is not None:
             clauses.append("confidence >= ?")
             params.append(float(min_confidence))

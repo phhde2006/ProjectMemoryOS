@@ -94,6 +94,7 @@ TAG_CATEGORY_ALIASES: dict[str, str] = {
     "problem": TagCategory.ISSUE.value,
     "error": TagCategory.ISSUE.value,
     "问题": TagCategory.ISSUE.value,
+    "问题/bug": TagCategory.ISSUE.value,
     "故障": TagCategory.ISSUE.value,
     "缺陷": TagCategory.ISSUE.value,
     "bug名": TagCategory.ISSUE.value,
@@ -109,6 +110,7 @@ TAG_CATEGORY_ALIASES: dict[str, str] = {
     "tech": TagCategory.TOPIC.value,
     "domain": TagCategory.TOPIC.value,
     "主题": TagCategory.TOPIC.value,
+    "主题/技术": TagCategory.TOPIC.value,
     "技术": TagCategory.TOPIC.value,
     "领域": TagCategory.TOPIC.value,
     "general": TagCategory.GENERAL.value,
@@ -136,6 +138,19 @@ def normalize_tag_category(raw_category: str | None) -> str:
     if mapped:
         return mapped
     return cleaned.lower()
+
+
+def expand_tag_category_aliases(raw_category: str | None) -> tuple[str, ...]:
+    """返回与给定标签分类等价的全部标准值与历史存储别名（全小写去重），用于 SQL 兼容匹配。"""
+    canonical = normalize_tag_category(raw_category)
+    aliases: list[str] = [canonical]
+    for alias, target in TAG_CATEGORY_ALIASES.items():
+        if target == canonical and alias not in aliases:
+            aliases.append(alias)
+    raw_low = (raw_category or "").strip().lower()
+    if raw_low and raw_low not in aliases:
+        aliases.append(raw_low)
+    return tuple(aliases)
 
 
 def parse_tag_spec(

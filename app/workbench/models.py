@@ -327,8 +327,28 @@ class Snapshot(Data):
     grade: Literal["A", "B", "C", "D"] | None
 
 
-Facet = Literal["image", "svg", "slides", "model", "skill", "other"]
+Facet = Literal[
+    "skill_code",
+    "paper_chart",
+    "svg",
+    "model_3d",
+    "image",
+    "design_pack",
+    "slides",
+    "data_doc",
+    "video",
+    "model",
+    "skill",
+    "other",
+]
 PreviewKind = Literal["raster", "excerpt", "none"]
+
+
+class TagItem(Data):
+    id: Id
+    tag: str
+    category: str
+    label: str
 
 
 class Tile(Item):
@@ -348,6 +368,7 @@ class Tile(Item):
 class Specimen(Tile):
     description: str
     tags: list[str]
+    tag_items: list[TagItem] = Field(default_factory=list)
     usage_instructions: str
     rated_at: Time | None = None
     related: list[Hit]
@@ -362,6 +383,7 @@ class AssetPatch(Patch):
     clear_user_rating: bool | None = None
     add_tags: list[Name] | None = None
     remove_tags: list[Name] | None = None
+    remove_tag_ids: list[Id] | None = None
     replace_tags: list[Name] | None = None
 
 

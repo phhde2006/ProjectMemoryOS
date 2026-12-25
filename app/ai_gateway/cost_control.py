@@ -35,14 +35,19 @@ _MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.5-pro": (1.25, 10.00),
     "text-embedding-004": (0.02, 0.0),
 }
-_DEFAULT_PRICING_USD_PER_1M = (2.00, 8.00)
+_DEFAULT_PRICING_USD_PER_1M = (5.00, 15.00)
+_BUDGET_SAFETY_MULTIPLIER = 1.35
+
+
+def is_known_model_pricing(model: str) -> bool:
+    return model.strip().lower() in _MODEL_PRICING_USD_PER_1M
 
 
 def estimate_tokens_from_text(text: str) -> int:
-    """轻量字符估算（保守偏高，避免超预算）。"""
+    """轻量字符估算（保守偏高，按中文/多字节友好估算，避免超预算）。"""
     if not text:
         return 0
-    return max(1, int(len(text) / 3) + 64)
+    return max(1, int(len(text) / 2) + 128)
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
@@ -345,7 +350,14 @@ class CostController:
                 provider=provider,
             )
 
-        planned_cost = estimate_cost_usd(model, estimated_input_tokens, expected_output_tokens)
+        planned_cost = round(
+            estimate_cost_usd(model, estimated_input_tokens, expected_output_tokens)
+            * _BUDGET_SAFETY_MULTIPLIER,
+            8,
+        )
+        # 余额不足保守最小预留底线（含已知/未知价格保护）时直接提前拦截，防止单次超出日/月硬上限
+        if not is_known_model_pricing(model):
+            planned_cost = max(planned_cost, 0.05)
         now = datetime.now(timezone.utc)
         day_prefix = now.strftime("%Y-%m-%d")
         month_prefix = now.strftime("%Y-%m")

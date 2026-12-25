@@ -1,9 +1,9 @@
 # Project Memory OS 项目汇报文档（PROJECT_REPORT.md）
 
-> 当前版本：**v2.1.0（Project Memory OS 2.1 —— Personal Memory & Cognitive OS，含人际关系表、Phase B1 暖灰纸感工作站精修、三端自动同步备份组件及 Windows 独立安装包/便携版分发体系）**  
-> 交付状态划分：**本地六层核心底座、无损迁移 `001`–`007`、多源文档/网页/聊天/历史项目摄取、Obsidian 9 目录 Vault 双向同步（含 Galaxy View 3D 星团与 `04-People/` 单向导出）、9 步 LLM Wiki 引擎、Personal Knowledge Model（5 子模块 + A/B/C/D 分级与防自动升级红线 + 高敏审批队列）、人际关系表（Personal CRM + 互动时间线）、知识图谱与冲突检测、日报/周报复盘与三端低风险自动守护（Obsidian / Notion / D 盘加密备份）、FastMCP 39 工具跨 AI 共享记忆、FastAPI `/api/v1` 统一记忆 REST API、Notion 受控双向同步与时间基准修复、PySide6 15 视图桌面端（方案 B1「暖灰纸感工作站」+ 5 组线性图标导航 + Toast + 三端自动同步灾备卡片）、Windows 独立安装向导 `.exe` + 绿色便携版 `.zip` 打包体系、以及 D 盘默认/自定义 3-2-1 AES-256-GCM 加密备份与隔离灾难恢复演练均为 `Verified`；OpenAI GPT API、Google Gemini API 线上实连为 `Not yet configured`（所有适配器与 2.0 协议已通过 Mock 自动化全覆盖验证，待用户通过桌面端 Windows DPAPI 安全录入）**  
-> 生产库零丢失实测状态：迁移 `001`–`007` 全部应用、`PRAGMA integrity_check = ok`、CAS 物理对象 100% 完好、Notion 冲突清零（0 冲突）、Obsidian Vault 双向同步 0 冲突，并已完成 D 盘最新 AES-256-GCM 加密校验备份（`db=ok`）、`v2.1.0` 独立安装包/便携包沙盒实测及 3,406 条资产 9 大业务分类与 AI 精简调用层实库只读验收。  
-> 最后更新：2026-12-24
+> 当前版本：**v2.1.0 + Unreleased 主分支安全与架构加固（Project Memory OS 2.1 —— Personal Memory & Cognitive OS，含白昼瓷釉星仪工坊、经典 B1 暖灰纸感工作站、资产 9 分类/评分/多维标签、统一出站与防自证护栏、MCP 极简三档位与 Windows 独立安装包分发体系）**  
+> 交付状态划分：**本地六层核心底座、无损迁移 `001`–`015`、多源摄取、Obsidian 9 目录 Vault 双向同步与分歧裁决（含 Galaxy View 3D 星团与 `04-People/` 单向导出）、9 步 LLM Wiki 引擎、Personal Knowledge Model（5 子模块 + A/B/C/D 防自动升级红线 + 过期过滤 + 高敏审批）、人际关系表（Personal CRM + 互动时间线）、知识图谱与冲突检测、三端低风险自动守护、FastMCP 2.0（`readonly`/`core`/`full` 三档 + 权限交集过滤 + 服务端 Skill Hub + 统一出站守卫）、FastAPI `/api/v1` 回环接口、Notion 受控云端镜像（超长正文防截断合并、分页拉取与路径脱敏）、白昼星仪工坊与 PySide6 经典 15 视图（双端同源 9 分类与精确标签编辑）、以及 AES-256-GCM 加密备份与脱盘恢复覆盖审计均为 `Verified`（140/140 pytest + `workbench/smoke.py` PASS）；OpenAI GPT API、Google Gemini API 线上实连与异地 3-2-1 外部副本仍为 `Not yet configured`（所有适配器、输出上限与预算发前拦截均已通过 Mock 自动化全覆盖验证）。**  
+> 生产库零丢失实测状态：迁移 `001`–`015` 全部应用、`PRAGMA integrity_check = ok`、精选库 4★+ 高星纯引用已全部安全托管进 CAS（`high_rated_unprotected_ids = []`）、全量 140 项隔离测试与星仪离屏冒烟测试 100% 通过。  
+> 最后更新：2026-12-25
 
 ---
 
@@ -19,10 +19,10 @@ flowchart TB
     end
 
     subgraph L5["L5 跨 AI 交互与云端同步层"]
-        BR["DesktopServiceBridge (零直连 SQL 边界 / 凭据全脱敏)"]
-        MCP["FastMCP Server 2.0 (app/mcp: 39 工具 + 4 级权限 + 零破坏删除)"]
+        BR["工作台 QWebChannel/ASGI & 经典 DesktopServiceBridge (零直连 SQL 边界)"]
+        MCP["FastMCP Server 2.0 (app/mcp: readonly/core/full + 权限交集过滤 + 内置 Skill Hub)"]
         API["FastAPI 统一记忆 REST API (app/api: 127.0.0.1 /api/v1 + DPAPI 鉴权)"]
-        NOTION["NotionSyncEngine 2.0 (app/notion: 6 库双向推拉 + UTC 基准防误判 + 重试队列)"]
+        NOTION["NotionSyncEngine 2.0 (app/notion: 受控云端镜像 + 超长正文防截断合并 + 冲突拦截)"]
     end
 
     subgraph Runtime["运行时装配与后台任务层"]
@@ -43,9 +43,9 @@ flowchart TB
 
     subgraph L3["L3 外部官方 AI 网关与安全层（无本地大模型）"]
         CRED["CredentialManager (Windows DPAPI 加密隔离库)"]
-        SCR["SensitiveContentScreener (路径 + 内容双层敏感拦截)"]
-        GW["AIGateway 2.0 (运行时切模型 + 2.0 五类任务 Schema + 有界重试)"]
-        COST["TokenTracker & CostController (日/月硬预算锁)"]
+        SCR["SensitiveContentScreener & EgressGuard (双层敏感筛查 + 统一出站守卫)"]
+        GW["AIGateway 2.0 (运行时切模型 + 1.0/2.0 对齐 Schema + 显式输出上限 + 有界重试)"]
+        COST["TokenTracker & CostController (日/月硬预算发前保守拦截)"]
         OAI["OpenAIProvider (GPT 官方 REST / 兼容扩展)"]
         GEM["GeminiProvider (Google Gemini 官方 REST)"]
     end
@@ -58,7 +58,7 @@ flowchart TB
 
     subgraph L2["L2 权威混合存储与 3-2-1 加密灾备层"]
         DB["DatabaseManager (SQLite WAL + 串行写队列 + 热备)"]
-        MIG["MigrationRunner (001-007 非破坏性迁移 + SHA-256 防篡改)"]
+        MIG["MigrationRunner (001-015 非破坏性迁移 + SHA-256 防篡改)"]
         CAS["ContentAddressedStorage (SHA-256 不可变原始证据库)"]
         VAULT["VaultManager (app/vault: Obsidian 9 目录双向同步 + 冲突检测)"]
         BAK["BackupManager (app/backup: AES-256-GCM 密钥分离 + D 盘默认/自定义路径 + 隔离恢复)"]
@@ -119,22 +119,22 @@ flowchart TB
 | 模块 / 文件 | 核心职责 |
 | --- | --- |
 | `pyproject.toml`, `app/__init__.py`, `app/cli.py` | `v2.1.0` 项目元数据、统一多命令分发入口 `pmos`（供冻结二进制 `pmos.exe` 使用）与 7 个专项 CLI 入口（`pmos-init` / `pmos-doctor` / `pmos-api` / `pmos-mcp` / `pmos-desktop` / `pmos-search` / `pmos-backup`）。 |
-| `migrations/001`–`005_*.sql` & `006_personal_memory_os_v2.sql` | 非破坏性版本化 SQLite 迁移（`001`–`005` 校验和严禁篡改）；`006` 无损新增 `source_materials`、`personal_memories`（含 FTS5 虚拟表）、`memory_revisions`、`knowledge_revisions`、`knowledge_conflicts`、`people_entities`、`review_reports`、`vault_sync_state`、`pending_approvals`、`automation_rules` 10 张表并向 `projects`/`knowledge`/`knowledge_relations` 追加 2.0 扩展列。 |
+| `migrations/001`–`015_*.sql` | 非破坏性版本化 SQLite 迁移（历史迁移 SHA-256 校验和严禁篡改）：`001`–`005` 资产与备份基础、`006` PKM 2.0 核心 10 表、`007` 人际关系表、`008`–`014` 白昼星仪工坊事件/审批/Wiki/活动/Vault 基线/AI 逐次计费/Inbox 备份范围、`015` 资产 1~5 星主观评分与态度评语。 |
 | `app/core/config.py`, `models.py`, `facets.py`, `project_manager.py`, `job_manager.py`, `container.py`, `diagnostics.py`, `logging_config.py` | 强类型配置加载（新增 `ObsidianConfig`、`MemoryConfig`、`AutomationConfig` 与 `PMOS_VAULT_DIR`）、统一 9 大中文业务分类与作用域分舱及 AI 精简投影底座（`facets.py`）、项目 2.0 结构化字段、15 类持久化后台任务调度、运行时服务容器、健康自检与脱敏诊断包导出、全链路 JSONL 日志自动脱敏。 |
 | `app/storage/*` & `app/retrieval/*` | SQLite WAL + 串行写队列 + 在线热备、SHA-256 防篡改迁移器、CAS 不可变原始文件库、FTS5 + 中文双字词元联合检索。 |
 | `app/ingestion/*` | **2.0 L1 多源摄取层**：`document_parser.py`（OOXML 原生解析 DOCX/PPTX/XLSX、PDF `pypdf`/纯 Python 回退、HTML/Markdown/纯文本）、`web_clipper.py`（超时/重试网页正文抽取）、`chat_importer.py`（ChatGPT `conversations.json` / 通用 JSON / Markdown 对话导入）、`project_importer.py`（复用排除规则的历史项目只读归档）。 |
 | `app/discovery/*` & `app/github/client.py` | 本地受信任目录注册、敏感/噪声排除引擎、只读初始/增量扫描、Watchdog 实时监控、候选队列、个人视觉资产中文策展器、GitHub Level 1–3 公开/私有仓库只读选择性分析。 |
-| `app/security/*` & `app/ai_gateway/*` | Windows DPAPI 凭据隔离与双层敏感内容筛查；**2.0 L3 外部官方 AI 网关**（仅支持 OpenAI GPT / Google Gemini 及 OpenAI 兼容外部 REST，绝无本地模型）：新增 `WIKI_EXTRACT` / `RELATION_IDENTIFY` / `CONFLICT_DETECT` / `MEMORY_EXTRACT` / `PERIODIC_REVIEW` 5 类 2.0 任务 Schema、运行时模型切换（`switch_provider_model`）、预算护栏与有界重试。 |
+| `app/security/*` & `app/ai_gateway/*` | Windows DPAPI 凭据隔离、双层敏感内容筛查与 **统一出站守卫（`egress.py`）**；**2.0 L3 外部官方 AI 网关**（仅支持 OpenAI GPT / Google Gemini 及 OpenAI 兼容外部 REST，绝无本地模型）：按任务动态对齐 `1.0`/`2.0` Schema、显式输出 Token 上限（`max_tokens`/`maxOutputTokens`）、完整 Prompt 预算发前保守拦截、运行时模型切换（`switch_provider_model`）与有界重试。 |
 | `app/classification/*` & `app/graph/*` | 6 维价值评估、9 类版本级验证隔离、7 阶段准入流水线；**2.0 知识库升级**：修订版本历史与回滚、严格 7 类带强制 `evidence` 关系（`RELATED_TO` / `DEPENDS_ON` / `PART_OF` / `CONTRADICTS` / `SUPPORTS` / `DERIVED_FROM` / `APPLIED_IN`）、冲突台管理；`app/graph/knowledge_graph.py` 提供全局/邻域图谱投影、关系路径与 Mermaid 导出。 |
 | `app/memory/*` | **2.0 L4 个人知识模型**：`models.py`、`memory_manager.py`（5 子模块 `Identity`/`Goals`/`Preferences`/`Experiences`/`Decisions`、10 必填字段、A/B/C/D 确信分级、**严禁 AI 推断自动升级 `user_stated`**、高敏修改入 `pending_approvals` 审批队列、合并/过期/撤销/回滚、来源追踪与纠错联动）、`reviews.py`（日报/周报复盘生成与 Vault 导出）。 |
 | `app/vault/*` | **2.0 L2 Obsidian Vault 引擎**：`markdown_io.py`（YAML Frontmatter 与 Markdown 安全读写）与 `vault_manager.py`（9 目录与模板/`Homepage.md`/`Knowledge-Map.md` 初始化、SQLite→Vault 导出、`sync_from_vault` 受控反向同步与三方哈希冲突检测）。 |
 | `app/wiki/*` & `app/automation/*` | **2.0 L4 认知与自动化层**：`app/wiki/engine.py` 实现 9 步 LLM Wiki 流水线（支持外部官方 API 与透明可观测的离线确定性回退）与 `process_inbox()` 收件箱自动处理；`app/automation/scheduler.py` 提供 5 项默认开启的低风险规则与高风险操作硬阻断。 |
-| `app/mcp/*` & `app/api/*` | **2.0 L5 跨 AI 共享接口层**：FastMCP 保留 19 个 v1.0 工具 + 新增 15 个 v2.0 工具 = **34 个标准化工具**（零破坏性删除工具、4 级权限与审计回滚）；FastAPI `/api/v1` 回环 REST 接口完整覆盖记忆/知识/图谱/冲突/Wiki/Inbox/Vault/复盘/审批/自动化/Notion 拉取/模型切换。 |
-| `app/notion/*` & `app/backup/*` | **2.0 Notion 双向同步**：支持数据库查询、远端变更拉取（`pull_remote_changes`）、字段级冲突检测与人工裁决（`resolve_conflict`）、可选个人记忆镜像与缺 Token 保护；**3-2-1 加密灾备**：AES-256-GCM 密钥分离加密、默认 `D:\ProjectMemoryOSBackups` 并支持单次/持久切换路径、防路径穿越隔离恢复。 |
-| `app/desktop/*` | **2.0 L6 原生中文桌面端（PySide6-Essentials · 方案 B1「暖灰纸感工作站」）**：`DesktopServiceBridge` 严格零直连 SQL 边界；`tokens.py` + `theme.py` + `icons.py` + `nav_delegate.py` + `rich_text.py` + `widgets.py` + `widgets_autosync.py`；**15 大导航视图**（5 组分组导航 + 17 枚线性 SVG 图标 + 系统运维折叠 + 待处理徽章 + Toast 轻提示 + 仪表盘三端自动同步与灾备组件 + 人际关系表 4 列头像圆点表与语义色边画像 + 个人记忆可信度分布条 + 资产 Chip 筛选与 16:10 高 DPI 预览）。 |
+| `app/mcp/*` & `app/api/*` | **2.0 L5 跨 AI 共享接口层**：FastMCP 支持 `readonly`（3 只读核心工具）/ `core`（3 读 + 1 幂等提议）/ `full`（39 个规范工具）三档 profile 并按 `permission_level` 真实过滤暴露面（`read` 仅见 20 只读工具，零破坏性删除工具）；内置 4 套服务端 Skill Hub（`pmos://skills/*`）、5 类只读 Resources 与 3 个 Prompts；统一经 `app/security/egress.py` 出站守卫；FastAPI `/api/v1` 回环 REST 接口完整覆盖全部 2.0 能力。 |
+| `app/notion/*` & `app/backup/*` | **2.0 Notion 受控云端镜像**：支持分页全量查询（`next_cursor`）、三方字段级防截断合并（超 1,900 字正文不覆写、清空语义明确、同时间戳正文分歧拦截、知识实质改写重置 `verified`）、本机路径云端脱敏与缺 Token 保护；**加密灾备与覆盖审计**：AES-256-GCM 密钥分离加密、默认 `D:\ProjectMemoryOSBackups`、`audit_recovery_coverage()` 脱盘恢复覆盖率体检、`protect_reference_assets_to_cas()` 选择性托管与防路径穿越隔离恢复。 |
+| `app/desktop/*` & `app/workbench/*` & `workbench/*` | **双前端工作台**：默认入口为 **白昼瓷釉星仪工坊**（PySide6 WebEngine + QWebChannel 进程内 ASGI + React/TS 离线资源 `workbench.rcc`，复用 `facets.py` 9 大业务分类与 `curated` 作用域、支持星级评分与按 `tag_id` 精确删标）；`--classic` 保留 **暖灰纸感经典工作站（15 视图）** 用于凭据配置、恢复与低频运维（`DesktopServiceBridge` 零直连 SQL 边界）。 |
 | `packaging/*`, `scripts/*`, `config/*` | Windows 独立打包配置（`packaging/entry_desktop.py`、`entry_cli.py`、`pmos.spec`、`pmos_installer.iss`）、一键发版脚本（`scripts/build_release.ps1`，含纯净度安全门禁与 SHA-256 生成）、PowerShell 5.1 兼容一键安装与多模式启动脚本（`install.ps1` / `start.ps1`）、无黑框桌面启动脚本（`launch_desktop.vbs` / `create_desktop_shortcut.ps1`）、运维工具（`doctor.py`、`backup_tool.py` 等）、5 份强类型 YAML 配置与 4 份 MCP 客户端模板。 |
 | `PROJECT_REPORT.md`, `README.md`, `CHANGELOG.md`, `docs/*.md` | 项目中文总汇报、全新重写 `README.md`、根目录与 `docs/` 同步 `CHANGELOG.md`、第一性原则与演进计划（`FIRST_PRINCIPLES_AND_PLAN.md`）、给 AI 看的操作说明（`AI_AGENT_PLAYBOOK.md`）、2.0 全套架构/迁移/API/MCP/Schema/测试/部署/使用/灾备文档及全部外部接入与排障指南。 |
-| `tests/*.py` | 28 个全隔离自动化测试模块，共 **128 项测试用例**（全部在隔离临时目录运行，零污染生产库）。 |
+| `tests/*.py` | 31 个全隔离自动化测试模块，共 **140 项测试用例**（全部在隔离临时目录运行，零污染生产库）。 |
 
 ---
 
@@ -162,7 +162,7 @@ flowchart TB
 
 ```text
 跨 AI 客户端 (ChatGPT / Gemini / Codex / OpenCode / Antigravity)
-  -> FastMCP Server 2.0 (34 工具 / 4 级权限校验) 或 FastAPI /api/v1 (127.0.0.1 + DPAPI 鉴权)
+  -> FastMCP Server 2.0 (readonly 3 工具 / core 4 工具 / full 39 工具，按 profile 与 4 级权限真实交集过滤) 或 FastAPI /api/v1 (127.0.0.1 + DPAPI 鉴权)
   -> PersonalMemoryManager
        |-- memory_search / memory_read -> 跨 AI 共享同一份权威个人记忆（带 A/B/C/D 确信等级与来源）
        |-- memory_create / memory_update:
@@ -190,12 +190,12 @@ BackupManager 2.0
   -> restore_backup(): 校验防路径穿越 + 解密认证标签 + 全量还原并逐文件 SHA-256 / SQLite 完整性校验
 ```
 
-### 3.4 PySide6 14 视图桌面端与运维诊断链
+### 3.4 双入口桌面端（星仪工坊 & 经典 15 视图）与运维诊断链
 
 ```text
-Windows 桌面快捷方式 (launch_desktop.vbs -> 原生 pythonw.exe 零黑框) / start.ps1 -Mode desktop|all|api|mcp|doctor
-  -> PySide6 MainWindow (14 导航视图: 仪表盘 / 个人记忆中心 / 知识库 / 知识图谱 / 项目库 / 资产库 / 智能检索 / 数据源与 GitHub / 后台任务 / AI 模型与成本 / Agent·MCP·Vault / Notion 同步 / 备份中心 / 系统设置与日志)
-  -> DesktopServiceBridge (严格零直连 SQL 边界，全量接口脱敏)
+scripts/run_desktop.py / pmos desktop / launch_desktop.vbs
+  |-- 默认入口: WorkbenchWindow (qrc:///workbench/index.html -> QWebChannel -> 进程内私有 ASGI -> app/workbench/*)
+  |-- 经典回退 (--classic): PySide6 MainWindow (15 导航视图 -> DesktopServiceBridge 严格零直连 SQL 边界)
   -> MemoryOSRuntime -> 各核心服务 & BackgroundJobManager & DiagnosticService
 ```
 
@@ -203,7 +203,7 @@ Windows 桌面快捷方式 (launch_desktop.vbs -> 原生 pythonw.exe 零黑框) 
 
 ## 4. 测试用例
 
-### 4.1 自动化测试覆盖总表（28 个测试模块、128 项用例，含最新新增）
+### 4.1 自动化测试覆盖总表（31 个测试模块、140 项用例，含最新新增）
 
 | 测试文件 | 覆盖类别与关键验证点 | 用例数 | 状态 |
 | --- | --- | ---: | :---: |
@@ -218,7 +218,7 @@ Windows 桌面快捷方式 (launch_desktop.vbs -> 原生 pythonw.exe 零黑框) 
 | `tests/test_archiving_and_validation_m4.py` | 自动归档 M4：7 阶段准入、V1 验证绝不污染 V2、AI 知识防伪验证 | 3 | PASS |
 | `tests/test_jobs.py` | 后台任务：持久化、幂等、进度、有界重试、AI 并发=1、协作取消、重启恢复 | 6 | PASS |
 | `tests/test_api.py` | REST API v1：回环守卫拒绝 `0.0.0.0`、401 鉴权、Bearer & X-API-Key、密钥零泄露 | 4 | PASS |
-| `tests/test_mcp.py` | MCP Server：34 工具 Schema 与零破坏工具断言、4 级权限矩阵、双客户端并发、真实 `stdio` 子进程 E2E | 5 | PASS |
+| `tests/test_mcp.py` | MCP Server：full 39 工具与按权限真实过滤断言、4 级权限矩阵、双客户端防自证独立复验、真实 `stdio` 子进程 E2E | 5 | PASS |
 | `tests/test_desktop.py` | 桌面冒烟：14 视图 UI 零直连 SQLite 静态扫描、离屏渲染、预览/校验、零明文密钥、可见错误横幅 | 3 | PASS |
 | `tests/test_notion_sync.py` | Notion M7：缺 Token 保护、6 库建表与幂等增量、敏感拦截、冲突保护、503 重试恢复、UTC 整分钟截断时间基准防误判回归 | 4 | PASS |
 | `tests/test_backup_and_recovery.py` | 3-2-1 备份：AES-256-GCM 密钥分离、禁明文异地、1 字节防篡改、隔离恢复、D 盘默认与自定义路径 | 2 | PASS |
@@ -232,7 +232,8 @@ Windows 桌面快捷方式 (launch_desktop.vbs -> 原生 pythonw.exe 零黑框) 
 | `tests/test_facets_and_ai_calling.py` | **统一业务分类与 AI 精简调用层**：9 大分类与 `.svg` 错标纠偏、`curated`/`ppt_library` 分舱、MCP `counts`/`index`/`full` 精简投影、智能 `hint`、4 个 `pmos://*` 只读资源及桌面端分级分类真分页实测 | 3 | PASS |
 | `tests/test_asset_user_rating.py` | **资产权重评分与态度评语全链路**：`015` 迁移、1~5 星 CRUD/清空/非法拦截/审计、权重提权与 1★ 避雷降权提示、中文评语检索、MCP/REST API 透出与敏感拦截及 PySide6 桌面端内联打分筛选实测 | 4 | PASS |
 | `tests/test_asset_tagging_and_builtin_skills.py` | **资产多维标签分类与服务端内置 Skill Hub**：6 大分类前缀解析、增删改与目录统计、分类/纯标签检索、MCP `pmos://skills` + 4 内置技能 + 3 Prompts、防覆盖增量增删与敏感拦截、REST API 标签端点及 PySide6 桌面端手动/快捷贴删标签实测 | 3 | PASS |
-| **合计** | **30 个测试模块（含既有未列出 `test_ai_attempts.py` / `test_inbox_backup.py` / `test_workbench*.py` 共 44 项全过）** | **135** | **100% PASS** |
+| `tests/test_architecture_audit_hardening.py` | **深度架构与安全审查 P0/P1 全项加固验收**：P0-01（Notion 2400 字防截断覆写、清空语义、同时间戳冲突、多页分页、知识改写重置 verified、Obsidian B 级/verified 改写不继承背书）、P0-02（空来源 B 级退回、禁外部打星、验证强绑定版本与哈希及防自证、过期记忆退出摘要）、P0-03（统一出站守卫零泄露、Notion 路径脱敏、预算发前拦截、max_tokens、Prompt 1.0/2.0 一致）、P0-04（脱盘可恢复审计与 4★ CAS 托管保护）、P1-05/06/07（6/6 标签往返、旧分类归一、知识先筛项目、星仪同源 9 类与按 ID 删标、MCP `readonly`/`core` 极简档位） | 5 | PASS |
+| **合计** | **31 个测试模块（含既有 `test_ai_attempts.py` / `test_inbox_backup.py` / `test_workbench*.py` 共 44 项全过）** | **140** | **100% PASS** |
 
 ### 4.2 最终验收命令与真实演练结果（2026-12-16）
 
@@ -259,7 +260,7 @@ Set-Location "C:\path\to\ProjectMemoryOS"
   - 脱敏诊断快照归档：`logs/diagnostics/pmos_diagnostics_*.json`。
 - **桌面端实时查阅（v2.0 新增）**：在桌面客户端 **「系统设置与日志」→「运行日志」** 标签页中可直接按级别筛选、刷新与查看最新脱敏 JSONL 运行日志。
 - **日志级别**：`DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL`（默认 `INFO`，可通过 `PMOS_LOG_LEVEL` 覆盖）。
-- **关键事件覆盖**：数据库迁移、多源摄取与 Watchdog 监控、LLM Wiki 9 步流水线、个人记忆审批/回滚、Obsidian Vault 双向同步与冲突、AI 网关路由/模型切换与预算锁、后台任务流转、MCP 34 工具越权拦截、Notion 推拉冲突与重试、3-2-1 加密备份与灾难恢复、诊断导出审计。
+- **关键事件覆盖**：数据库迁移、多源摄取与 Watchdog 监控、LLM Wiki 9 步流水线、个人记忆审批/回滚、Obsidian Vault 双向同步与冲突、AI 网关路由/模型切换与预算锁、后台任务流转、MCP 权限与 profile 越权拦截、Notion 推拉冲突与重试、3-2-1 加密备份与灾难恢复、诊断导出审计。
 - **零密钥泄露保障**：`app/core/logging_config.py` 对 `sk-*`、`AIza*`、`gh[pousr]_*`、`github_pat_*`、`ntn_*`、`secret_*`、`pmos_*`、`Bearer *`、PEM 私钥头及凭据敏感键名实施强制脱敏，并通过自动化全介质零泄露扫描测试。
 - **排障方式**：执行 `.\.venv\Scripts\python.exe scripts\doctor.py` 或 `.\scripts\start.ps1 -Mode doctor -ExportDiagnostics`，详阅 `docs/TROUBLESHOOTING.md` 与 `docs/RECOVERY_GUIDE.md`。
 
@@ -269,6 +270,7 @@ Set-Location "C:\path\to\ProjectMemoryOS"
 
 | 日期 | 变更摘要 | 涉及主要文件 | 变更原因 |
 | --- | --- | --- | --- |
+| 2026-12-25 | 完成 **深度架构与安全审查（P0-01 ~ P0-04 & P1-05 ~ P1-07）全项止血加固与星仪包重建**：① **P0-01 镜像防毁与背书隔离**：`app/notion/sync_engine.py` 实现三方字段级安全合并（超 1900 字正文未改动时逐字节保留、远端修改截断预览直接转冲突拒绝覆写、区分未传与清空 `""`、同时间戳正文变更进分歧队列、循环 `next_cursor` 全量分页、知识正文变更自动重置 `verified` 为 `unverified`），`app/vault/versions.py` 对 Obsidian 改写 B 级记忆与 `verified` 知识阻断自动继承旧出处/背书，`project_update` 回执如实报告 `vault_sync_status`；② **P0-02 防越权自证与可信度闭环**：`MemoryManager` 对空来源 `source_backed` 自动退回 `ai_inferred` 并过滤 `expires_at` 已过期目标，`PMOSMCPTools` 禁止外部直接写/清 `user_rating` 星级、强制 `record_validation` 显式传 `asset_version_id` 与有效证据并支持 `expected_content_hash` 强校验、禁止同一提交者自证直接升格 `verified`、`knowledge_create` 不再把提交者伪造为事实出处；③ **P0-03 统一出站守卫与预算硬上限**：新增 `app/security/egress.py` 统一拦截受限分级与受限词（覆盖 Notion、Brief、MCP 搜索与详情），`app/notion/schemas.py` 脱敏本机绝对路径，未验证知识回传标注 `trust=external`/`use=evidence_only`，`OpenAIProvider`/`GeminiProvider` 显式设 `max_tokens`/`maxOutputTokens`、`gateway.py` 按完整组装 Prompt 预留保守预算并在余额不足前拦断、`PromptManager` 修复 `1.0`/`2.0` schema_version 冲突；④ **P0-04 备份覆盖审计与托管保护**：`BackupManager` 新增 `audit_recovery_coverage()` 与 `protect_reference_assets_to_cas()`，并在 `RestoreReport` 中拆分 `offline_recoverable_versions` 与 `external_only_versions`；⑤ **P1-05/06/07 检索统一、双端同源与极简 MCP 档位**：`facets.py` 补全 6 大分类展示名双向往返与 `expand_tag_category_aliases`，修复旧分类查回 0 命中与知识项目过滤截断假空，`get_project_context` 返回真实 SQL 总数、`knowledge_search`/`memory_search` 默认紧凑摘要、`find_reusable_components` 默认 `curated` 且屏蔽 1★ 避雷；`create_mcp_server` 与 `app/cli.py` 新增 `--profile readonly|core|full`（含 `pmos_brief`/`pmos_search`/`pmos_read`/`pmos_propose` 极简 4 工具）且按 `(profile, permission_level)` 真实过滤暴露面，示例配置降权为最小权限；星仪工作台 `app/workbench/*` 与 `workbench/src/*` 统一复用 `facets.py` 9 大分类与 `curated` 作用域、支持 `remove_tag_ids` 按主键精确删标并校验变动行数（0 行报 409 防假成功）、修复 `.key.small` 宽度裁切并重编 `app/desktop/resources/workbench.rcc`（489 KB）；⑥ 新增 `tests/test_architecture_audit_hardening.py` 并同步测试契约，全量 `pytest` **140/140 通过** + `workbench/smoke.py` **PASS** | `app/security/egress.py`, `app/notion/schemas.py`, `app/notion/sync_engine.py`, `app/vault/versions.py`, `app/memory/memory_manager.py`, `app/classification/validation_manager.py`, `app/classification/knowledge_manager.py`, `app/ai_gateway/prompts.py`, `app/ai_gateway/cost_control.py`, `app/ai_gateway/gateway.py`, `app/ai_gateway/openai_provider.py`, `app/ai_gateway/gemini_provider.py`, `app/backup/manager.py`, `app/core/facets.py`, `app/core/models.py`, `app/core/asset_manager.py`, `app/retrieval/search_engine.py`, `app/mcp/permissions.py`, `app/mcp/tools.py`, `app/mcp/server.py`, `app/cli.py`, `config/mcp_examples/*`, `app/workbench/*`, `workbench/src/*`, `app/desktop/resources/workbench.rcc`, `tests/test_architecture_audit_hardening.py`, `tests/test_mcp.py`, `tests/test_asset_user_rating.py`, `tests/test_facets_and_ai_calling.py`, `CHANGELOG.md`, `docs/CHANGELOG.md`, `PROJECT_REPORT.md` | 响应外部深度代码架构与安全审查报告，彻底修复 P0 级正文截断、可信度自证、受限出站与脱盘恢复盲区，以及 P1 级检索漏报、星仪双端割裂与 MCP 暴露面过大问题 |
 | 2026-12-24 | 新增 **资产多维分类标签体系（手工+AI 协同）与 PMOS 服务端内置 Skill Hub**：① 在 `app/core/facets.py` 定义 6 大标准标签分类（`project` 项目 / `type` 类型 / `issue` 问题与Bug / `solution` 解决方法 / `topic` 主题技术 / `general` 通用），支持中英文前缀（如 `项目:xxx`、`类型:bug`、`问题:xxx`、`解法:xxx`）解析、格式化、空标签提示 `build_tagging_hint` 及 `pmos://taxonomy` 全库 `tag_catalog` 词典输出；② 新增 `app/mcp/builtin_skills.py` 将 4 套 PMOS 专属操作技能（`tagging-and-writing`、`asset-retrieval`、`inbox-curator`、`memory-steward`）原生托管于 PMOS MCP 服务端，并通过 `FastMCP(instructions=...)`、只读资源 `pmos://skills` & `pmos://skills/{skill_name}` 与 3 个 MCP Prompts（`pmos_log_bug_fix`、`pmos_curate_inbox`、`pmos_memory_review`）下发——任意 Agent 接入 PMOS 即可直接调用，无需在各客户端重复安装 PMOS Skill；③ 升级 `app/core/asset_manager.py`（`remove_tags`/`set_tags`/`list_tag_catalog` + FTS5 同步与审计）、`app/retrieval/search_engine.py`（兼容 `分类:标签` 与纯标签筛选）、`app/mcp/tools.py` & `app/mcp/server.py`（保持 39 工具不变，新增 `remove_tags`/`replace_tags`、`knowledge_create(tags=...)`、敏感标签拦截与空标签 `tagging_hint`）及 `app/api/*`（新增 `POST /api/v1/assets/{id}/tags` 与 `GET /api/v1/tags/catalog`）；④ 升级 PySide6 桌面端 `app/desktop/views/assets.py`（新增内联「标签分类」彩色流式芯片编辑卡、分类下拉+已有标签联想、逗号多贴、快捷一键贴标、点击筛选与点 × 删除，并修复第 0 行原地刷新重载问题）与 Web 工作台 `app/workbench/*` / `workbench/src/lightbox.tsx`；⑤ 更新 `docs/AI_AGENT_PLAYBOOK.md`、`CHANGELOG.md` 并新增 `tests/test_asset_tagging_and_builtin_skills.py`，全量 `pytest` **135/135 通过** | `app/core/facets.py`, `app/mcp/builtin_skills.py`, `app/core/asset_manager.py`, `app/retrieval/search_engine.py`, `app/mcp/tools.py`, `app/mcp/server.py`, `app/api/schemas.py`, `app/api/server.py`, `app/desktop/service_bridge.py`, `app/desktop/views/assets.py`, `app/workbench/models.py`, `app/workbench/assets.py`, `workbench/src/lightbox.tsx`, `docs/AI_AGENT_PLAYBOOK.md`, `CHANGELOG.md`, `docs/CHANGELOG.md`, `tests/test_asset_tagging_and_builtin_skills.py`, `tests/test_facets_and_ai_calling.py`, `PROJECT_REPORT.md` | 响应用户需求：实现资产多维贴标分类（支持项目/bug/问题/解法等手动与 AI 协同打标），并将 PMOS 专属 Skill 收拢至服务端原生下发，消除多 Agent 重复内置 Skill 成本 |
 | 2026-12-23 | 新增 **资产 1~5 星主观权重评分与态度评语全链路**：① 新增非破坏性迁移 `migrations/015_asset_user_rating.sql` 为 `assets` 表增加 `user_rating`（1~5 星 / NULL 未评）、`user_attitude_note`（态度评语）与 `rated_at` 索引；② 在 `app/core/facets.py`、`app/core/models.py`、`app/core/fts_sync.py`、`app/core/asset_manager.py` 实现 5 档权重语义（1★避雷弃用~5★主力首选）、`rate_asset` 专职方法与 `asset.rate` 审计及态度评语同步入 FTS5；③ 升级 `app/retrieval/search_engine.py` 实现高分显著提权（5★ `+24` / 4★ `+12`）、低分降权（2★ `-12` / 1★ `-45` 但不隐藏并打 `user_caution_avoid` 标记）、`min_user_rating`/`only_rated`/`sort_by="rating"` 及中文态度评语检索；④ 升级 `app/mcp/tools.py`、`app/mcp/server.py`（保持 39 工具零增删，`search_assets`/`get_asset`/`get_asset_usage_guide`/`find_reusable_components` 透出评分/评语/避雷警示，`register_asset`/`update_asset_metadata` 支持按用户口头表态代记并拦截敏感词）及 `app/api/*`（新增 `POST /api/v1/assets/{asset_id}/rating`）；⑤ 升级 PySide6 桌面端 `app/desktop/views/assets.py`（新增权重评分列、「4★+ 优选」「已评分」快捷集合、「我的评分优先」排序、右侧「概览与说明」顶部内联 6 档星级+评语编辑卡及 AI 引用串评分标记）与 Web 工作台 `app/workbench/*` / `workbench/src/lightbox.tsx`；⑥ 同步更新 `docs/AI_AGENT_PLAYBOOK.md`、`docs/MCP_DESIGN.md`、`CHANGELOG.md` 并新增 `tests/test_asset_user_rating.py`，全量 `pytest` **132/132 通过** | `migrations/015_asset_user_rating.sql`, `app/core/models.py`, `app/core/facets.py`, `app/core/fts_sync.py`, `app/core/asset_manager.py`, `app/retrieval/search_engine.py`, `app/mcp/tools.py`, `app/mcp/server.py`, `app/api/schemas.py`, `app/api/server.py`, `app/desktop/service_bridge.py`, `app/desktop/views/assets.py`, `app/desktop/theme.py`, `app/workbench/models.py`, `app/workbench/assets.py`, `workbench/src/lightbox.tsx`, `docs/AI_AGENT_PLAYBOOK.md`, `docs/MCP_DESIGN.md`, `CHANGELOG.md`, `docs/CHANGELOG.md`, `tests/test_asset_user_rating.py`, `PROJECT_REPORT.md` | 按用户需求新增资产权重评分与态度评语，让本人对每个文件的偏好与避雷态度直达前端与 AI 检索排序 |
 | 2026-12-23 | 落地 **「先 AI，再我」资产分级分类体系与 AI 友好调用层（Phase 1 + Phase 2）**：① 新增 `app/core/facets.py` 统一定义 3 大作用域（`curated` 核心精选 / `ppt_library` PPT 模板索引库 / `all`）与 9 大互斥中文业务分类（独立拆分 `paper_chart` 科研论文图例，自动纠偏历史错标为 `image` 的 `.svg`）及 AI 精简投影 `compact_search_item`；② 扩展 `SearchQuery`/`SearchResponse` 与 `app/retrieval/search_engine.py` 支持 `scope`/`facet`/`any_tags`/`exclude_tags`/`sort_by`、轻量分页仅水合当前页及全量分面统计；③ 升级 `app/mcp/tools.py` 与 `app/mcp/server.py`（保持 39 工具向后兼容，新增 `search_assets` 三级投影 `view='counts'\|'index'\|'full'`、智能 `hint` 与 4 个只读 MCP Resources：`pmos://guide` / `pmos://taxonomy` / `pmos://profile/brief` / `pmos://projects/active`，实库 `counts` 节省 98.2%、`index` 节省 65.5% 字符）；④ 升级 `DesktopServiceBridge.browse_assets` 与 `app/desktop/views/assets.py`（默认聚焦 `curated` 534 条、隔离 2,872 条大宗模板、左侧 9 大分类树、动态二级标签条、智能集合、每页 60 条真分页与「复制给 AI」引用按钮）；⑤ 新增 `docs/FIRST_PRINCIPLES_AND_PLAN.md`、`docs/AI_AGENT_PLAYBOOK.md` 并同步更新 `docs/MCP_DESIGN.md`；⑥ 新增 `tests/test_facets_and_ai_calling.py`，全量 `pytest` **128/128 通过** | `app/core/facets.py`, `app/core/models.py`, `app/retrieval/search_engine.py`, `app/mcp/tools.py`, `app/mcp/server.py`, `app/desktop/service_bridge.py`, `app/desktop/views/assets.py`, `docs/FIRST_PRINCIPLES_AND_PLAN.md`, `docs/AI_AGENT_PLAYBOOK.md`, `docs/MCP_DESIGN.md`, `tests/test_facets_and_ai_calling.py`, `PROJECT_REPORT.md` | 落实用户「先 AI 再我」第一要义，解决 3,406 条资产下大宗模板淹没核心资产、前端 400 条截断及 AI 检索返回体过大痛点 |

@@ -280,6 +280,8 @@ class SearchQuery(BaseModel):
     min_user_rating: int | None = Field(default=None, ge=1, le=5)
     max_user_rating: int | None = Field(default=None, ge=1, le=5)
     only_rated: bool = False
+    exclude_restricted: bool = False
+    exclude_caution: bool = False
     related_to_asset_id: str | None = None
     scope: str | None = None  # "curated" | "ppt_library" | "all" | None
     facet: str | None = None  # AssetFacet value

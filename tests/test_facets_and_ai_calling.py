@@ -182,10 +182,13 @@ def test_mcp_search_views_scope_hint_and_resources(runtime, tmp_path: Path) -> N
     assert exact_res["total_count"] == 1
     assert exact_res["scope"] == "all"
 
-    # 6. 验证 FastMCP 4 个只读 Resources 可正常读取且工具总数仍严格保持 39
+    # 6. 验证 FastMCP 5 类只读 Resources 可正常读取，且 READ 权限不再暴露写工具（仅 20 个只读工具）
     mcp_server, _ = create_mcp_server(runtime, permission_level=MCPPermissionLevel.READ)
     registered_tools = asyncio.run(mcp_server.list_tools())
-    assert len(registered_tools) == 39
+    assert len(registered_tools) == 20
+    assert all(t.name not in {"register_asset", "scan_source", "sync_notion", "memory_create"} for t in registered_tools)
+    admin_server, _ = create_mcp_server(runtime, permission_level=MCPPermissionLevel.ADMIN)
+    assert len(asyncio.run(admin_server.list_tools())) == 39
 
     resources = asyncio.run(mcp_server.list_resources())
     uris = {str(r.uri) for r in resources}

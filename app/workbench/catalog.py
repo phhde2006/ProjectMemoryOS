@@ -5,15 +5,8 @@ from datetime import datetime, timezone
 
 from app.workbench.common import Context, Fault, hit, need, now, number, safe, memory_counts
 from app.workbench.models import ProjectStatus, ProjectPatch
+from app.core.facets import FACET_LABELS, classify_asset_facet, is_bulk_archive_asset
 from app.core.models import ProjectOrigin
-
-FACET = """CASE
- WHEN lower(a.name) LIKE '%skill.md' OR lower(a.source_location) LIKE '%skill.md'
- OR EXISTS(SELECT 1 FROM asset_tags t WHERE t.asset_id=a.id AND lower(t.tag) IN ('技能','skill','skills')) THEN 'skill'
- WHEN lower(a.source_location) LIKE '%.pptx' OR lower(a.name) LIKE '%.pptx' THEN 'slides'
- WHEN a.asset_type='svg' OR lower(a.source_location) LIKE '%.svg' THEN 'svg'
- WHEN a.asset_type='model_3d' THEN 'model'
- WHEN a.asset_type IN ('image','render_output') THEN 'image' ELSE 'other' END"""
 
 PUBLIC = "a.security_classification IN ('public','internal')"
 DOMAINS = {
@@ -42,12 +35,14 @@ def orrery(c: Context):
 
     def core(category):
         r = c.one(
-            """SELECT memory_id,title,content FROM personal_memories
+            """SELECT memory_id,title,content,tags FROM personal_memories
           WHERE category=? AND verification_status IN ('user_stated','source_backed') AND expiration_status='active'
+          AND (expires_at IS NULL OR expires_at='' OR expires_at>?)
           ORDER BY verification_status='user_stated' DESC,updated_at DESC,memory_id DESC LIMIT 1""",
             category,
+            now(),
         )
-        if not r or not c.rt.screener.screen_text(r["content"]).allow_cloud_sync:
+        if not r or not c.rt.screener.screen_text(f"{r['title']}\n{r['content']}\n{r['tags']}").allow_cloud_sync:
             return None
         return hit("memory", r["memory_id"], r["title"] or r["content"][:32], r["content"][:96])
 
@@ -68,16 +63,32 @@ def orrery(c: Context):
                 dict(id=r["id"], label=r["name"], kind=kind, n=1, slot=i, weight=fresh(r["updated_at"]))
             )
     group_count = number(q.get("groups", 8), 2, 12)
+    # 复用统一 facets.py 9 大分类 + curated 核心精选作用域，与经典端/MCP 100% 同源
+    raw_asset_rows = c.all(
+        f"""SELECT a.id, a.name, a.asset_type, a.source_location, a.updated_at, p.name AS project_name
+            FROM assets a LEFT JOIN projects p ON p.id=a.project_id WHERE {PUBLIC}"""
+    )
+    tag_map: dict[str, list[str]] = {}
+    for tr in c.all("SELECT asset_id, tag FROM asset_tags"):
+        tag_map.setdefault(tr["asset_id"], []).append(tr["tag"])
+    grouped_assets: dict[str, dict] = {}
+    for ar in raw_asset_rows:
+        atags = tag_map.get(ar["id"], [])
+        if is_bulk_archive_asset(ar["project_name"], atags):
+            continue
+        fk = classify_asset_facet(ar["asset_type"], ar["name"], ar["source_location"], atags).value
+        bucket = grouped_assets.setdefault(fk, {"k": fk, "n": 0, "at": ar["updated_at"]})
+        bucket["n"] += 1
+        if ar["updated_at"] > bucket["at"]:
+            bucket["at"] = ar["updated_at"]
+    asset_group_rows = list(grouped_assets.values())
+
     for kind, rows, limit, labels in [
         (
             "asset_group",
-            c.all(
-                f"SELECT {FACET} k,count(*) n,max(updated_at) at FROM assets a WHERE {PUBLIC} GROUP BY k"
-            ),
+            asset_group_rows,
             (group_count + 1) // 2,
-            dict(
-                image="图像", svg="矢量图", slides="演示文稿", model="模型", skill="技能", other="其他标本"
-            ),
+            FACET_LABELS,
         ),
         (
             "people_group",

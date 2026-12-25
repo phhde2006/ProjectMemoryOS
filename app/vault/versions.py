@@ -394,8 +394,31 @@ class VaultVersions:
     def _import(self, kind, key, note, actor):
         args = dict(content=note.content, change_reason="合入 Obsidian 正文", actor=actor)
         if kind == "knowledge":
-            return self.owner._knowledge.update_knowledge(key, operation="vault_sync", **args)
-        return self.owner._memories.update_memory(key, operation="update", **args).memory
+            from app.core.models import ValidationStatus
+
+            cur = self.owner._knowledge.get_knowledge(key)
+            extra: dict = {}
+            if cur is not None and cur.validation_status == ValidationStatus.VERIFIED and note.content != cur.content:
+                # 实质改写已验证知识时绝不继承旧引文与 verified 背书，原修订在 revisions 中完整保留
+                extra["validation_status"] = ValidationStatus.UNVERIFIED
+                extra["source_citations"] = []
+                args["change_reason"] = "合入 Obsidian 正文（正文已变，验证状态与旧引文已重置待复核）"
+            return self.owner._knowledge.update_knowledge(key, operation="vault_sync", **args, **extra)
+        from app.memory.models import MemoryVerificationStatus
+
+        cur_mem = self.owner._memories.get_memory(key)
+        extra_mem: dict = {}
+        if (
+            cur_mem is not None
+            and cur_mem.verification_status == MemoryVerificationStatus.SOURCE_BACKED
+            and note.content != cur_mem.content
+        ):
+            # 实质改写 B 级记忆时绝不挂旧出处继续以 B 级进入画像，原修订在 revisions 中保留原证据
+            extra_mem["verification_status"] = MemoryVerificationStatus.AI_INFERRED
+            extra_mem["source_id"] = ""
+            extra_mem["confidence"] = min(cur_mem.confidence, 0.7)
+            args["change_reason"] = "合入 Obsidian 正文（正文已变，已降级为待核实草稿，不再沿用旧出处）"
+        return self.owner._memories.update_memory(key, operation="update", **args, **extra_mem).memory
 
     def _request(self, row, note):
         approval = self.owner._memories.create_pending_approval(
@@ -482,6 +505,18 @@ class VaultVersions:
                     return "skip"
                 if kind == "memory" and record.verification_grade == "A":
                     self._request(row, note)
+                    return "conflict"
+                if kind == "memory" and record.verification_grade == "B":
+                    self._conflict(
+                        row,
+                        "已附来源的 B 级记忆在 Obsidian 被实质改写，原出处不再自动背书，请核对后作为待核实草稿处理",
+                    )
+                    return "conflict"
+                if kind == "knowledge" and getattr(record.validation_status, "value", str(record.validation_status)) == "verified":
+                    self._conflict(
+                        row,
+                        "已验证知识在 Obsidian 被实质改写，原引文与已验证背书不可自动继承，请核对后作为未验证草稿处理",
+                    )
                     return "conflict"
                 updated = self._import(kind, key, note, actor if kind == "knowledge" else "obsidian_sync")
                 self._save(conn, rel, kind, key, note, updated)

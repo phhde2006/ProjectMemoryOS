@@ -60,8 +60,16 @@ function Thumbnail({ item }) {
     visible && item.preview === "raster",
   );
   const Icon =
-    { model: Box, image: Image, skill: FileText, svg: PenTool, slides: Presentation }[item.facet] ||
-    Layers3;
+    {
+      model_3d: Box,
+      model: Box,
+      image: Image,
+      paper_chart: Image,
+      skill_code: FileText,
+      skill: FileText,
+      svg: PenTool,
+      slides: Presentation,
+    }[item.facet] || Layers3;
   return (
     <div className={"plate " + item.facet} ref={el}>
       {thumb.data?.url ? (
@@ -106,8 +114,9 @@ function Editions({ item }) {
     await change("edit_asset", { add_tags: parts }, path, item.rev, `已贴上 ${parts.length} 个标签`);
     setTagDraft("");
   }
-  async function removeSingleTag(tag: string) {
-    await change("edit_asset", { remove_tags: [tag] }, path, item.rev, `已移除标签 ${tag}`);
+  async function removeSingleTag(tag: string, tagId?: string) {
+    const body = tagId ? { remove_tag_ids: [tagId] } : { remove_tags: [tag] };
+    await change("edit_asset", body, path, item.rev, `已移除标签 ${tag}`);
   }
   const edition = list.items.find((m) => m.id === v),
     other = list.items.find((m) => m.id !== v);
@@ -228,8 +237,20 @@ function Editions({ item }) {
       <div className="paper" style={{ padding: "10px 12px", margin: "8px 0" }}>
         <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <small>标签分类：</small>
-          {(item.tags || []).length === 0 ? (
+          {(item.tag_items || item.tags || []).length === 0 ? (
             <small>暂无标签</small>
+          ) : item.tag_items?.length ? (
+            item.tag_items.map((ti: { id: string; label: string }) => (
+              <button
+                key={ti.id}
+                type="button"
+                className="key small"
+                title="点击移除该标签"
+                onClick={() => void removeSingleTag(ti.label, ti.id)}
+              >
+                {ti.label} ×
+              </button>
+            ))
           ) : (
             (item.tags || []).map((tag: string) => (
               <button

@@ -17,7 +17,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict
 
 from app.core.audit import AuditManager
-from app.core.exceptions import EntityNotFoundError
+from app.core.exceptions import EntityNotFoundError, ValidationError
 from app.core.fts_sync import sync_asset_fts_in_tx
 from app.core.models import ValidationStatus
 from app.storage.database import DatabaseManager
@@ -102,19 +102,29 @@ class ValidationManager:
         evidence_uri: str = "",
         environment: str = "",
         details: str = "",
+        expected_content_hash: str | None = None,
+        allow_auto_promote: bool = True,
         actor: str = "system",
     ) -> tuple[ValidationRecord, ValidationStatus]:
-        """为精确资产版本录入验证证据，并仅在属于最新版本时同步更新资产状态。"""
+        """为精确资产版本录入验证证据，并仅在属于最新版本且获准自动升格时同步更新资产状态。"""
         record_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
 
         def _insert(conn: sqlite3.Connection) -> tuple[ValidationRecord, ValidationStatus]:
             ver_row = conn.execute(
-                "SELECT id, asset_id, version_number FROM asset_versions WHERE id = ?",
+                "SELECT id, asset_id, version_number, content_hash FROM asset_versions WHERE id = ?",
                 (asset_version_id,),
             ).fetchone()
             if ver_row is None:
                 raise EntityNotFoundError(f"目标资产版本不存在: {asset_version_id}")
+
+            if expected_content_hash is not None and expected_content_hash.strip():
+                actual_hash = str(ver_row["content_hash"] or "").strip().lower()
+                exp_hash = expected_content_hash.strip().lower()
+                if actual_hash != exp_hash:
+                    raise ValidationError(
+                        f"目标版本 {asset_version_id} 内容哈希不匹配（预期 {exp_hash[:12]}，实际 {actual_hash[:12]}），拒绝跨版本张冠李戴"
+                    )
 
             asset_id = ver_row["asset_id"]
             version_number = int(ver_row["version_number"])
@@ -153,19 +163,27 @@ class ValidationManager:
 
             # 仅当验证对象恰好是资产当前版本时，更新 assets.validation_status（绝不跨版本污染）
             asset_row = conn.execute(
-                "SELECT current_version FROM assets WHERE id = ?", (asset_id,)
+                "SELECT current_version, validation_status FROM assets WHERE id = ?", (asset_id,)
             ).fetchone()
             assert asset_row is not None
-            if int(asset_row["current_version"]) == version_number:
+            effective_status = computed_version_status
+            if not allow_auto_promote and computed_version_status == ValidationStatus.VERIFIED:
+                # 外部提交报告未获独立核验授权时，绝不直接自封 verified
+                effective_status = ValidationStatus(asset_row["validation_status"])
+                if effective_status == ValidationStatus.VERIFIED:
+                    effective_status = ValidationStatus.VERIFIED
+                elif result == ValidationOutcome.PASSED:
+                    effective_status = ValidationStatus.PARTIALLY_VERIFIED
+
+            if int(asset_row["current_version"]) == version_number and (
+                allow_auto_promote or effective_status != ValidationStatus.VERIFIED
+            ):
                 conn.execute(
-                    """
-                    UPDATE assets
-                    SET validation_status = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (computed_version_status.value, now, asset_id),
+                    "UPDATE assets SET validation_status = ?, updated_at = ? WHERE id = ?",
+                    (effective_status.value, now, asset_id),
                 )
                 sync_asset_fts_in_tx(conn, asset_id)
+                computed_version_status = effective_status
 
             self._audit.record_in_tx(
                 conn,

@@ -294,8 +294,10 @@ time strong {
   box-shadow: var(--key-down);
 }
 .key.small {
-  width: 40px;
-  padding: 0;
+  min-width: 40px;
+  width: auto;
+  padding: 0 10px;
+  white-space: nowrap;
 }
 .full {
   width: 100%;

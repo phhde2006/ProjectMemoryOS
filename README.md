@@ -11,7 +11,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-475569?style=flat-square)](#立即下载与安装)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3B6B9B?style=flat-square)](#方式二源码安装与开发运行)
 [![UI](https://img.shields.io/badge/PySide6-Daylight%20Workbench-8B6F47?style=flat-square)](#桌面端工作站与三端自动守护)
-[![MCP](https://img.shields.io/badge/FastMCP-39%20Tools-2E7D5B?style=flat-square)](#跨-ai-共享记忆协议mcp--rest-api)
+[![MCP](https://img.shields.io/badge/FastMCP-Profiles%20%7C%2039%20Tools-2E7D5B?style=flat-square)](#跨-ai-共享记忆协议mcp--rest-api)
 [![Backup](https://img.shields.io/badge/Backup-AES--256--GCM%203--2--1-7C3AED?style=flat-square)](#安全隐私与-3-2-1-加密灾备)
 
 [下载安装包](https://github.com/phhde2006/ProjectMemoryOS/releases) · [更新日志](CHANGELOG.md) · [项目汇报](PROJECT_REPORT.md) · [使用手册](docs/USER_GUIDE.md) · [安全架构](docs/SECURITY.md)
@@ -39,10 +39,10 @@
 ## 核心特性
 
 - **Local-First 唯一权威源**：SQLite WAL（迁移 `001`–`015` SHA-256 防篡改校验）+ SHA-256 内容寻址存储（CAS）为唯一真值；严禁修改、移动或删除用户原始项目与素材文件。
-- **跨 AI 统一记忆与资产中枢（内置 Skill Hub）**：内置 **FastMCP 2.0（39 个标准化工具 + 5 类只读 MCP Resources + 3 个原生 Prompts，4 级显式权限，零破坏性删除工具）** 与 **FastAPI `/api/v1` 本机回环接口**；将 PMOS 专属操作技能（`pmos://skills/*`）原生托管于服务端，任意 Agent 接入即自带检索漏斗、多维打标与收件箱/记忆治理规程，无需在各客户端重复安装 PMOS Skill。
-- **「先 AI，再我」资产分类、权重评分与多维标签体系**：3 大作用域分舱（`curated` 核心精选 / `ppt_library` 大宗模板索引 / `all`）+ 9 大互斥中文业务分类；支持 1~5 星主观权重评分与态度评语（高分提权、1★ 避雷强降权并向 AI 返回警示）；支持 6 大分类标签维度（`项目`/`类型`/`问题/Bug`/`解决方法`/`主题/技术`/`通用`），手工内联芯片编辑与 AI 自动写入打标双端打通。
+- **跨 AI 统一记忆与资产中枢（极简档位 + 内置 Skill Hub）**：内置 **FastMCP 2.0（支持 `--profile readonly|core|full` 三档按需裁剪：极简 3 读 / 4 核心工具 `pmos_brief`/`pmos_search`/`pmos_read`/`pmos_propose` 或全量 39 工具，按权限等级真实过滤 `tools/list`，零破坏性删除工具；内置 5 类只读 MCP Resources + 1 模板 + 3 个原生 Prompts）** 与 **FastAPI `/api/v1` 本机回环接口**；全部出站数据统一经 `app/security/egress.py` 出站守卫与可信度防自证校验；PMOS 专属操作技能（`pmos://skills/*`）原生托管于服务端。
+- **「先 AI，再我」资产分类、权重评分与多维标签体系**：3 大作用域分舱（`curated` 核心精选 / `ppt_library` 大宗模板索引 / `all`）+ 9 大互斥中文业务分类（星仪工坊、经典端与 MCP 三端同源）；支持 1~5 星主观权重评分与态度评语（仅本机确认，高分提权、1★ 避雷降权并默认退出推荐）；支持 6 大分类标签维度（`项目`/`类型`/`问题/Bug`/`解决方法`/`主题/技术`/`通用`），6/6 无损往返、手工按 ID 精确增删与 AI 增量协同打标。
 - **经典桌面端「暖灰纸感工作站」（Phase B1 · 15 视图）**：基于 `PySide6-Essentials` 打造的清爽低噪中文工作台——5 组线性 SVG 图标导航（含运维组折叠与实时角标）、4px 语义色边卡片与时间线、非侵入式 Toast 轻提示、交互式矢量知识图谱与高 DPI 资产预览。
-- **三端自动同步与灾备组件**：总览仪表盘内置统一守护面板，支持 **Obsidian Vault 双向同步 / Notion 六库云端镜像 / D 盘 AES-256-GCM 加密备份** 的独立开关、持久化周期、防重入后台排队、60 秒低频巡检与一键全同步。
+- **三端自动同步与灾备组件**：总览仪表盘内置统一守护面板，支持 **Obsidian Vault 双向同步 / Notion 受控云端镜像（超长正文防截断合并与冲突拦截）/ D 盘 AES-256-GCM 加密备份（含脱盘恢复覆盖审计与高星选择性 CAS 托管）** 的独立开关、持久化周期、防重入后台排队、60 秒低频巡检与一键全同步。
 - **人际关系表（Personal CRM）**：独立记录遇见的人及其昵称、关系圈子、1–5 星亲密度、喜好、雷区/忌讳、性格特点、工作协作偏好与互动时间线，配套 5 个 MCP 工具与 Obsidian `04-People/` 单向导出。
 - **Obsidian 9 目录 Vault + 3D Galaxy View 星团**：自动生成 `Homepage.md`、`aliases` 防幽灵双链与主题星团索引，支持与 Web Clipper、Homepage、Galaxy View 插件协同。
 - **防幻觉个人记忆治理**：覆盖 `Identity` / `Goals` / `Preferences` / `Experiences` / `Decisions` 五大子模块，强制 **A/B/C/D 四级可信度与严禁 AI 推断自动升格为 `user_stated`** 红线，支持高敏审批队列、版本回滚、来源溯源与日报/周报复盘。
@@ -81,8 +81,9 @@ Get-Content .\SHA256SUMS.txt
 # 系统健康检查与脱敏诊断导出
 .\pmos.exe doctor --json
 
-# 作为 FastMCP Server (stdio, 39 工具) 接入 Antigravity / Codex / Gemini
-.\pmos.exe mcp --transport stdio --client-name codex --permission-level admin
+# 作为 FastMCP Server (stdio) 接入 Antigravity / Codex / Gemini（推荐最小权限 + core 极简档位）
+.\pmos.exe mcp --transport stdio --client-name codex --profile core --permission-level candidate_submission
+# 如需完整 39 工具运维接口，可显式指定 --profile full --permission-level metadata_update
 
 # 启动本机回环 REST API (127.0.0.1:8765)
 .\pmos.exe api --init-token
@@ -101,7 +102,7 @@ Get-Content .\SHA256SUMS.txt
 git clone https://github.com/phhde2006/ProjectMemoryOS.git
 cd ProjectMemoryOS
 
-# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–014 迁移与自检
+# 1. 一键创建隔离 .venv、安装依赖、注册 pmos / pmos-* CLI、执行 001–015 迁移与自检
 #    国内网络推荐附加 -UseTsinghuaMirror
 .\scripts\install.ps1 -UseTsinghuaMirror -IncludeDev
 
@@ -142,9 +143,9 @@ flowchart TB
 
     subgraph L5["L5 跨 AI 交互与云端镜像层"]
         BR["工作台 QWebChannel 与进程内 ASGI / 经典 DesktopServiceBridge"]
-        MCP["FastMCP Server 2.0（39 工具 · 4 级权限 · 零破坏删除）"]
+        MCP["FastMCP Server 2.0（readonly/core/full · 4 级权限交集过滤 · 零破坏删除）"]
         API["FastAPI REST API（127.0.0.1 /api/v1 · DPAPI 鉴权）"]
-        NOTION["NotionSyncEngine 2.0（6 库双向推拉 · UTC 基准防误判）"]
+        NOTION["NotionSyncEngine 2.0（受控云端镜像 · 超长正文防截断与冲突拦截）"]
     end
 
     subgraph L4["L4 认知、记忆、人脉与自动化层"]
@@ -156,12 +157,12 @@ flowchart TB
     end
 
     subgraph L3["L3 外部官方 AI 网关与安全层（无本地大模型）"]
-        GW["AI Gateway 2.0（OpenAI / Gemini 官方 API · 运行时切模型 · 预算硬限）"]
-        SEC["Windows DPAPI 凭据隔离 & 双层敏感内容筛查"]
+        GW["AI Gateway 2.0（OpenAI / Gemini 官方 API · 显式输出上限 · 预算发前拦截）"]
+        SEC["Windows DPAPI 凭据隔离 · 敏感内容筛查 · EgressGuard 统一出站守卫"]
     end
 
     subgraph L2["L2 权威混合存储与灾备层"]
-        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–014）"]
+        DB["SQLite WAL + FTS5（唯一权威源 · 迁移 001–015）"]
         CAS["SHA-256 不可变对象存储（CAS）"]
         VAULT["Obsidian 9 目录 Vault 双向同步"]
         BKP["AES-256-GCM 密钥分离 3-2-1 加密备份（默认 D 盘）"]
@@ -196,7 +197,7 @@ flowchart TB
 | **日常** | 总览仪表盘、智能检索 | 快捷录入（记记忆 / 记朋友 / 导入资产）、验证覆盖率进展、**三端自动同步与灾备面板**、中英无空格组合词秒搜 |
 | **知识沉淀** | 个人记忆中心、人际关系表、知识库、知识图谱 | A/B/C/D 分布与溯源时间线、高敏审批、人物画像与互动手账、7 类有据关系矢量图谱与冲突裁决 |
 | **项目与资产** | 项目管理、资产中心 | 项目全生命周期档案、类型 Chip 快捷筛选、16:10 高 DPI 图片/SVG/GIF/安全文本预览与版本验证 |
-| **数据接入** | 监控源与扫描、GitHub 仓库、Notion 同步 | 受控目录 Watchdog 监控、GitHub 公私仓只读分析、Notion 六库受控双向同步与冲突处理 |
+| **数据接入** | 监控源与扫描、GitHub 仓库、Notion 同步 | 受控目录 Watchdog 监控、GitHub 公私仓只读分析、Notion 受控云端镜像同步（超长正文防截断合并与冲突裁决） |
 | **系统运维（可折叠）** | Agent · MCP · 复盘、AI 模型与成本、后台任务、备份中心、系统设置与日志 | 39 MCP 工具权限概览、OpenAI/Gemini 密钥与预算监控、任务队列、D 盘加密备份与脱敏 JSONL 实时日志 |
 
 ---
@@ -205,13 +206,10 @@ flowchart TB
 
 源码版工作台通过 Qt WebChannel 调用进程内的私有接口，未新增网络监听。独立 HTTP API 只接受本机 `127.0.0.1` 上主机和端口匹配且不含 `Origin` 的客户端请求。外部调用不能代替本人确认记忆升级。
 
-- **FastMCP Server（39 工具）**：
-  - 资产与项目检索/登记/复用分析（`search_assets`, `get_asset`, `register_asset`, `find_reusable_components`, `project_search`, `project_read`, `project_update` 等）
-  - 个人长期记忆（`memory_search`, `memory_read`, `memory_create`, `memory_update`, `memory_archive`, `memory_rollback`）
-  - 结构化知识与图谱（`knowledge_search`, `knowledge_read`, `knowledge_create`, `knowledge_link`）
-  - 人际关系表（`people_search`, `people_read`, `people_create`, `people_update`, `people_add_interaction`）
-  - 复盘与同步（`daily_summary`, `weekly_review`, `sync_notion`, `get_job_status`）
-- **4 级权限与零破坏保证**：`read` / `candidate_submission` / `metadata_update` / `admin`，全局刻意不暴露物理删除数据库或覆盖磁盘原文件的工具。
+- **FastMCP Server（三档 Profile + 4 级权限真实交集过滤）**：
+  - **推荐低熵档位**：`--profile readonly`（仅暴露 `pmos_brief`、`pmos_search`、`pmos_read` 3 个核心只读工具）与 `--profile core`（增加幂等候选提议工具 `pmos_propose`，首包 ≤ 2 KiB、无越权升格与无感改星）；
+  - **兼容全量档位（`--profile full`，39 工具）**：覆盖资产与项目检索/登记/复用分析、个人长期记忆（`memory_*`）、结构化知识与图谱（`knowledge_*`）、人际关系表（`people_*`）及复盘与同步，并按客户端权限等级真实裁剪 `tools/list`（`read` 仅见 20 个只读工具）；
+  - **4 级权限与可信度护栏**：`read` / `candidate_submission` / `metadata_update` / `admin`，全局刻意不暴露物理删除或覆写原文件工具；外部 MCP 禁止自封 A 级、禁止直接打星、禁止空证据或同提交者自证 `verified`；全部出站载荷统一经 `app/security/egress.py` 拦截受限内容。
 - 客户端配置模板见 `config/mcp_examples/`（覆盖 Antigravity / Codex / Gemini / OpenCode）与 [docs/MCP_SETUP.md](docs/MCP_SETUP.md)、[docs/CHATGPT_PROMPT_AND_SETUP.md](docs/CHATGPT_PROMPT_AND_SETUP.md)。
 
 ---
@@ -267,31 +265,31 @@ data/vault/
 ProjectMemoryOS/
 ├── app/                # 核心应用包（v2.1.0）
 │   ├── core/           # 配置（含冻结/便携路径解析）、日志脱敏、统一分类投影（facets.py）、诊断、项目管理、资产/版本、审计、任务队列与容器
-│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–014）、SHA-256 CAS
+│   ├── storage/        # SQLite WAL 串行写队列、防篡改迁移（001–015）、SHA-256 CAS
 │   ├── retrieval/      # FTS5 + 中文双字词元联合检索引擎
 │   ├── discovery/      # 受控目录扫描、Watchdog 实时监控、排除规则与视觉策展器
 │   ├── ingestion/      # 多源文档/网页/聊天/历史项目只读解析
-│   ├── ai_gateway/     # OpenAI / Gemini 官方网关、运行时切模型与预算硬限
-│   ├── classification/ # 6 维价值评估、版本级验证、防伪知识库与 7 阶段准入
+│   ├── ai_gateway/     # OpenAI / Gemini 官方网关、运行时切模型、显式输出上限与预算发前拦截
+│   ├── classification/ # 6 维价值评估、版本哈希绑定验证、防伪知识库与 7 阶段准入
 │   ├── wiki/           # 9 步 LLM Wiki 流水线与 Inbox 自动处理
 │   ├── graph/          # 7 类有据知识图谱、最短路径与冲突台
 │   ├── memory/         # Personal Knowledge Model（A/B/C/D + 审批回滚）& 人际关系表 PeopleManager
 │   ├── vault/          # Obsidian 9 目录双向同步、aliases 防幽灵节点与主题星团
 │   ├── automation/     # Obsidian / Notion / 加密备份低风险自动守护调度器
 │   ├── github/         # GitHub REST API Level 1-3 只读分析
-│   ├── notion/         # Notion 六库受控双向同步（含 UTC 时间基准防误判与重试队列）
-│   ├── backup/         # AES-256-GCM 密钥分离 3-2-1 加密备份与隔离恢复
-│   ├── security/       # Windows DPAPI 凭据库与双层敏感内容拦截
+│   ├── notion/         # Notion 受控云端镜像（超长正文防截断合并、分页拉取、路径脱敏与冲突拦截）
+│   ├── backup/         # AES-256-GCM 密钥分离加密备份、脱盘覆盖审计、高星 CAS 托管与隔离恢复
+│   ├── security/       # Windows DPAPI 凭据库、双层敏感筛查与统一出站守卫（egress.py）
 │   ├── api/            # FastAPI 本机回环统一记忆 REST API（/api/v1）
-│   ├── mcp/            # FastMCP 39 工具、4 个只读 Resources 与 4 级权限矩阵
-│   ├── desktop/        # PySide6 桌面壳、内嵌资源和经典视图
-│   ├── workbench/      # 工作台私有接口、预览、授权与事件
+│   ├── mcp/            # FastMCP（readonly/core/full 档位、39 工具、5 类只读 Resources、3 Prompts 与内置 Skill Hub）
+│   ├── desktop/        # PySide6 桌面壳、内嵌资源（workbench.rcc）和经典视图
+│   ├── workbench/      # 工作台私有接口、同源分类检索、预览、授权与事件
 │   └── cli.py          # 统一命令入口（pmos + pmos-init/doctor/api/mcp/desktop/search/backup）
-├── config/             # 脱敏默认 YAML 配置与 MCP 客户端模板
-├── migrations/         # 非破坏性 SQL 迁移脚本（001–014，SHA-256 防篡改）
+├── config/             # 脱敏默认 YAML 配置与最小权限 MCP 客户端模板
+├── migrations/         # 非破坏性 SQL 迁移脚本（001–015，SHA-256 防篡改）
 ├── packaging/          # Windows 打包入口、PyInstaller 多入口 spec 与 Inno Setup 6 安装向导脚本
 ├── scripts/            # install.ps1 / start.ps1 / build_release.ps1 / doctor.py 等运维与打包脚本
-├── tests/              # 28 个测试模块（128 项用例），覆盖迁移、计费、双向同步、分类投影、备份和工作台
+├── tests/              # 31 个测试模块（140 项用例），覆盖迁移、安全护栏、计费、同步、分类、备份和工作台
 ├── workbench/          # React、TypeScript 源码、锁文件、资源构建与离屏验收
 ├── docs/               # 架构、迁移、API、MCP、部署、使用、灾备与外部接入全套指南
 ├── CHANGELOG.md        # 完整版本变更日志（与 docs/CHANGELOG.md 同步）

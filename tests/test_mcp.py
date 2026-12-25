@@ -169,14 +169,28 @@ def test_two_independent_clients_shared_db_submission_and_retrieval(
         asset_id = reg["asset"]["id"]
         version_id = reg["version"]["id"]
 
-        # Codex 录入版本级验证证据与知识条目
-        val = codex.record_validation(
+        # Codex 给自己刚提交的版本提交 passed 仅记为受限报告（防自证），不能直接自封 verified
+        self_val = codex.record_validation(
             asset_id=asset_id,
             asset_version_id=version_id,
+            expected_content_hash=reg["version"]["content_hash"],
+            validation_type="rendered_image",
+            result="passed",
+            details="自测提交记录",
+        )
+        assert self_val["self_attestation_restricted"] is True
+        assert self_val["computed_status"] == "partially_verified"
+
+        # 独立验证客户端 Gemini 绑定精确版本与内容哈希独立复验后，方升格为 verified
+        val = gemini.record_validation(
+            asset_id=asset_id,
+            asset_version_id=version_id,
+            expected_content_hash=reg["version"]["content_hash"],
             validation_type="rendered_image",
             result="passed",
             details="已在 Chromium 与 PowerPoint 中无锯齿矢量渲染通过",
         )
+        assert val["self_attestation_restricted"] is False
         assert val["computed_status"] == "verified"
 
         codex.register_knowledge(
@@ -200,7 +214,7 @@ def test_two_independent_clients_shared_db_submission_and_retrieval(
 
         guide = gemini.get_asset_usage_guide(asset_id=asset_id)
         assert guide["validation_status"] == "verified"
-        assert len(guide["validation_evidences"]) == 1
+        assert len(guide["validation_evidences"]) == 2
         assert len(guide["linked_knowledge"]) == 1
 
         kctx = gemini.get_knowledge_context(topic="PPT", project_id=project_id)
@@ -270,12 +284,15 @@ def test_real_stdio_mcp_subprocess_handshake_and_tool_call(
 
                 tools_resp = await session.list_tools()
                 tool_names = {t.name for t in tools_resp.tools}
-                assert len(tool_names) == 39
+                # P1-05：candidate_submission 权限真实过滤暴露列表（仅 31 个可用工具，不暴露 admin/metadata_update 写入口）
+                assert len(tool_names) == 31
                 assert "register_asset" in tool_names
                 assert "search_assets" in tool_names
                 assert "memory_search" in tool_names
                 assert "memory_create" in tool_names
                 assert "weekly_review" in tool_names
+                assert "scan_source" not in tool_names
+                assert "sync_notion" not in tool_names
 
                 # 通过真实 JSON-RPC 调用 register_asset 提交资产
                 reg_call = await session.call_tool(

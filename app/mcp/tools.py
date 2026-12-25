@@ -21,7 +21,12 @@ from app.classification.validation_manager import (
     ValidationOutcome,
 )
 from app.core.container import MemoryOSRuntime
-from app.core.exceptions import EntityNotFoundError, SecurityPolicyError, ValidationError
+from app.core.exceptions import (
+    EntityNotFoundError,
+    PermissionDeniedError,
+    SecurityPolicyError,
+    ValidationError,
+)
 from app.core.facets import (
     AssetFacet,
     AssetScope,
@@ -59,6 +64,8 @@ from app.memory.models import (
     MemoryExpirationStatus,
     MemoryVerificationStatus,
 )
+from app.security.egress import EgressDestination, check_egress
+from app.storage.cas import compute_file_sha256
 
 
 def _parse_enum(enum_cls: type[Any], value: str | None, field_name: str) -> Any:
@@ -89,6 +96,8 @@ class PMOSMCPTools:
             client_name=client_name,
             audit=runtime.audit,
         )
+        # pmos_propose 幂等去重表：request_id -> (payload_hash, response_dict)
+        self._proposal_cache: dict[str, tuple[str, dict[str, Any]]] = {}
 
     @property
     def permission_level(self) -> MCPPermissionLevel:
@@ -178,6 +187,7 @@ class PMOSMCPTools:
             min_reusability_score=min_reusability_score,
             min_user_rating=min_user_rating,
             only_rated=bool(only_rated),
+            exclude_restricted=True,
             scope=parsed_scope.value,
             facet=parsed_facet.value if parsed_facet else None,
             sort_by=sort_mode,
@@ -200,6 +210,24 @@ class PMOSMCPTools:
                     f"核心精选库（scope='curated'）无匹配，但 PPT 大宗索引库有 {probe.total_count} 条命中；"
                     "如需复用模板请传入 scope='ppt_library' 或 scope='all'。"
                 )
+
+        # 统一出站安全过滤（阻断标题/正文/评语/标签命中受限词的条目）
+        filtered_items = [
+            it
+            for it in resp.items
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(it.asset_name, it.description, it.usage_instructions, it.user_attitude_note, *it.tags),
+            ).allowed
+        ]
+        if len(filtered_items) != len(resp.items):
+            resp = resp.model_copy(
+                update={
+                    "items": filtered_items,
+                    "total_count": max(len(filtered_items), resp.total_count - (len(resp.items) - len(filtered_items))),
+                }
+            )
 
         if view_mode == "counts":
             out: dict[str, Any] = {
@@ -253,21 +281,60 @@ class PMOSMCPTools:
             result["hint"] = "以上为精简索引视图；如需路径、版本与完整说明，请对选中 asset_id 调用 get_asset 或 get_asset_usage_guide。"
         return result
 
-    def get_asset(self, *, asset_id: str) -> dict[str, Any]:
+    def _parse_asset_ref(self, raw_ref: str) -> tuple[str, str | None]:
+        """解析 `pmos:asset/{id}/version/{vid}` 或裸 `asset_id` 为 `(asset_id, version_id)`。"""
+        text = (raw_ref or "").strip()
+        if text.startswith("pmos:asset/"):
+            rest = text[len("pmos:asset/") :]
+            if "/version/" in rest:
+                aid, vid = rest.split("/version/", 1)
+                return aid.strip(), vid.strip() or None
+            return rest.strip(), None
+        return text, None
+
+    def get_asset(self, *, asset_id: str, version_id: str | None = None) -> dict[str, Any]:
         self._policy.enforce("get_asset")
-        asset = self._runtime.assets.get_asset(asset_id)
+        parsed_aid, parsed_vid = self._parse_asset_ref(asset_id)
+        target_vid = version_id or parsed_vid
+        asset = self._runtime.assets.get_asset(parsed_aid)
         if asset is None:
             raise EntityNotFoundError(f"资产不存在: {asset_id}")
-        versions = self._runtime.versions.list_versions(asset_id)
-        latest = versions[-1] if versions else None
+        egress = check_egress(
+            self._runtime.screener,
+            destination=EgressDestination.MCP_AGENT,
+            security_classification=asset.security_classification,
+            texts=(
+                asset.name,
+                asset.description,
+                asset.usage_instructions,
+                asset.user_attitude_note,
+                *[t.tag for t in asset.tags],
+            ),
+        )
+        if not egress.allowed:
+            raise EntityNotFoundError(f"资产不存在或无权访问: {asset_id}")
+        versions = self._runtime.versions.list_versions(parsed_aid)
+        selected_ver = None
+        if target_vid:
+            selected_ver = next((v for v in versions if v.id == target_vid), None)
+            if selected_ver is None:
+                raise EntityNotFoundError(f"资产 {parsed_aid} 不存在指定版本: {target_vid}")
+        else:
+            selected_ver = versions[-1] if versions else None
         validations = (
-            self._runtime.validations.list_for_version(latest.id)
-            if latest is not None
+            self._runtime.validations.list_for_version(selected_ver.id)
+            if selected_ver is not None
             else []
         )
-        related = self._runtime.assets.get_related_assets(asset_id)
+        related = self._runtime.assets.get_related_assets(parsed_aid)
         return {
             "asset": asset.model_dump(),
+            "ref": (
+                f"pmos:asset/{asset.id}/version/{selected_ver.id}"
+                if selected_ver is not None
+                else f"pmos:asset/{asset.id}"
+            ),
+            "selected_version": selected_ver.model_dump() if selected_ver is not None else None,
             "user_attitude": build_user_attitude_payload(
                 asset.user_rating,
                 asset.user_attitude_note,
@@ -301,24 +368,96 @@ class PMOSMCPTools:
             "items": [p.model_dump() for p in projects],
         }
 
-    def get_project_context(self, *, project_id: str, max_assets: int = 30) -> dict[str, Any]:
+    def get_project_context(
+        self,
+        *,
+        project_id: str,
+        max_assets: int = 30,
+        view: str = "index",
+    ) -> dict[str, Any]:
         self._policy.enforce("get_project_context")
         project = self._runtime.projects.get_project(project_id)
         if project is None:
             raise EntityNotFoundError(f"项目不存在: {project_id}")
-        assets = self._runtime.assets.list_assets(project_id=project_id, limit=max_assets)
-        verified_assets = [a for a in assets if a.validation_status == ValidationStatus.VERIFIED]
-        knowledge_items = self._runtime.knowledge.list_knowledge(
-            source_project_id=project_id, limit=30
+
+        # 从 SQL 查真实总量，避免把分页 limit 当作项目真实资产总数
+        count_row = self._runtime.db.query_one(
+            """
+            SELECT
+                COUNT(*) AS total_cnt,
+                SUM(CASE WHEN validation_status = 'verified' THEN 1 ELSE 0 END) AS verified_cnt
+            FROM assets
+            WHERE project_id = ?
+              AND security_classification IN ('public', 'internal')
+            """,
+            (project_id,),
         )
+        total_assets = int(count_row["total_cnt"] or 0) if count_row else 0
+        total_verified = int(count_row["verified_cnt"] or 0) if count_row else 0
+
+        raw_assets = self._runtime.assets.list_assets(project_id=project_id, limit=max_assets)
+        visible_assets = [
+            a
+            for a in raw_assets
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                security_classification=a.security_classification,
+                texts=(a.name, a.description, a.usage_instructions),
+            ).allowed
+        ]
+        raw_knowledge = self._runtime.knowledge.list_knowledge(
+            source_project_id=project_id, limit=20
+        )
+        visible_knowledge = [
+            k
+            for k in raw_knowledge
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(k.title, k.content, k.applicable_conditions, k.limitations),
+            ).allowed
+        ]
         sessions = self._list_recent_sessions(project_id=project_id, limit=10)
+        compact = (view or "index").strip().lower() != "full"
+        if compact:
+            assets_payload = [
+                {
+                    "id": a.id,
+                    "name": a.name,
+                    "asset_type": a.asset_type.value,
+                    "validation_status": a.validation_status.value,
+                    "current_version": a.current_version,
+                    "user_rating": a.user_rating,
+                    "summary": " ".join((a.description or "").split())[:140],
+                }
+                for a in visible_assets
+            ]
+            knowledge_payload = [
+                {
+                    "id": k.id,
+                    "title": k.title,
+                    "validation_status": k.validation_status.value,
+                    "summary": " ".join((k.content or "").split())[:180],
+                    "trust": "external" if k.validation_status != ValidationStatus.VERIFIED else "verified",
+                    "use": "evidence_only",
+                }
+                for k in visible_knowledge
+            ]
+        else:
+            assets_payload = [a.model_dump() for a in visible_assets]
+            knowledge_payload = [k.model_dump() for k in visible_knowledge]
+
         return {
             "project": project.model_dump(),
-            "asset_count": len(assets),
-            "verified_asset_count": len(verified_assets),
-            "assets": [a.model_dump() for a in assets],
-            "knowledge": [k.model_dump() for k in knowledge_items],
+            "asset_count": total_assets,
+            "total_asset_count": total_assets,
+            "returned_asset_count": len(assets_payload),
+            "verified_asset_count": total_verified,
+            "assets": assets_payload,
+            "knowledge": knowledge_payload,
             "recent_agent_sessions": sessions,
+            "view": "index" if compact else "full",
         }
 
     def get_related_assets(self, *, asset_id: str) -> dict[str, Any]:
@@ -339,26 +478,63 @@ class PMOSMCPTools:
         source_project_id: str | None = None,
         validation_status: str | None = None,
         limit: int = 30,
+        view: str = "index",
     ) -> dict[str, Any]:
         self._policy.enforce("search_knowledge")
         if limit < 1 or limit > 200:
             raise ValidationError("limit 必须在 1 到 200 之间")
         parsed_status = _parse_enum(ValidationStatus, validation_status, "validation_status")
         if query and query.strip():
-            records = self._runtime.knowledge.search_knowledge(query.strip(), limit=limit)
-            if source_project_id:
-                records = [r for r in records if r.source_project_id == source_project_id]
-            if parsed_status is not None:
-                records = [r for r in records if r.validation_status == parsed_status]
+            records = self._runtime.knowledge.search_knowledge(
+                query.strip(),
+                source_project_id=source_project_id,
+                validation_status=parsed_status,
+                limit=limit,
+            )
         else:
             records = self._runtime.knowledge.list_knowledge(
                 source_project_id=source_project_id,
                 validation_status=parsed_status,
                 limit=limit,
             )
+        visible = [
+            r
+            for r in records
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(r.title, r.content, r.applicable_conditions, r.limitations),
+            ).allowed
+        ]
+        compact = (view or "index").strip().lower() != "full"
+        items: list[dict[str, Any]] = []
+        for r in visible:
+            trust = "verified" if r.validation_status == ValidationStatus.VERIFIED else "external"
+            if compact:
+                items.append(
+                    {
+                        "id": r.id,
+                        "ref": f"pmos:knowledge/{r.id}/rev/{r.current_revision}",
+                        "title": r.title,
+                        "knowledge_type": r.knowledge_type,
+                        "source_project_id": r.source_project_id,
+                        "validation_status": r.validation_status.value,
+                        "confidence": r.confidence,
+                        "summary": " ".join((r.content or "").split())[:240],
+                        "trust": trust,
+                        "use": "evidence_only",
+                    }
+                )
+            else:
+                d = r.model_dump()
+                d["trust"] = trust
+                d["use"] = "evidence_only"
+                items.append(d)
         return {
-            "total_count": len(records),
-            "items": [r.model_dump() for r in records],
+            "total_count": len(items),
+            "returned_count": len(items),
+            "view": "index" if compact else "full",
+            "items": items,
         }
 
     def list_recent_assets(
@@ -412,6 +588,10 @@ class PMOSMCPTools:
             raise ValidationError("register_asset 必须提供 file_path 或 content 之一")
         if has_file and has_content:
             raise ValidationError("register_asset 不能同时提供 file_path 与 content")
+        if user_rating is not None:
+            raise PermissionDeniedError(
+                "主观权重星级（user_rating）仅允许本人在桌面端确认，外部 MCP 不可直接写入星级"
+            )
         if not (0.0 <= reusability_score <= 100.0):
             raise ValidationError("reusability_score 必须在 0.0 到 100.0 之间")
         if user_attitude_note.strip():
@@ -523,12 +703,14 @@ class PMOSMCPTools:
         validation_type: str,
         result: str,
         asset_version_id: str | None = None,
+        expected_content_hash: str | None = None,
         evidence_uri: str = "",
         environment: str = "",
         details: str = "",
     ) -> dict[str, Any]:
         self._policy.enforce("record_validation")
-        if self._runtime.assets.get_asset(asset_id) is None:
+        asset = self._runtime.assets.get_asset(asset_id)
+        if asset is None:
             raise EntityNotFoundError(f"资产不存在: {asset_id}")
 
         parsed_vtype: ValidationEvidenceType = _parse_enum(
@@ -538,16 +720,30 @@ class PMOSMCPTools:
         if parsed_vtype is None or parsed_outcome is None:
             raise ValidationError("validation_type 与 result 均为必填项")
 
-        if asset_version_id:
-            ver = self._runtime.versions.get_version_by_id(asset_version_id)
-            if ver is None or ver.asset_id != asset_id:
-                raise EntityNotFoundError(f"资产 {asset_id} 不存在指定版本: {asset_version_id}")
-            target_version_id = ver.id
-        else:
-            latest = self._runtime.versions.get_latest_version(asset_id)
-            if latest is None:
-                raise EntityNotFoundError(f"资产 {asset_id} 缺少版本记录")
-            target_version_id = latest.id
+        # P0-02 硬约束 1：必须显式绑定精确 asset_version_id，绝不替提交者猜测最新版本
+        if not asset_version_id or not str(asset_version_id).strip():
+            raise ValidationError(
+                "record_validation 必须显式提供 asset_version_id，禁止省略版本以防跨版本误标验证状态"
+            )
+
+        ver = self._runtime.versions.get_version_by_id(asset_version_id.strip())
+        if ver is None or ver.asset_id != asset_id:
+            raise EntityNotFoundError(f"资产 {asset_id} 不存在指定版本: {asset_version_id}")
+        target_version_id = ver.id
+
+        # P0-02 硬约束 2：禁止空证据自封 passed
+        has_evidence = bool(evidence_uri.strip() or details.strip())
+        if parsed_outcome == ValidationOutcome.PASSED and not has_evidence:
+            raise ValidationError(
+                "提交 passed 验证结果必须提供可核查证据（evidence_uri 或具体验证观察 details），严禁空证据自封 verified"
+            )
+
+        # P0-02 硬约束 3：防同一提交者给自己的同一版本完成独立验证自证
+        is_self_attestation = (
+            asset.source_type == SourceType.AGENT_SUBMISSION
+            and self.client_name in (ver.change_description or "")
+        )
+        allow_auto_promote = not is_self_attestation
 
         record, computed = self._runtime.validations.record_validation(
             asset_version_id=target_version_id,
@@ -556,12 +752,16 @@ class PMOSMCPTools:
             evidence_uri=evidence_uri,
             environment=environment,
             details=details,
+            expected_content_hash=expected_content_hash,
+            allow_auto_promote=allow_auto_promote,
             actor=self.actor,
         )
         return {
             "asset_id": asset_id,
             "asset_version_id": target_version_id,
+            "content_hash": ver.content_hash,
             "computed_status": computed.value,
+            "self_attestation_restricted": is_self_attestation,
             "record": record.model_dump(),
         }
 
@@ -624,6 +824,10 @@ class PMOSMCPTools:
     ) -> dict[str, Any]:
         """更新资产描述性元数据、分类标签、用户权重评分（1~5 星）与态度评语（严禁篡改历史版本，评分仅按用户口头表态代记）。"""
         self._policy.enforce("update_asset_metadata")
+        if user_rating is not None or clear_user_rating:
+            raise PermissionDeniedError(
+                "主观权重星级（user_rating）仅允许本人在桌面端确认或清空，外部 MCP 不可直接修改星级"
+            )
         if user_attitude_note is not None and user_attitude_note.strip():
             note_screen = self._runtime.screener.screen_text(user_attitude_note)
             if note_screen.is_blocked:
@@ -752,19 +956,34 @@ class PMOSMCPTools:
         asset_type: str | None = None,
         min_reusability_score: float = 50.0,
         verified_only: bool = False,
+        scope: str = "curated",
+        include_caution: bool = False,
         limit: int = 20,
     ) -> dict[str, Any]:
         self._policy.enforce("find_reusable_components")
         if limit < 1 or limit > 200:
             raise ValidationError("limit 必须在 1 到 200 之间")
+        parsed_scope = parse_scope(scope, default=AssetScope.CURATED)
         sq = SearchQuery(
             text=query,
             asset_type=_parse_enum(AssetType, asset_type, "asset_type"),
             validation_status=ValidationStatus.VERIFIED if verified_only else None,
             min_reusability_score=min_reusability_score,
+            exclude_restricted=True,
+            exclude_caution=not include_caution,
+            scope=parsed_scope.value,
             limit=limit,
         )
         resp = self._runtime.search.search(sq)
+        visible_items = [
+            it
+            for it in resp.items
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(it.asset_name, it.description, it.usage_instructions, it.user_attitude_note, *it.tags),
+            ).allowed
+        ]
         # 优先排序：用户权重正向优先、避雷(1★)垫底；其次按验证状态与复用分降序
         priority = {
             ValidationStatus.VERIFIED: 3,
@@ -773,7 +992,7 @@ class PMOSMCPTools:
             ValidationStatus.CANDIDATE: 0,
         }
         sorted_items = sorted(
-            resp.items,
+            visible_items,
             key=lambda it: (
                 0 if it.user_rating == 1 else 1,
                 user_rating_weight_delta(it.user_rating),
@@ -792,24 +1011,46 @@ class PMOSMCPTools:
             dumped_items.append(row)
         return {
             "total_count": len(dumped_items),
+            "scope": parsed_scope.value,
             "verified_only": verified_only,
             "min_reusability_score": min_reusability_score,
             "items": dumped_items,
         }
 
-    def get_asset_usage_guide(self, *, asset_id: str) -> dict[str, Any]:
+    def get_asset_usage_guide(self, *, asset_id: str, version_id: str | None = None) -> dict[str, Any]:
         self._policy.enforce("get_asset_usage_guide")
-        asset = self._runtime.assets.get_asset(asset_id)
+        parsed_aid, parsed_vid = self._parse_asset_ref(asset_id)
+        target_vid = version_id or parsed_vid
+        asset = self._runtime.assets.get_asset(parsed_aid)
         if asset is None:
             raise EntityNotFoundError(f"资产不存在: {asset_id}")
-        latest = self._runtime.versions.get_latest_version(asset_id)
+        egress = check_egress(
+            self._runtime.screener,
+            destination=EgressDestination.MCP_AGENT,
+            security_classification=asset.security_classification,
+            texts=(
+                asset.name,
+                asset.description,
+                asset.usage_instructions,
+                asset.user_attitude_note,
+                *[t.tag for t in asset.tags],
+            ),
+        )
+        if not egress.allowed:
+            raise EntityNotFoundError(f"资产不存在或无权访问: {asset_id}")
+        if target_vid:
+            selected_ver = self._runtime.versions.get_version_by_id(target_vid)
+            if selected_ver is None or selected_ver.asset_id != parsed_aid:
+                raise EntityNotFoundError(f"资产 {parsed_aid} 不存在指定版本: {target_vid}")
+        else:
+            selected_ver = self._runtime.versions.get_latest_version(parsed_aid)
         validations = (
-            self._runtime.validations.list_for_version(latest.id)
-            if latest is not None
+            self._runtime.validations.list_for_version(selected_ver.id)
+            if selected_ver is not None
             else []
         )
-        related = self._runtime.assets.get_related_assets(asset_id)
-        linked_knowledge = self._find_knowledge_by_asset(asset_id)
+        related = self._runtime.assets.get_related_assets(parsed_aid)
+        linked_knowledge = self._find_knowledge_by_asset(parsed_aid)
         project = (
             self._runtime.projects.get_project(asset.project_id)
             if asset.project_id is not None
@@ -817,11 +1058,20 @@ class PMOSMCPTools:
         )
         return {
             "asset_id": asset.id,
+            "ref": (
+                f"pmos:asset/{asset.id}/version/{selected_ver.id}"
+                if selected_ver is not None
+                else f"pmos:asset/{asset.id}"
+            ),
             "asset_name": asset.name,
             "description": asset.description,
             "asset_type": asset.asset_type.value,
             "project": project.model_dump() if project else None,
-            "validation_status": asset.validation_status.value,
+            "validation_status": (
+                self._runtime.validations.get_version_status(selected_ver.id)
+                if selected_ver is not None
+                else asset.validation_status.value
+            ),
             "reusability_score": asset.reusability_score,
             "user_rating": asset.user_rating,
             "user_attitude_note": asset.user_attitude_note,
@@ -835,7 +1085,7 @@ class PMOSMCPTools:
             "storage_location": asset.storage_location,
             "usage_instructions": asset.usage_instructions,
             "tags": [t.tag for t in asset.tags],
-            "latest_version": latest.model_dump() if latest else None,
+            "latest_version": selected_ver.model_dump() if selected_ver else None,
             "validation_evidences": [v.model_dump() for v in validations],
             "related_assets": [r.model_dump() for r in related],
             "linked_knowledge": linked_knowledge,
@@ -1027,6 +1277,7 @@ class PMOSMCPTools:
         min_confidence: float | None = None,
         include_inactive: bool = False,
         limit: int = 30,
+        view: str = "index",
     ) -> dict[str, Any]:
         self._policy.enforce("memory_search")
         if limit < 1 or limit > 200:
@@ -1034,7 +1285,7 @@ class PMOSMCPTools:
         parsed_cat = _parse_enum(MemoryCategory, category, "category")
         parsed_ver = _parse_enum(MemoryVerificationStatus, verification_status, "verification_status")
         parsed_exp = _parse_enum(MemoryExpirationStatus, expiration_status, "expiration_status")
-        items = self._runtime.memories.search_memories(
+        raw_items = self._runtime.memories.search_memories(
             query=query,
             category=parsed_cat,
             verification_status=parsed_ver,
@@ -1043,9 +1294,42 @@ class PMOSMCPTools:
             include_inactive=include_inactive,
             limit=limit,
         )
+        # 统一出站过滤：标题、正文、标签任一命中受限规则即不可流向外部 Agent
+        items = [
+            m
+            for m in raw_items
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(m.title, m.content, *m.tags),
+            ).allowed
+        ]
+        compact = (view or "index").strip().lower() != "full"
+        out_items: list[dict[str, Any]] = []
+        for m in items:
+            if compact:
+                out_items.append(
+                    {
+                        "memory_id": m.memory_id,
+                        "ref": f"pmos:memory/{m.memory_id}/rev/{m.current_revision}",
+                        "title": m.title,
+                        "category": m.category.value,
+                        "verification_status": m.verification_status.value,
+                        "verification_grade": m.verification_grade,
+                        "expiration_status": m.expiration_status.value,
+                        "confidence": m.confidence,
+                        "tags": m.tags[:6],
+                        "summary": " ".join((m.content or "").split())[:220],
+                        "updated_at": m.updated_at,
+                    }
+                )
+            else:
+                out_items.append({**m.model_dump(), "verification_grade": m.verification_grade})
         return {
-            "total_count": len(items),
-            "items": [{**m.model_dump(), "verification_grade": m.verification_grade} for m in items],
+            "total_count": len(out_items),
+            "returned_count": len(out_items),
+            "view": "index" if compact else "full",
+            "items": out_items,
         }
 
     def memory_read(
@@ -1056,8 +1340,15 @@ class PMOSMCPTools:
     ) -> dict[str, Any]:
         self._policy.enforce("memory_read")
         bundle = self._runtime.memories.trace_provenance(memory_id)
+        m = bundle.memory
+        if not check_egress(
+            self._runtime.screener,
+            destination=EgressDestination.MCP_AGENT,
+            texts=(m.title, m.content, *m.tags),
+        ).allowed:
+            raise EntityNotFoundError(f"记忆不存在或受出站策略保护: {memory_id}")
         data = bundle.model_dump()
-        data["memory"]["verification_grade"] = bundle.memory.verification_grade
+        data["memory"]["verification_grade"] = m.verification_grade
         if not include_revisions:
             data["revisions"] = []
         return data
@@ -1194,19 +1485,20 @@ class PMOSMCPTools:
         knowledge_type: str | None = None,
         validation_status: str | None = None,
         limit: int = 30,
+        view: str = "index",
     ) -> dict[str, Any]:
         self._policy.enforce("knowledge_search")
         if limit < 1 or limit > 200:
             raise ValidationError("limit 必须在 1 到 200 之间")
         parsed_status = _parse_enum(ValidationStatus, validation_status, "validation_status")
         if query and query.strip():
-            records = self._runtime.knowledge.search_knowledge(query.strip(), limit=limit)
-            if source_project_id:
-                records = [r for r in records if r.source_project_id == source_project_id]
-            if knowledge_type:
-                records = [r for r in records if r.knowledge_type == knowledge_type.strip()]
-            if parsed_status is not None:
-                records = [r for r in records if r.validation_status == parsed_status]
+            records = self._runtime.knowledge.search_knowledge(
+                query.strip(),
+                source_project_id=source_project_id,
+                knowledge_type=knowledge_type,
+                validation_status=parsed_status,
+                limit=limit,
+            )
         else:
             records = self._runtime.knowledge.list_knowledge(
                 source_project_id=source_project_id,
@@ -1214,7 +1506,47 @@ class PMOSMCPTools:
                 validation_status=parsed_status,
                 limit=limit,
             )
-        return {"total_count": len(records), "items": [r.model_dump() for r in records]}
+        visible = [
+            r
+            for r in records
+            if check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(r.title, r.content, r.applicable_conditions, r.limitations),
+            ).allowed
+        ]
+        compact = (view or "index").strip().lower() != "full"
+        items: list[dict[str, Any]] = []
+        for r in visible:
+            trust = "verified" if r.validation_status == ValidationStatus.VERIFIED else "external"
+            if compact:
+                items.append(
+                    {
+                        "id": r.id,
+                        "ref": f"pmos:knowledge/{r.id}/rev/{r.current_revision}",
+                        "title": r.title,
+                        "knowledge_type": r.knowledge_type,
+                        "source_project_id": r.source_project_id,
+                        "validation_status": r.validation_status.value,
+                        "confidence": r.confidence,
+                        "core_concepts": r.core_concepts[:8],
+                        "summary": " ".join((r.content or "").split())[:240],
+                        "trust": trust,
+                        "use": "evidence_only",
+                        "updated_at": r.updated_at,
+                    }
+                )
+            else:
+                d = r.model_dump()
+                d["trust"] = trust
+                d["use"] = "evidence_only"
+                items.append(d)
+        return {
+            "total_count": len(items),
+            "returned_count": len(items),
+            "view": "index" if compact else "full",
+            "items": items,
+        }
 
     def knowledge_read(
         self,
@@ -1227,6 +1559,12 @@ class PMOSMCPTools:
         rec = self._runtime.knowledge.get_knowledge(knowledge_id)
         if rec is None:
             raise EntityNotFoundError(f"知识条目不存在: {knowledge_id}")
+        if not check_egress(
+            self._runtime.screener,
+            destination=EgressDestination.MCP_AGENT,
+            texts=(rec.title, rec.content, rec.applicable_conditions, rec.limitations),
+        ).allowed:
+            raise EntityNotFoundError(f"知识条目不存在或受出站策略保护: {knowledge_id}")
         rels = self._runtime.knowledge.list_relations(knowledge_id=knowledge_id) if include_relations else []
         revs = self._runtime.knowledge.list_revisions(knowledge_id) if include_revisions else []
         conflicts = [
@@ -1234,8 +1572,11 @@ class PMOSMCPTools:
             for c in self._runtime.knowledge.list_conflicts(limit=50)
             if knowledge_id in (c.entity_a_id, c.entity_b_id)
         ]
+        k_dump = rec.model_dump()
+        k_dump["trust"] = "verified" if rec.validation_status == ValidationStatus.VERIFIED else "external"
+        k_dump["use"] = "evidence_only"
         return {
-            "knowledge": rec.model_dump(),
+            "knowledge": k_dump,
             "relations": [r.model_dump() for r in rels],
             "revisions": [rv.model_dump() for rv in revs],
             "conflicts": conflicts,
@@ -1262,9 +1603,8 @@ class PMOSMCPTools:
         screen = self._runtime.screener.screen_text(f"{title}\n{content}")
         if screen.is_blocked:
             raise SecurityPolicyError(f"知识内容含敏感密钥特征，已拒绝写入: {', '.join(screen.findings)}")
-        citations = list(source_citations or [])
-        if not citations:
-            citations = [f"agent_submission:{self.actor}"]
+        # P0-02：无真实出处时不把提交者伪装成事实出处，保持空列表与 unverified 状态
+        citations = [str(c).strip() for c in (source_citations or []) if str(c).strip()]
         merged_concepts: list[str] = []
         seen_c: set[str] = set()
         for raw in [*(core_concepts or []), *(tags or [])]:
@@ -1367,10 +1707,14 @@ class PMOSMCPTools:
             tech_stack=tech_stack,
             actor=self.actor,
         )
+        vault_sync_status = "disabled"
         if self._runtime.config.settings.obsidian.auto_sync_on_write:
-            self._runtime.vault.write_project_note(updated)
+            written_path = self._runtime.vault.write_project_note(updated)
             self._runtime.vault.refresh_homepage()
-        return updated.model_dump()
+            vault_sync_status = "synced" if written_path else "conflict"
+        result = updated.model_dump()
+        result["vault_sync_status"] = vault_sync_status
+        return result
 
     def daily_summary(
         self,
@@ -1633,7 +1977,11 @@ class PMOSMCPTools:
                 MemoryVerificationStatus.SOURCE_BACKED,
             ):
                 continue
-            if not self._runtime.screener.screen_text(rec.content).allow_cloud_sync:
+            if not check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(rec.title, rec.content, *rec.tags),
+            ).allowed:
                 continue
             text = " ".join((rec.content or "").split())
             if len(text) > 160:
@@ -1697,3 +2045,444 @@ class PMOSMCPTools:
             raise SecurityPolicyError(
                 f"标签内容中检测到敏感凭据，已拒绝写入: {', '.join(screen.findings)}"
             )
+
+    # =========================================================================
+    # Minimal Core / Readonly Profile Tools (pmos_brief / pmos_search / pmos_read / pmos_propose)
+    # =========================================================================
+
+    def pmos_brief(
+        self,
+        *,
+        goal: str,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """任务上下文最小聚合包（<=5 条、紧凑 JSON <= 2 KiB，统一出站过滤与版本引用）。"""
+        self._policy.enforce("pmos_brief")
+        cleaned_goal = (goal or "").strip()
+        hits: list[dict[str, Any]] = []
+        seen_refs: set[str] = set()
+
+        def _append_hit(entry: dict[str, Any]) -> None:
+            if len(hits) >= 5:
+                return
+            ref = entry.get("ref", "")
+            if ref and ref in seen_refs:
+                return
+            if ref:
+                seen_refs.add(ref)
+            hits.append(entry)
+
+        # 1. 项目上下文（如已指定或按目标词匹配唯一活跃项目）
+        if project_id:
+            proj = self._runtime.projects.get_project(project_id)
+            if proj is not None and check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(proj.name, proj.description, proj.progress_summary),
+            ).allowed:
+                _append_hit(
+                    {
+                        "ref": f"pmos:project/{proj.id}",
+                        "title": proj.name[:28],
+                        "kind": "project",
+                        "match": "指定项目",
+                        "status": proj.status.value,
+                        "trust": "local",
+                        "summary": " ".join((proj.progress_summary or proj.description or "").split())[:90],
+                    }
+                )
+        elif cleaned_goal:
+            projs = self._runtime.projects.search_projects(cleaned_goal, limit=3)
+            if len(projs) == 1:
+                p0 = projs[0]
+                if check_egress(
+                    self._runtime.screener,
+                    destination=EgressDestination.MCP_AGENT,
+                    texts=(p0.name, p0.description, p0.progress_summary),
+                ).allowed:
+                    _append_hit(
+                        {
+                            "ref": f"pmos:project/{p0.id}",
+                            "title": p0.name[:28],
+                            "kind": "project",
+                            "match": "项目名匹配",
+                            "status": p0.status.value,
+                            "trust": "local",
+                        }
+                    )
+
+        # 2. 相关已确认偏好（有效、未过期 A/B 级，至多 1~2 条）
+        mems = self._runtime.memories.search_memories(
+            query=cleaned_goal,
+            include_inactive=False,
+            limit=10,
+        )
+        for m in mems:
+            if len(hits) >= 2:
+                break
+            if m.verification_status not in (
+                MemoryVerificationStatus.USER_STATED,
+                MemoryVerificationStatus.SOURCE_BACKED,
+            ):
+                continue
+            if not check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(m.title, m.content, *m.tags),
+            ).allowed:
+                continue
+            _append_hit(
+                {
+                    "ref": f"pmos:memory/{m.memory_id}/rev/{m.current_revision}",
+                    "title": (m.title or m.content)[:28],
+                    "kind": "memory",
+                    "match": f"确认偏好({m.verification_grade})",
+                    "status": m.verification_status.value,
+                    "trust": "user" if m.verification_grade == "A" else "source_backed",
+                }
+            )
+
+        # 3. 精选资产候选（避开 1★ 避雷与受限项）
+        sq = SearchQuery(
+            text=cleaned_goal or None,
+            project_id=project_id,
+            scope=AssetScope.CURATED.value,
+            exclude_restricted=True,
+            exclude_caution=True,
+            limit=5,
+        )
+        aresp = self._runtime.search.search(sq)
+        for it in aresp.items:
+            if len(hits) >= 5:
+                break
+            if not check_egress(
+                self._runtime.screener,
+                destination=EgressDestination.MCP_AGENT,
+                texts=(it.asset_name, it.description, it.usage_instructions, it.user_attitude_note, *it.tags),
+            ).allowed:
+                continue
+            entry: dict[str, Any] = {
+                "ref": f"pmos:asset/{it.asset_id}/version/{it.version.version_id}",
+                "title": it.asset_name[:28],
+                "kind": "asset",
+                "match": ",".join(it.match_reasons[:2]) or "curated",
+                "status": it.validation_status.value,
+                "trust": "verified" if it.validation_status == ValidationStatus.VERIFIED else "unverified",
+            }
+            if it.user_rating is not None:
+                entry["rating"] = it.user_rating
+            if it.validation_status != ValidationStatus.VERIFIED:
+                entry["warning"] = "无此版本实测记录"
+            _append_hit(entry)
+
+        # 4. 补足知识证据（如有余量）
+        if len(hits) < 5 and cleaned_goal:
+            ks = self._runtime.knowledge.search_knowledge(
+                cleaned_goal,
+                source_project_id=project_id,
+                limit=5,
+            )
+            for k in ks:
+                if len(hits) >= 5:
+                    break
+                if not check_egress(
+                    self._runtime.screener,
+                    destination=EgressDestination.MCP_AGENT,
+                    texts=(k.title, k.content, k.applicable_conditions, k.limitations),
+                ).allowed:
+                    continue
+                _append_hit(
+                    {
+                        "ref": f"pmos:knowledge/{k.id}/rev/{k.current_revision}",
+                        "title": k.title[:28],
+                        "kind": "knowledge",
+                        "match": "知识命中",
+                        "status": k.validation_status.value,
+                        "trust": "verified" if k.validation_status == ValidationStatus.VERIFIED else "external",
+                        "use": "evidence_only",
+                    }
+                )
+
+        payload: dict[str, Any] = {
+            "state": "ok" if hits else "empty",
+            "scope": "curated",
+            "hits": hits,
+            "next": "pmos_read" if hits else "pmos_search",
+        }
+        # 严格控制首包体积 <= 2 KiB
+        while len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 2048 and len(hits) > 1:
+            hits.pop()
+        return payload
+
+    def pmos_search(
+        self,
+        *,
+        kind: str = "asset",
+        q: str = "",
+        project_id: str | None = None,
+        scope: str | None = None,
+        facet: str | None = None,
+        limit: int = 5,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """统一精简检索入口（asset / project / memory / knowledge）。"""
+        self._policy.enforce("pmos_search")
+        clean_kind = (kind or "asset").strip().lower()
+        safe_limit = max(1, min(int(limit), 20))
+        safe_offset = max(0, int(offset))
+
+        if clean_kind == "asset":
+            res = self.search_assets(
+                query=q or None,
+                project_id=project_id,
+                scope=scope,
+                facet=facet,
+                limit=safe_limit,
+                offset=safe_offset,
+                view="index",
+                include_facets=False,
+            )
+            compact_hits = []
+            for it in res["items"]:
+                aid = it["asset_id"]
+                latest = self._runtime.versions.get_latest_version(aid)
+                ref = f"pmos:asset/{aid}/version/{latest.id}" if latest else f"pmos:asset/{aid}"
+                row = {
+                    "ref": ref,
+                    "title": str(it.get("name") or "")[:40],
+                    "facet": it.get("facet"),
+                    "status": it.get("validation_status"),
+                    "summary": str(it.get("summary") or "")[:100],
+                }
+                if "user_rating" in it:
+                    row["rating"] = it["user_rating"]
+                if "attitude_warning" in it:
+                    row["warning"] = it["attitude_warning"]
+                compact_hits.append(row)
+            out: dict[str, Any] = {
+                "kind": "asset",
+                "scope": res["scope"],
+                "matched_total": res["total_count"],
+                "returned_count": len(compact_hits),
+                "hits": compact_hits,
+            }
+            if res.get("has_more"):
+                out["next_offset"] = res["next_offset"]
+            if res.get("hint"):
+                out["hint"] = res["hint"]
+            return out
+
+        if clean_kind == "knowledge":
+            res = self.knowledge_search(
+                query=q,
+                source_project_id=project_id,
+                limit=safe_limit,
+                view="index",
+            )
+            return {
+                "kind": "knowledge",
+                "matched_total": res["total_count"],
+                "returned_count": res["returned_count"],
+                "hits": res["items"],
+            }
+
+        if clean_kind == "memory":
+            res = self.memory_search(query=q, limit=safe_limit, view="index")
+            return {
+                "kind": "memory",
+                "matched_total": res["total_count"],
+                "returned_count": res["returned_count"],
+                "hits": res["items"],
+            }
+
+        if clean_kind == "project":
+            res = self.search_projects(query=q or None, limit=safe_limit)
+            hits = [
+                {
+                    "ref": f"pmos:project/{p['id']}",
+                    "title": p["name"],
+                    "status": p["status"],
+                    "summary": " ".join((p.get("progress_summary") or p.get("description") or "").split())[:120],
+                }
+                for p in res["items"]
+            ]
+            return {
+                "kind": "project",
+                "matched_total": res["total_count"],
+                "returned_count": len(hits),
+                "hits": hits,
+            }
+
+        raise ValidationError("kind 仅支持 asset | project | memory | knowledge")
+
+    def pmos_read(
+        self,
+        *,
+        ref: str,
+        part: str = "summary",
+    ) -> dict[str, Any]:
+        """按带版本引用精确读取单条摘要、证据或用法（绝不静默替换失效版本）。"""
+        self._policy.enforce("pmos_read")
+        cleaned_ref = (ref or "").strip()
+        clean_part = (part or "summary").strip().lower()
+        if clean_part not in ("summary", "evidence", "usage"):
+            raise ValidationError("part 仅支持 summary | evidence | usage")
+
+        if cleaned_ref.startswith("pmos:asset/"):
+            aid, vid = self._parse_asset_ref(cleaned_ref)
+            detail = self.get_asset(asset_id=aid, version_id=vid)
+            ver = detail.get("selected_version")
+            integrity_state = "ok"
+            if ver is not None:
+                sha = str(ver.get("content_hash") or "").strip().lower()
+                if not self._runtime.cas.exists(sha):
+                    uri = str(ver.get("storage_uri") or "")
+                    if uri.startswith("cas://"):
+                        integrity_state = "source_missing"
+                    else:
+                        from app.core.version_manager import _uri_to_local_path
+
+                        try:
+                            lp = _uri_to_local_path(uri)
+                        except Exception:
+                            lp = Path(str(detail["asset"].get("source_location") or ""))
+                        if not lp.is_file():
+                            integrity_state = "source_missing"
+                        elif compute_file_sha256(lp)[0] != sha:
+                            integrity_state = "source_drift"
+            if clean_part == "evidence":
+                return {
+                    "ref": detail["ref"],
+                    "integrity": integrity_state,
+                    "version": ver,
+                    "validations": detail["latest_version_validations"],
+                }
+            if clean_part == "usage":
+                return {
+                    "ref": detail["ref"],
+                    "integrity": integrity_state,
+                    "name": detail["asset"]["name"],
+                    "usage_instructions": detail["asset"]["usage_instructions"],
+                    "user_attitude": detail["user_attitude"],
+                }
+            return {
+                "ref": detail["ref"],
+                "integrity": integrity_state,
+                "name": detail["asset"]["name"],
+                "asset_type": detail["asset"]["asset_type"],
+                "validation_status": detail["asset"]["validation_status"],
+                "description": detail["asset"]["description"][:600],
+                "user_attitude": detail["user_attitude"],
+            }
+
+        if cleaned_ref.startswith("pmos:knowledge/"):
+            rest = cleaned_ref[len("pmos:knowledge/") :]
+            kid = rest.split("/rev/", 1)[0].strip()
+            data = self.knowledge_read(knowledge_id=kid, include_relations=(clean_part == "evidence"), include_revisions=False)
+            k = data["knowledge"]
+            return {
+                "ref": f"pmos:knowledge/{kid}/rev/{k['current_revision']}",
+                "title": k["title"],
+                "validation_status": k["validation_status"],
+                "trust": k["trust"],
+                "use": "evidence_only",
+                "content": k["content"][:1500] if clean_part != "evidence" else k["content"][:400],
+                "source_citations": k.get("source_citations", []),
+                "relations": data["relations"] if clean_part == "evidence" else [],
+            }
+
+        if cleaned_ref.startswith("pmos:memory/"):
+            rest = cleaned_ref[len("pmos:memory/") :]
+            mid = rest.split("/rev/", 1)[0].strip()
+            data = self.memory_read(memory_id=mid, include_revisions=(clean_part == "evidence"))
+            m = data["memory"]
+            return {
+                "ref": f"pmos:memory/{mid}/rev/{m['current_revision']}",
+                "title": m["title"],
+                "category": m["category"],
+                "verification_status": m["verification_status"],
+                "verification_grade": m["verification_grade"],
+                "content": m["content"][:1000],
+                "revisions": data["revisions"] if clean_part == "evidence" else [],
+            }
+
+        if cleaned_ref.startswith("pmos:project/"):
+            pid = cleaned_ref[len("pmos:project/") :].strip()
+            return self.get_project_context(project_id=pid, max_assets=10, view="index")
+
+        raise ValidationError("ref 须以 pmos:asset/ | pmos:knowledge/ | pmos:memory/ | pmos:project/ 开头")
+
+    def pmos_propose(
+        self,
+        *,
+        kind: str,
+        statement: str,
+        request_id: str,
+        title: str = "",
+        project_id: str | None = None,
+        target_ref: str | None = None,
+        evidence_ref: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """受控幂等候选提议入口（仅写可撤回候选，绝无确认事实、打星、外发或执行能力）。"""
+        self._policy.enforce("pmos_propose")
+        req_id = (request_id or "").strip()
+        if not req_id:
+            raise ValidationError("request_id 不能为空（用于幂等去重）")
+        clean_kind = (kind or "").strip().lower()
+        clean_stmt = (statement or "").strip()
+        if not clean_stmt:
+            raise ValidationError("statement 不能为空")
+
+        import hashlib
+
+        fp = hashlib.sha256(
+            json.dumps(
+                [clean_kind, clean_stmt, title.strip(), project_id or "", target_ref or "", evidence_ref or "", list(tags or [])],
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        cached = self._proposal_cache.get(req_id)
+        if cached is not None:
+            old_fp, old_resp = cached
+            if old_fp != fp:
+                raise ValidationError(f"request_id '{req_id}' 已被用于不同内容的提议，拒绝覆盖")
+            return {**old_resp, "idempotent_replay": True}
+
+        if clean_kind == "memory":
+            created = self.memory_create(
+                title=title.strip() or clean_stmt[:48],
+                content=clean_stmt,
+                category="experiences",
+                source_id=(evidence_ref or "").strip(),
+                confidence=0.65,
+                verification_status="ai_inferred",
+                tags=tags,
+            )
+            resp = {
+                "proposal_kind": "memory",
+                "request_id": req_id,
+                "ref": f"pmos:memory/{created['memory_id']}/rev/{created['current_revision']}",
+                "status": created["verification_status"],
+                "grade": created["verification_grade"],
+            }
+        elif clean_kind == "knowledge":
+            citations = [evidence_ref.strip()] if (evidence_ref and evidence_ref.strip()) else []
+            created = self.knowledge_create(
+                title=title.strip() or clean_stmt[:48],
+                content=clean_stmt,
+                source_project_id=project_id,
+                source_citations=citations,
+                tags=tags,
+            )
+            resp = {
+                "proposal_kind": "knowledge",
+                "request_id": req_id,
+                "ref": f"pmos:knowledge/{created['id']}/rev/{created['current_revision']}",
+                "status": created["validation_status"],
+            }
+        else:
+            raise ValidationError("pmos_propose 的 kind 仅支持 memory | knowledge")
+
+        self._proposal_cache[req_id] = (fp, resp)
+        return resp

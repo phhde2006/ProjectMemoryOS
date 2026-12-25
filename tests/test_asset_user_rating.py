@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from PySide6.QtWidgets import QApplication
 
 from app.api.server import create_app
-from app.core.exceptions import SecurityPolicyError, ValidationError
+from app.core.exceptions import PermissionDeniedError, SecurityPolicyError, ValidationError
 from app.core.models import AssetType, ImportMode, ProjectOrigin, SearchQuery, ValidationStatus
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.views.assets import AssetsView
@@ -158,9 +158,15 @@ def test_mcp_and_rest_api_rating_workflow(runtime, tmp_path: Path) -> None:
         permission_level=MCPPermissionLevel.METADATA_UPDATE,
         client_name="test_agent",
     )
-    # 严格保持 39 工具契约
+    # 按权限过滤工具：METADATA_UPDATE 不暴露 admin 运维工具，ADMIN 完整保留 39 工具
     listed = asyncio.run(mcp_server.list_tools())
-    assert len(listed) == 39
+    assert len(listed) == 37
+    admin_server, _ = create_mcp_server(
+        runtime,
+        permission_level=MCPPermissionLevel.ADMIN,
+        client_name="test_admin",
+    )
+    assert len(asyncio.run(admin_server.list_tools())) == 39
 
     # 1. MCP search_assets 精简索引视图透出评分、评语与 1★ 避雷警示
     idx_res = tools.search_assets(query="宣传海报", scope="curated", view="index", limit=10)
@@ -187,20 +193,27 @@ def test_mcp_and_rest_api_rating_workflow(runtime, tmp_path: Path) -> None:
     assert guide["user_attitude"]["user_rating"] == 5
     assert guide["user_attitude"]["stars"] == "★★★★★"
 
-    # 3. MCP find_reusable_components 优先 5★ 且 1★ 垫底带警示
-    reusable = tools.find_reusable_components(query="宣传海报", min_reusability_score=50.0)
-    assert reusable["items"][0]["asset_id"] == ids["a5"]
-    assert reusable["items"][-1]["asset_id"] == ids["a1"]
-    assert "避雷警示" in reusable["items"][-1]["attitude_warning"]
+    # 3. MCP find_reusable_components 默认过滤 1★ 避雷资产，显式 include_caution=True 才带警示返回
+    reusable_default = tools.find_reusable_components(query="宣传海报", min_reusability_score=50.0)
+    assert reusable_default["items"][0]["asset_id"] == ids["a5"]
+    assert all(it["asset_id"] != ids["a1"] for it in reusable_default["items"])
 
-    # 4. MCP update_asset_metadata 代记评分与敏感凭据拦截
-    updated = tools.update_asset_metadata(
-        asset_id=ids["a3"],
-        user_rating=4,
-        user_attitude_note="用户确认：适合做简洁风初稿",
+    reusable_all = tools.find_reusable_components(
+        query="宣传海报", min_reusability_score=50.0, include_caution=True
     )
-    assert updated["user_rating"] == 4
-    assert updated["user_attitude"]["rating_label"] == "推荐复用"
+    assert reusable_all["items"][0]["asset_id"] == ids["a5"]
+    assert reusable_all["items"][-1]["asset_id"] == ids["a1"]
+    assert "避雷警示" in reusable_all["items"][-1]["attitude_warning"]
+
+    # 4. P0-02 安全护栏：外部 MCP 禁止直接修改/清空用户主观星级，敏感评语仍拦截
+    with pytest.raises(PermissionDeniedError):
+        tools.update_asset_metadata(
+            asset_id=ids["a3"],
+            user_rating=4,
+            user_attitude_note="外部尝试直接打分",
+        )
+    with pytest.raises(PermissionDeniedError):
+        tools.update_asset_metadata(asset_id=ids["a5"], clear_user_rating=True)
 
     fake_secret = "sk-" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
     with pytest.raises(SecurityPolicyError):

@@ -32,7 +32,33 @@ _LEVEL_RANK: dict[MCPPermissionLevel, int] = {
     MCPPermissionLevel.ADMIN: 40,
 }
 
-# 全部 39 个规范工具（19 个 v1.0 兼容资产工具 + 15 个 v2.0 个人记忆/知识图谱/项目/复盘工具 + 5 个人际关系表工具）与所需最低权限映射表
+class MCPProfile(StrEnum):
+    READONLY = "readonly"
+    CORE = "core"
+    FULL = "full"
+
+
+CORE_READONLY_TOOLS: tuple[str, ...] = (
+    "pmos_brief",
+    "pmos_search",
+    "pmos_read",
+)
+
+CORE_PROFILE_TOOLS: tuple[str, ...] = (
+    *CORE_READONLY_TOOLS,
+    "pmos_propose",
+)
+
+
+CORE_TOOL_REQUIRED_PERMISSION: dict[str, MCPPermissionLevel] = {
+    "pmos_brief": MCPPermissionLevel.READ,
+    "pmos_search": MCPPermissionLevel.READ,
+    "pmos_read": MCPPermissionLevel.READ,
+    "pmos_propose": MCPPermissionLevel.CANDIDATE_SUBMISSION,
+}
+
+
+# 全部 39 个规范工具（full 兼容档位）的最低权限映射表
 TOOL_REQUIRED_PERMISSION: dict[str, MCPPermissionLevel] = {
     # Search and Read (7)
     "search_assets": MCPPermissionLevel.READ,
@@ -94,6 +120,17 @@ FORBIDDEN_DESTRUCTIVE_KEYWORDS: tuple[str, ...] = (
 )
 
 
+def parse_mcp_profile(raw: str | MCPProfile) -> MCPProfile:
+    if isinstance(raw, MCPProfile):
+        return raw
+    cleaned = raw.strip().lower()
+    try:
+        return MCPProfile(cleaned)
+    except ValueError as exc:
+        valid = ", ".join(p.value for p in MCPProfile)
+        raise ValidationError(f"无效的 MCP profile {raw!r}，允许值: {valid}") from exc
+
+
 def parse_permission_level(raw: str | MCPPermissionLevel) -> MCPPermissionLevel:
     if isinstance(raw, MCPPermissionLevel):
         return raw
@@ -124,13 +161,13 @@ class MCPPermissionPolicy:
         return f"mcp:{self.client_name}"
 
     def is_allowed(self, tool_name: str) -> bool:
-        required = TOOL_REQUIRED_PERMISSION.get(tool_name)
+        required = TOOL_REQUIRED_PERMISSION.get(tool_name) or CORE_TOOL_REQUIRED_PERMISSION.get(tool_name)
         if required is None:
             return False
         return _LEVEL_RANK[self.level] >= _LEVEL_RANK[required]
 
     def enforce(self, tool_name: str) -> None:
-        required = TOOL_REQUIRED_PERMISSION.get(tool_name)
+        required = TOOL_REQUIRED_PERMISSION.get(tool_name) or CORE_TOOL_REQUIRED_PERMISSION.get(tool_name)
         if required is None:
             raise PermissionDeniedError(f"未知或受禁的 MCP 工具: {tool_name}")
         if _LEVEL_RANK[self.level] < _LEVEL_RANK[required]:

@@ -1,7 +1,9 @@
 # Codex MCP Server 配置示例（写入 ~/.codex/config.toml）
+# 默认最小权限推荐：--profile core --permission-level read（只读）；如需提议候选可设为 candidate_submission；
+# 仅在执行本地扫描或运维任务时再显式启用 --profile full --permission-level admin。
 [mcp_servers.project-memory-os]
 command = 'C:\path\to\ProjectMemoryOS\.venv\Scripts\python.exe'
-args = ['C:\path\to\ProjectMemoryOS\scripts\run_mcp.py', "--transport", "stdio", "--client-name", "codex", "--permission-level", "admin"]
+args = ['C:\path\to\ProjectMemoryOS\scripts\run_mcp.py', "--transport", "stdio", "--client-name", "codex", "--profile", "core", "--permission-level", "read"]
 startup_timeout_sec = 30.0
 
 [mcp_servers.project-memory-os.env]

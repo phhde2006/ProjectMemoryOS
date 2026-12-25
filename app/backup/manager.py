@@ -84,6 +84,27 @@ class BackupVerificationReport(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class BackupCoverageReport(BaseModel):
+    """备份与脱盘可恢复覆盖率审计报告（区分归档完整、当前可读与脱离原盘可恢复）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    scope: str = "curated"
+    total_current_versions: int = 0
+    cas_backed_count: int = 0
+    reference_readable_count: int = 0
+    reference_readable_unique_bytes: int = 0
+    reference_drifted_count: int = 0
+    reference_missing_count: int = 0
+    high_rated_unprotected_ids: list[str] = Field(default_factory=list)
+    drifted_asset_ids: list[str] = Field(default_factory=list)
+    missing_asset_ids: list[str] = Field(default_factory=list)
+    latest_backup_at: str | None = None
+    has_secondary_copy: bool = False
+    has_offsite_copy: bool = False
+    meets_3_2_1: bool = False
+
+
 class RestoreReport(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -94,6 +115,8 @@ class RestoreReport(BaseModel):
     restored_cas_files: int = 0
     restored_inbox_files: int = 0
     restored_config_files: int = 0
+    offline_recoverable_versions: int = 0
+    external_only_versions: int = 0
     db_integrity: str = ""
     verification: BackupVerificationReport
 
@@ -726,10 +749,34 @@ class BackupManager:
                     shutil.copy2(yml, dest_cfg / yml.name)
                     restored_cfg += 1
 
-        # 5. 恢复后终验
+        # 5. 恢复后终验（包含数据库完整性与脱离原盘可恢复版本清点）
         final_integrity = _check_sqlite_integrity(dest_db)
         if final_integrity != "ok":
             raise IntegrityError(f"恢复后目标数据库校验失败: {final_integrity}")
+
+        dest_cas = dest_data / self._config.settings.storage.cas_subdir
+        offline_ok = 0
+        external_only = 0
+        rconn = sqlite3.connect(f"file:{dest_db.as_posix()}?mode=ro", uri=True)
+        try:
+            vrows = rconn.execute(
+                """
+                SELECT av.content_hash
+                FROM assets a
+                JOIN asset_versions av
+                  ON av.asset_id = a.id AND av.version_number = a.current_version
+                """
+            ).fetchall()
+            for (sha,) in vrows:
+                sha_str = str(sha or "").strip().lower()
+                if len(sha_str) >= 4:
+                    cand = dest_cas / sha_str[:2] / sha_str[2:4] / sha_str
+                    if cand.is_file() and compute_file_sha256(cand)[0] == sha_str:
+                        offline_ok += 1
+                        continue
+                external_only += 1
+        finally:
+            rconn.close()
 
         self._audit.record(
             actor=actor,
@@ -741,6 +788,8 @@ class BackupManager:
                 "restored_cas_files": restored_cas,
                 "restored_inbox_files": restored_inbox,
                 "restored_config_files": restored_cfg,
+                "offline_recoverable_versions": offline_ok,
+                "external_only_versions": external_only,
                 "db_integrity": final_integrity,
             },
         )
@@ -752,9 +801,201 @@ class BackupManager:
             restored_cas_files=restored_cas,
             restored_inbox_files=restored_inbox,
             restored_config_files=restored_cfg,
+            offline_recoverable_versions=offline_ok,
+            external_only_versions=external_only,
             db_integrity=final_integrity,
             verification=verification,
         )
+
+    # ------------------------------------------------------------------
+    # P0-04：脱盘可恢复覆盖率审计 & 选择性托管纯引用资产至 CAS
+    # ------------------------------------------------------------------
+    def audit_recovery_coverage(self, *, scope: str = "curated") -> BackupCoverageReport:
+        """清点当前版本中已进 CAS（脱盘可恢复）、仅外部引用（可读/漂移/缺失）及 3-2-1 真实状态。"""
+        from app.core.facets import AssetScope, is_bulk_archive_asset, parse_scope
+        from app.core.version_manager import _uri_to_local_path
+        from app.storage.cas import ContentAddressedStorage
+
+        cas = ContentAddressedStorage(self._config.cas_dir)
+        target_scope = parse_scope(scope, default=AssetScope.CURATED)
+        cas_backed = 0
+        ref_readable = 0
+        ref_drifted = 0
+        ref_missing = 0
+        seen_ref_hashes: dict[str, int] = {}
+        high_rated_unprotected: list[str] = []
+        drifted_ids: list[str] = []
+        missing_ids: list[str] = []
+        total = 0
+
+        with self._db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.id AS asset_id, a.user_rating, a.source_location,
+                       p.name AS project_name,
+                       av.id AS version_id, av.content_hash, av.file_size, av.storage_uri
+                FROM assets a
+                JOIN asset_versions av
+                  ON av.asset_id = a.id AND av.version_number = a.current_version
+                LEFT JOIN projects p ON p.id = a.project_id
+                """
+            ).fetchall()
+            tag_rows = conn.execute("SELECT asset_id, tag FROM asset_tags").fetchall()
+            tags_by_asset: dict[str, list[str]] = {}
+            for tr in tag_rows:
+                tags_by_asset.setdefault(tr["asset_id"], []).append(tr["tag"])
+
+            for r in rows:
+                aid = r["asset_id"]
+                is_bulk = is_bulk_archive_asset(r["project_name"], tags_by_asset.get(aid, ()))
+                row_scope = AssetScope.PPT_LIBRARY if is_bulk else AssetScope.CURATED
+                if target_scope != AssetScope.ALL and row_scope != target_scope:
+                    continue
+                total += 1
+                sha = str(r["content_hash"] or "").strip().lower()
+                blob = cas.get_blob_path(sha) if len(sha) >= 4 else None
+                if blob is not None and blob.is_file():
+                    cas_backed += 1
+                    continue
+
+                # 尚未进 CAS，检查纯引用路径可读性与哈希匹配
+                if r["user_rating"] is not None and int(r["user_rating"]) >= 4:
+                    high_rated_unprotected.append(aid)
+
+                uri = str(r["storage_uri"] or "")
+                try:
+                    local_path = _uri_to_local_path(uri) if uri and not uri.startswith("cas://") else Path(str(r["source_location"] or ""))
+                except Exception:
+                    local_path = Path(str(r["source_location"] or ""))
+
+                if not str(local_path) or not local_path.is_file():
+                    ref_missing += 1
+                    missing_ids.append(aid)
+                    continue
+                try:
+                    st = local_path.stat()
+                    if int(r["file_size"] or 0) > 0 and st.st_size != int(r["file_size"]):
+                        ref_drifted += 1
+                        drifted_ids.append(aid)
+                        continue
+                    actual_sha, actual_size = compute_file_sha256(local_path)
+                    if actual_sha != sha:
+                        ref_drifted += 1
+                        drifted_ids.append(aid)
+                        continue
+                    ref_readable += 1
+                    seen_ref_hashes.setdefault(sha, actual_size)
+                except OSError:
+                    ref_missing += 1
+                    missing_ids.append(aid)
+
+        latest = self._db.query_one(
+            """
+            SELECT created_at, secondary_path, offsite_path
+            FROM backup_records
+            WHERE status = 'completed'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """
+        )
+        has_sec = bool(latest and str(latest["secondary_path"] or "").strip())
+        has_off = bool(latest and str(latest["offsite_path"] or "").strip())
+        return BackupCoverageReport(
+            scope=target_scope.value,
+            total_current_versions=total,
+            cas_backed_count=cas_backed,
+            reference_readable_count=ref_readable,
+            reference_readable_unique_bytes=sum(seen_ref_hashes.values()),
+            reference_drifted_count=ref_drifted,
+            reference_missing_count=ref_missing,
+            high_rated_unprotected_ids=high_rated_unprotected,
+            drifted_asset_ids=drifted_ids,
+            missing_asset_ids=missing_ids,
+            latest_backup_at=str(latest["created_at"]) if latest else None,
+            has_secondary_copy=has_sec,
+            has_offsite_copy=has_off,
+            meets_3_2_1=bool(latest is not None and has_sec and has_off),
+        )
+
+    def protect_reference_assets_to_cas(
+        self,
+        *,
+        asset_ids: list[str] | None = None,
+        min_user_rating: int | None = None,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        """选择性将指定纯引用当前版本安全复制进 CAS（原件只读不改），使其随备份脱盘可恢复。"""
+        from app.core.version_manager import _uri_to_local_path
+        from app.storage.cas import ContentAddressedStorage
+
+        cas = ContentAddressedStorage(self._config.cas_dir)
+        if asset_ids is None and min_user_rating is None:
+            raise ValidationError("请显式指定 asset_ids 或 min_user_rating，禁止盲目全库复制大宗模板")
+
+        clauses = []
+        params: list[Any] = []
+        if asset_ids is not None:
+            clean_ids = [aid.strip() for aid in asset_ids if aid and aid.strip()]
+            if not clean_ids:
+                return {"protected": [], "already_in_cas": [], "skipped_drifted": [], "skipped_missing": []}
+            clauses.append(f"a.id IN ({','.join('?' for _ in clean_ids)})")
+            params.extend(clean_ids)
+        if min_user_rating is not None:
+            clauses.append("a.user_rating >= ?")
+            params.append(int(min_user_rating))
+
+        rows = self._db.query_all(
+            f"""
+            SELECT a.id AS asset_id, a.source_location,
+                   av.id AS version_id, av.content_hash, av.file_size, av.storage_uri
+            FROM assets a
+            JOIN asset_versions av
+              ON av.asset_id = a.id AND av.version_number = a.current_version
+            WHERE {' AND '.join(clauses)}
+            """,
+            tuple(params),
+        )
+
+        protected: list[str] = []
+        already_in_cas: list[str] = []
+        skipped_drifted: list[str] = []
+        skipped_missing: list[str] = []
+
+        for r in rows:
+            aid = r["asset_id"]
+            sha = str(r["content_hash"] or "").strip().lower()
+            if len(sha) >= 4 and cas.exists(sha):
+                already_in_cas.append(aid)
+                continue
+            uri = str(r["storage_uri"] or "")
+            try:
+                local_path = _uri_to_local_path(uri) if uri and not uri.startswith("cas://") else Path(str(r["source_location"] or ""))
+            except Exception:
+                local_path = Path(str(r["source_location"] or ""))
+            if not str(local_path) or not local_path.is_file():
+                skipped_missing.append(aid)
+                continue
+            actual_sha, _ = compute_file_sha256(local_path)
+            if actual_sha != sha:
+                skipped_drifted.append(aid)
+                continue
+            cas.store_file(local_path)
+            protected.append(aid)
+
+        if protected:
+            self._audit.record(
+                actor=actor,
+                action="backup.protect_to_cas",
+                target_type="asset",
+                target_id=",".join(protected[:10]),
+                details={"protected_count": len(protected), "asset_ids": protected},
+            )
+        return {
+            "protected": protected,
+            "already_in_cas": already_in_cas,
+            "skipped_drifted": skipped_drifted,
+            "skipped_missing": skipped_missing,
+        }
 
     # ------------------------------------------------------------------
     # 查询历史备份记录

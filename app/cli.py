@@ -202,8 +202,14 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--permission-level",
-        default=os.environ.get("PMOS_MCP_PERMISSION_LEVEL", "metadata_update"),
+        default=os.environ.get("PMOS_MCP_PERMISSION_LEVEL", "read"),
         choices=["read", "candidate_submission", "metadata_update", "admin"],
+    )
+    parser.add_argument(
+        "--profile",
+        default=os.environ.get("PMOS_MCP_PROFILE", "full"),
+        choices=["readonly", "core", "full"],
+        help="MCP 工具暴露档位：readonly（3只读工具）| core（3读+1提议）| full（按权限过滤完整39工具）",
     )
     parser.add_argument(
         "--client-name",
@@ -223,6 +229,7 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
         mcp_server, _ = create_mcp_server(
             runtime,
             permission_level=args.permission_level,
+            profile=args.profile,
             client_name=args.client_name,
             host=args.host,
             port=args.port,

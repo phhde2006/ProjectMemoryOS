@@ -9,30 +9,63 @@ import sys
 import threading
 
 from fastapi.responses import StreamingResponse
-from app.core.facets import format_categorized_tag
+from app.core.facets import (
+    AssetFacet,
+    AssetScope,
+    classify_asset_facet,
+    format_categorized_tag,
+    is_bulk_archive_asset,
+    parse_scope,
+)
 from app.core.version_manager import _uri_to_local_path
 from app.workbench.common import Fault, need, screen, hit
-from app.workbench.catalog import FACET, PUBLIC
+from app.workbench.catalog import PUBLIC
 from app.workbench.models import AssetType, ValidationStatus
 
 _DECODERS = threading.BoundedSemaphore(2)
-_TILE = f"""SELECT a.id,a.name,a.asset_type,a.project_id,a.updated_at,a.validation_status,
- a.user_rating,a.user_attitude_note,
- v.id version_id,v.version_number,{FACET} facet, coalesce(ev.rev,1) rev
+_TILE = f"""SELECT a.id,a.name,a.asset_type,a.project_id,a.source_location,a.updated_at,a.validation_status,
+ a.user_rating,a.user_attitude_note,p.name project_name,
+ v.id version_id,v.version_number, coalesce(ev.rev,1) rev
  FROM assets a JOIN asset_versions v ON a.id=v.asset_id AND v.version_number=a.current_version
+ LEFT JOIN projects p ON p.id=a.project_id
  LEFT JOIN entity_versions ev ON ev.kind='asset' AND ev.id=a.id WHERE {PUBLIC}"""
+
+_LEGACY_FACET_MAP: dict[str, set[str]] = {
+    "model": {AssetFacet.MODEL_3D.value},
+    "skill": {AssetFacet.SKILL_CODE.value},
+    "other": {AssetFacet.DATA_DOC.value, AssetFacet.DESIGN_PACK.value, AssetFacet.VIDEO.value},
+}
+_VALID_FACET_KEYS: set[str] = {f.value for f in AssetFacet} | set(_LEGACY_FACET_MAP.keys())
 
 
 def preview_kind(r):
-    if r["facet"] != "other" and r["facet"] != "skill":
+    facet = r["facet"]
+    if facet in (AssetFacet.IMAGE.value, AssetFacet.PAPER_CHART.value, AssetFacet.SVG.value, AssetFacet.MODEL_3D.value, AssetFacet.SLIDES.value, "model"):
         return "raster"
-    if r["facet"] == "skill" or r["asset_type"] in ("source_code", "script", "ai_prompt"):
+    if facet in (AssetFacet.SKILL_CODE.value, "skill") or r["asset_type"] in ("source_code", "script", "ai_prompt"):
         return "excerpt"
     return "none"
 
 
+def _attach_unified_facet(c, r: dict) -> dict:
+    tag_rows = c.all("SELECT tag FROM asset_tags WHERE asset_id=?", r["id"])
+    tags = [tr["tag"] for tr in tag_rows]
+    facet = classify_asset_facet(
+        r["asset_type"],
+        r["name"],
+        r.get("source_location") or "",
+        tags,
+    ).value
+    is_bulk = is_bulk_archive_asset(r.get("project_name"), tags)
+    enriched = dict(r)
+    enriched["facet"] = facet
+    enriched["_is_bulk"] = is_bulk
+    return enriched
+
+
 def tile(r):
-    return dict(r, preview=preview_kind(r))
+    clean = {k: v for k, v in r.items() if k not in ("source_location", "project_name", "_is_bulk")}
+    return dict(clean, preview=preview_kind(clean))
 
 
 def assets(c):
@@ -46,19 +79,35 @@ def assets(c):
         if k in c.q:
             sql += f" AND a.{k}=?"
             args.append(enum(c.q[k]))
+
+    requested_facets: set[str] | None = None
     if "facet" in c.q:
         vals = c.q["facet"]
-        if set(vals) - {"image", "svg", "slides", "model", "skill", "other"}:
+        if set(vals) - _VALID_FACET_KEYS:
             raise Fault()
-        sql += " AND facet IN (" + ",".join("?" * len(vals)) + ")"
-        args += vals
+        requested_facets = set()
+        for v in vals:
+            if v in _LEGACY_FACET_MAP:
+                requested_facets |= _LEGACY_FACET_MAP[v]
+            else:
+                requested_facets.add(v)
+
+    raw_scope = c.q.get("scope")
+    default_scope = AssetScope.ALL if "project_id" in c.q else AssetScope.CURATED
+    try:
+        target_scope = parse_scope(raw_scope, default=default_scope)
+    except ValueError as exc:
+        raise Fault() from exc
+
     if "q" in c.q:
         sql += " AND (instr(lower(a.name||a.description||a.usage_instructions||coalesce(a.user_attitude_note,'')),?) OR EXISTS(SELECT 1 FROM asset_tags WHERE asset_id=a.id AND instr(lower(tag),?)))"
         args.extend([c.q["q"].lower()] * 2)
+
     limit = number(c.q.get("limit", 48), 1, 100)
     key = digest([c.op, c.path, {k: v for k, v in c.q.items() if k != "cursor"}])
     watermark = c.one("SELECT max(seq) n FROM ui_events WHERE topic='asset'")["n"] or 0
     cur = c.q.get("cursor")
+    cursor_bound = None
     if cur:
         with c.state.lock:
             entry = c.state.cursors.get(cur)
@@ -70,12 +119,43 @@ def assets(c):
         if baseline != watermark:
             raise Fault(409, "cursor_stale", "标本已有变化，请刷新")
         total, updated, last = position
-        sql += " AND (a.updated_at,a.id)<(?,?)"
-        args += [updated, last]
+        cursor_bound = (updated, last)
     else:
         stamp = now()
-        total = c.one("SELECT count(*) n FROM (" + sql + ")", *args)["n"]
-    page = c.all(sql + " ORDER BY a.updated_at DESC,a.id DESC LIMIT ?", *args, limit + 1)
+        total = None
+
+    # 统一采用 facets.py 口径过滤作用域与 9 大业务分类，确保与经典端/MCP 零偏差
+    all_rows = c.all(sql + " ORDER BY a.updated_at DESC,a.id DESC", *args)
+    tag_rows_all = c.all("SELECT asset_id, tag FROM asset_tags")
+    tags_by_asset: dict[str, list[str]] = {}
+    for tr in tag_rows_all:
+        tags_by_asset.setdefault(tr["asset_id"], []).append(tr["tag"])
+
+    matched: list[dict] = []
+    for row in all_rows:
+        atags = tags_by_asset.get(row["id"], [])
+        is_bulk = is_bulk_archive_asset(row.get("project_name"), atags)
+        row_scope = AssetScope.PPT_LIBRARY if is_bulk else AssetScope.CURATED
+        if target_scope != AssetScope.ALL and row_scope != target_scope:
+            continue
+        facet_val = classify_asset_facet(
+            row["asset_type"],
+            row["name"],
+            row.get("source_location") or "",
+            atags,
+        ).value
+        if requested_facets is not None and facet_val not in requested_facets:
+            continue
+        enriched = dict(row)
+        enriched["facet"] = facet_val
+        matched.append(enriched)
+
+    if total is None:
+        total = len(matched)
+    if cursor_bound is not None:
+        matched = [x for x in matched if (x["updated_at"], x["id"]) < cursor_bound]
+
+    page = matched[: limit + 1]
     nxt = None
     if len(page) > limit:
         page.pop()
@@ -90,7 +170,8 @@ def assets(c):
 
 
 def item(c):
-    return need(c.one(_TILE + " AND a.id=?", c.ident))
+    row = need(c.one(_TILE + " AND a.id=?", c.ident))
+    return _attach_unified_facet(c, row)
 
 
 def asset(c):
@@ -100,6 +181,7 @@ def asset(c):
         data = dict(c.body)
         add_tags = data.pop("add_tags", [])
         remove_tags = data.pop("remove_tags", [])
+        remove_tag_ids = data.pop("remove_tag_ids", [])
         replace_tags = data.pop("replace_tags", None)
         note_val = data.get("user_attitude_note")
         if note_val and str(note_val).strip():
@@ -112,8 +194,15 @@ def asset(c):
         if replace_tags is not None:
             c.rt.assets.set_tags(c.ident, replace_tags, actor=c.author)
         else:
-            if remove_tags:
-                c.rt.assets.remove_tags(c.ident, remove_tags, actor=c.author)
+            if remove_tags or remove_tag_ids:
+                _, removed_rows = c.rt.assets.remove_tags_checked(
+                    c.ident,
+                    remove_tags,
+                    tag_ids=remove_tag_ids,
+                    actor=c.author,
+                )
+                if removed_rows == 0:
+                    raise Fault(409, "tag_not_removed", "指定标签不存在或已被移除，请刷新后重试")
             if add_tags:
                 c.rt.assets.add_tags(c.ident, add_tags, actor=c.author)
         r = item(c)
@@ -131,6 +220,15 @@ def asset(c):
         usage_instructions=a.usage_instructions,
         rated_at=a.rated_at,
         tags=[format_categorized_tag(t.tag, t.category) for t in a.tags],
+        tag_items=[
+            dict(
+                id=t.id,
+                tag=t.tag,
+                category=t.category,
+                label=format_categorized_tag(t.tag, t.category),
+            )
+            for t in a.tags
+        ],
         related=[hit("asset", x["id"], x["name"]) for x in related],
     )
 
@@ -155,7 +253,7 @@ def versions(c):
             evidence_count=v["evidence_count"],
             archived_copy=c.rt.cas.exists(v["content_hash"]),
             preview=preview_kind(asset),
-            views=3 if asset["facet"] == "model" else int(preview_kind(asset) == "raster"),
+            views=3 if asset["facet"] in ("model", AssetFacet.MODEL_3D.value) else int(preview_kind(asset) == "raster"),
         )
 
     return c.page(rows, version)
@@ -254,7 +352,7 @@ def preview(c):
     size = int(c.q.get("size", 256 if small else 1280))
     view = int(c.q.get("view", 1))
     if size not in ((256, 640, 1280) if small else (640, 1280, 1920)) or not 1 <= view <= (
-        3 if r["facet"] == "model" else 1
+        3 if r["facet"] in ("model", AssetFacet.MODEL_3D.value) else 1
     ):
         raise Fault()
     kind = preview_kind(r)

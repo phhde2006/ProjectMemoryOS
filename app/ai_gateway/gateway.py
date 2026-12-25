@@ -255,13 +255,29 @@ class AIGateway:
             for row in rows
         ]
 
-    async def _run_metered(self, provider, task_type, content, send, validate, target_ref=""):
+    async def _run_metered(
+        self,
+        provider,
+        task_type,
+        content,
+        send,
+        validate,
+        target_ref="",
+        context=None,
+    ):
         """Reserve and settle each actual attempt, including unusable responses, before retrying."""
+        from app.ai_gateway.prompts import PromptManager
+
         group = str(uuid.uuid4())
         attempts = 0
         embedding = task_type == AITaskType.EMBEDDING
-        estimate = estimate_tokens_from_text(content)
-        output = 0 if embedding else 1024
+        if embedding:
+            estimate = estimate_tokens_from_text(content)
+            output = 0
+        else:
+            sys_prompt, usr_prompt = PromptManager.build_messages(task_type.value, content, context)
+            estimate = estimate_tokens_from_text(sys_prompt + "\n" + usr_prompt)
+            output = 1024
 
         async def attempt():
             nonlocal attempts
@@ -370,6 +386,7 @@ class AIGateway:
                 provider_name=provider.provider_name,
             ),
             target_ref,
+            context=context,
         )
         return GatewayResult[TOut](
             data=parsed,

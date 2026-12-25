@@ -159,6 +159,27 @@ def serialize_project_properties(project: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _redact_local_path_for_cloud(raw: str) -> str:
+    """脱敏本机绝对磁盘路径，避免向 Notion 等云端外发本机用户名或盘符目录结构。"""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("cas://") or cleaned.startswith(("http://", "https://")):
+        return cleaned
+    # 检测 Windows 盘符路径 (C:\..., D:/...) 或 UNC / POSIX 绝对路径
+    is_abs = (
+        (len(cleaned) >= 3 and cleaned[1] == ":" and cleaned[2] in ("\\", "/"))
+        or cleaned.startswith("\\\\")
+        or cleaned.startswith("/")
+    )
+    if not is_abs:
+        return cleaned
+    from pathlib import Path
+
+    name = Path(cleaned).name
+    return f"local://{name}" if name else "[local-path-redacted]"
+
+
 def serialize_asset_properties(
     asset: dict[str, Any],
     *,
@@ -177,8 +198,8 @@ def serialize_asset_properties(
         "SecurityClassification": _select(asset.get("security_classification", "internal")),
         "CurrentVersion": {"number": int(asset.get("current_version", 1))},
         "ContentHash": _rt(asset.get("content_hash", "")),
-        "SourceLocation": _rt(asset.get("source_location", "")),
-        "StorageLocation": _rt(asset.get("storage_location", "")),
+        "SourceLocation": _rt(_redact_local_path_for_cloud(asset.get("source_location", ""))),
+        "StorageLocation": _rt(_redact_local_path_for_cloud(asset.get("storage_location", ""))),
         "BackupReference": _rt(backup_reference),
         "AttachmentPolicy": _select(attachment_policy),
         "Tags": _multi_select(tags),
@@ -197,7 +218,7 @@ def serialize_version_properties(version: dict[str, Any], *, asset_name: str) ->
         "VersionNumber": {"number": int(version["version_number"])},
         "ContentHash": _rt(version.get("content_hash", "")),
         "FileSize": {"number": int(version.get("file_size", 0))},
-        "StorageURI": _rt(version.get("storage_uri", "")),
+        "StorageURI": _rt(_redact_local_path_for_cloud(version.get("storage_uri", ""))),
         "ChangeDescription": _rt(version.get("change_description", "")),
         "CreatedAt": _rt(version.get("created_at", "")),
     }
@@ -234,7 +255,7 @@ def serialize_validation_properties(rec: dict[str, Any]) -> dict[str, Any]:
 
 def serialize_source_properties(src: dict[str, Any]) -> dict[str, Any]:
     return {
-        "Location": _title(src["source_location"]),
+        "Location": _title(_redact_local_path_for_cloud(src["source_location"])),
         "InternalUUID": _rt(src["id"]),
         "SourceType": _select(src["source_type"]),
         "Enabled": {"checkbox": bool(src.get("enabled", True))},

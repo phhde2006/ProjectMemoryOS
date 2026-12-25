@@ -6,6 +6,14 @@
 
 ## [未发布] · 白昼瓷釉星仪工坊 & AI 友好调用层
 
+### 安全与架构加固（深度审查 P0-01 ~ P0-04 & P1-05 ~ P1-07 全项落地）
+
+- **P0-01 镜像同步防截断与背书保护**：Notion 双向拉取改为三方字段级安全合并——超 1,900 字长正文未改动时逐字节保留、远端改动截断预览转入冲突拒绝覆盖、正确区分未传与显式清空 `""`、同时间戳正文变更进入分歧队列、补全 `next_cursor` 多页拉取、知识正文实质变更自动重置 `verified` 为 `unverified`；Obsidian 改写 B 级记忆与 `verified` 知识不再继承旧出处/背书；`project_update` 回执如实附带 `vault_sync_status`。
+- **P0-02 可信度与版本验证防自证**：无来源 `source_backed` 自动退回 `ai_inferred`；过期 `expires_at` 记忆退出默认读取与摘要；外部 MCP 禁止直接修改/清空 `user_rating` 星级；`record_validation` 强制显式提供 `asset_version_id` 与可核查证据、支持 `expected_content_hash` 防跨版张冠李戴、禁止同提交者自证直接升格 `verified`；`knowledge_create` 不再把提交者伪造为事实出处。
+- **P0-03 统一出站守卫与预算硬上限**：新增 `app/security/egress.py` 统一拦截 `RESTRICTED`/`SENSITIVE_EXCLUDED` 与受限词（覆盖 Notion、Brief、MCP 列表与详情），Notion 外发载荷自动脱敏本机绝对路径，未验证知识标注 `trust=external`/`use=evidence_only`；OpenAI/Gemini 显式传 `max_tokens`/`maxOutputTokens`，预算按完整组装 Prompt 保守预留拦截；修复 `PromptManager` `1.0`/`2.0` 版本号自相矛盾。
+- **P0-04 备份覆盖审计与选择性托管**：`BackupManager` 新增 `audit_recovery_coverage()` 与 `protect_reference_assets_to_cas()`，`RestoreReport` 拆分 `offline_recoverable_versions` 与 `external_only_versions`，如实反映 3-2-1 达标状态。
+- **P1-05/06/07 检索统一、双端同源与极简 MCP 档位**：补全 6 大标签分类 `format↔parse` 6/6 无损往返与旧分类别名归一检索；知识搜索先按项目过滤再分页；`get_project_context` 返回真实 SQL 总数、`knowledge_search`/`memory_search` 默认紧凑摘要、`find_reusable_components` 默认 `curated` 并屏蔽 1★ 避雷；MCP 新增 `--profile readonly|core|full`（含 `pmos_brief`/`pmos_search`/`pmos_read`/`pmos_propose`）并按权限真实过滤工具列表；星仪工作台全面复用 `facets.py` 9 大分类与 `curated` 作用域、按 `tag_id` 精确删标（0 行报 409 防假成功）、修复 `.key.small` 宽度裁切并重编 `workbench.rcc`（140 项 pytest 与 `workbench/smoke.py` 100% 通过）。
+
 ### 新增（先 AI，再我 · 资产分级分类与 AI 精简调用）
 
 - 新增统一业务分类与精简投影底座 `app/core/facets.py`：定义 3 大作用域（`curated` 核心精选 / `ppt_library` PPT 模板索引库 / `all`）与 9 大互斥中文业务分类（独立拆分 `paper_chart` 科研与论文图例，自动纠偏历史错标为 `image` 的 `.svg` 文件）。

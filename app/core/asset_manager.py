@@ -24,7 +24,11 @@ from app.core.exceptions import (
     SourceNotFoundError,
     ValidationError,
 )
-from app.core.facets import normalize_tag_category, parse_tag_spec
+from app.core.facets import (
+    expand_tag_category_aliases,
+    normalize_tag_category,
+    parse_tag_spec,
+)
 from app.core.fts_sync import sync_asset_fts_in_tx
 from app.core.models import (
     Asset,
@@ -1014,43 +1018,83 @@ class AssetManager:
         asset_id: str,
         tags: list[tuple[str, str] | dict[str, Any] | str],
         *,
+        tag_ids: list[str] | None = None,
         actor: str = "system",
     ) -> list[AssetTag]:
-        """从指定资产移除一个或多个标签（支持纯标签名或 `分类:标签` 精准移除）。"""
-        raw_items = [item for item in (tags or []) if item]
-        if not raw_items:
-            return self.get_tags(asset_id)
+        """从指定资产移除一个或多个标签（支持 tag_id、纯标签名或 `分类:标签` 等价分类精准移除）。"""
+        updated, _ = self.remove_tags_checked(asset_id, tags, tag_ids=tag_ids, actor=actor)
+        return updated
 
-        def _delete_tags(conn: sqlite3.Connection) -> list[AssetTag]:
+    def remove_tags_checked(
+        self,
+        asset_id: str,
+        tags: list[tuple[str, str] | dict[str, Any] | str],
+        *,
+        tag_ids: list[str] | None = None,
+        actor: str = "system",
+    ) -> tuple[list[AssetTag], int]:
+        """移除标签并返回 `(最新标签列表, 实际删除行数)`，供工作台杜绝删除假成功。"""
+        raw_items = [item for item in (tags or []) if item]
+        clean_ids = [str(tid).strip() for tid in (tag_ids or []) if tid and str(tid).strip()]
+        if not raw_items and not clean_ids:
+            return self.get_tags(asset_id), 0
+
+        def _delete_tags(conn: sqlite3.Connection) -> tuple[list[AssetTag], int]:
             exists = conn.execute("SELECT id FROM assets WHERE id = ?", (asset_id,)).fetchone()
             if exists is None:
                 raise EntityNotFoundError(f"资产不存在: {asset_id}")
 
             removed_desc: list[str] = []
+            removed_rows = 0
+
+            def _delete_by_cat(t_val: str, c_val: str) -> int:
+                aliases = expand_tag_category_aliases(c_val)
+                ph = ",".join("?" for _ in aliases)
+                cur = conn.execute(
+                    f"DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) IN ({ph})",
+                    (asset_id, t_val, *aliases),
+                )
+                return int(cur.rowcount or 0)
+
+            for tid in clean_ids:
+                cur = conn.execute(
+                    "DELETE FROM asset_tags WHERE asset_id = ? AND id = ?",
+                    (asset_id, tid),
+                )
+                if cur.rowcount:
+                    removed_rows += int(cur.rowcount)
+                    removed_desc.append(f"id:{tid}")
+
             for item in raw_items:
                 if isinstance(item, tuple) and len(item) == 2:
                     t_val = str(item[0] or "").strip()
                     c_val = normalize_tag_category(str(item[1] or ""))
                     if not t_val:
                         continue
-                    cur = conn.execute(
-                        "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)",
-                        (asset_id, t_val, c_val),
-                    )
-                    if cur.rowcount:
+                    rc = _delete_by_cat(t_val, c_val)
+                    if rc:
+                        removed_rows += rc
                         removed_desc.append(f"{c_val}:{t_val}")
                 elif isinstance(item, dict):
+                    item_id = str(item.get("id") or "").strip()
+                    if item_id:
+                        cur = conn.execute(
+                            "DELETE FROM asset_tags WHERE asset_id = ? AND id = ?",
+                            (asset_id, item_id),
+                        )
+                        if cur.rowcount:
+                            removed_rows += int(cur.rowcount)
+                            removed_desc.append(f"id:{item_id}")
+                        continue
                     t_val = str(item.get("tag") or "").strip()
                     raw_cat = item.get("category")
                     if not t_val:
                         continue
                     if raw_cat:
                         c_val = normalize_tag_category(str(raw_cat))
-                        cur = conn.execute(
-                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)",
-                            (asset_id, t_val, c_val),
-                        )
-                        if cur.rowcount:
+                        rc = _delete_by_cat(t_val, c_val)
+                        if rc:
+                            removed_rows += rc
                             removed_desc.append(f"{c_val}:{t_val}")
                     else:
                         cur = conn.execute(
@@ -1058,6 +1102,7 @@ class AssetManager:
                             (asset_id, t_val),
                         )
                         if cur.rowcount:
+                            removed_rows += int(cur.rowcount)
                             removed_desc.append(t_val)
                 else:
                     text = str(item).strip()
@@ -1071,11 +1116,9 @@ class AssetManager:
                     )
                     if has_explicit_cat and parsed is not None:
                         t_val, c_val = parsed
-                        cur = conn.execute(
-                            "DELETE FROM asset_tags WHERE asset_id = ? AND LOWER(tag) = LOWER(?) AND LOWER(category) = LOWER(?)",
-                            (asset_id, t_val, c_val),
-                        )
-                        if cur.rowcount:
+                        rc = _delete_by_cat(t_val, c_val)
+                        if rc:
+                            removed_rows += rc
                             removed_desc.append(f"{c_val}:{t_val}")
                     else:
                         cur = conn.execute(
@@ -1083,6 +1126,7 @@ class AssetManager:
                             (asset_id, text),
                         )
                         if cur.rowcount:
+                            removed_rows += int(cur.rowcount)
                             removed_desc.append(text)
 
             if removed_desc:
@@ -1093,9 +1137,9 @@ class AssetManager:
                     action="asset.tags_remove",
                     target_type="asset",
                     target_id=asset_id,
-                    details={"removed_tags": removed_desc},
+                    details={"removed_tags": removed_desc, "removed_rows": removed_rows},
                 )
-            return self._load_tags_in_conn(conn, asset_id)
+            return self._load_tags_in_conn(conn, asset_id), removed_rows
 
         return self._db.write_transaction(_delete_tags)
 

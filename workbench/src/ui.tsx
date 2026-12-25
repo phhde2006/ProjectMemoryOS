@@ -53,13 +53,16 @@ export const statuses = {
 };
 export const grades = { A: "我确认过", B: "有出处", C: "AI 推测", D: "待核实" };
 export const mirrors = { ...statuses, pending: "等待写入笔记" };
-export const facets = {
-  image: "图像",
+export const facets: Record<string, string> = {
+  skill_code: "AI 技能与脚本",
+  paper_chart: "科研与论文图例",
+  svg: "矢量图 SVG",
+  model_3d: "三维模型",
+  image: "图像海报",
+  design_pack: "设计配套",
   slides: "演示文稿",
-  svg: "矢量图",
-  model: "三维模型",
-  skill: "技能",
-  other: "其他",
+  data_doc: "数据文档",
+  video: "视觉短片",
 };
 export const relationships = {
   family: "家人",

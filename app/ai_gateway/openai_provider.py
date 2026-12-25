@@ -111,12 +111,15 @@ class OpenAIProvider(AIProvider):
         task: str,
         content: str,
         context: dict[str, Any] | None = None,
+        *,
+        max_output_tokens: int = 1024,
     ) -> ProviderResponse:
         api_key = self._require_key()
         system_prompt, user_prompt = PromptManager.build_messages(task, content, context)
         payload: dict[str, Any] = {
             "model": self._model,
             "temperature": 0.1,
+            "max_tokens": max(64, int(max_output_tokens)),
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},

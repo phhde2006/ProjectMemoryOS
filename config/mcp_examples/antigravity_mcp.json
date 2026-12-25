@@ -8,8 +8,10 @@
         "stdio",
         "--client-name",
         "antigravity",
+        "--profile",
+        "core",
         "--permission-level",
-        "admin"
+        "candidate_submission"
       ],
       "env": {
         "PMOS_PROJECT_ROOT": "C:\\path\\to\\ProjectMemoryOS",

@@ -954,10 +954,37 @@ class KnowledgeManager:
 
         return self._db.write_transaction(_update)
 
-    def search_knowledge(self, query: str, *, limit: int = 50) -> list[KnowledgeRecord]:
+    def search_knowledge(
+        self,
+        query: str,
+        *,
+        source_project_id: str | None = None,
+        knowledge_type: str | None = None,
+        validation_status: ValidationStatus | None = None,
+        limit: int = 50,
+    ) -> list[KnowledgeRecord]:
         cleaned = query.strip()
         if not cleaned:
-            return self.list_knowledge(limit=limit)
+            return self.list_knowledge(
+                source_project_id=source_project_id,
+                knowledge_type=knowledge_type,
+                validation_status=validation_status,
+                limit=limit,
+            )
+
+        filter_clauses: list[str] = []
+        filter_params: list[Any] = []
+        if source_project_id:
+            filter_clauses.append("k.source_project_id = ?")
+            filter_params.append(source_project_id)
+        if knowledge_type and knowledge_type.strip():
+            filter_clauses.append("k.knowledge_type = ?")
+            filter_params.append(knowledge_type.strip())
+        if validation_status is not None:
+            filter_clauses.append("k.validation_status = ?")
+            filter_params.append(validation_status.value)
+        filter_sql = (" AND " + " AND ".join(filter_clauses)) if filter_clauses else ""
+
         tokens = _TOKEN_RE.findall(cleaned)
         matched_ids: list[str] = []
         with self._db.read_connection() as conn:
@@ -965,13 +992,15 @@ class KnowledgeManager:
                 expr = " OR ".join(f'"{t}"*' for t in tokens[:12])
                 try:
                     rows = conn.execute(
-                        """
-                        SELECT knowledge_id FROM knowledge_fts
-                        WHERE knowledge_fts MATCH ?
+                        f"""
+                        SELECT f.knowledge_id
+                        FROM knowledge_fts f
+                        JOIN knowledge k ON k.id = f.knowledge_id
+                        WHERE knowledge_fts MATCH ?{filter_sql}
                         ORDER BY bm25(knowledge_fts) ASC
                         LIMIT ?
                         """,
-                        (expr, limit),
+                        (expr, *filter_params, limit),
                     ).fetchall()
                     matched_ids.extend(r["knowledge_id"] for r in rows)
                 except sqlite3.OperationalError:
@@ -979,13 +1008,14 @@ class KnowledgeManager:
 
             like_param = f"%{cleaned}%"
             like_rows = conn.execute(
-                """
-                SELECT id FROM knowledge
-                WHERE title LIKE ? OR content LIKE ? OR applicable_conditions LIKE ? OR limitations LIKE ?
-                ORDER BY updated_at DESC
+                f"""
+                SELECT k.id
+                FROM knowledge k
+                WHERE (k.title LIKE ? OR k.content LIKE ? OR k.applicable_conditions LIKE ? OR k.limitations LIKE ?){filter_sql}
+                ORDER BY k.updated_at DESC
                 LIMIT ?
                 """,
-                (like_param, like_param, like_param, like_param, limit),
+                (like_param, like_param, like_param, like_param, *filter_params, limit),
             ).fetchall()
             for r in like_rows:
                 if r["id"] not in matched_ids:

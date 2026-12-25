@@ -37,7 +37,7 @@ POST /memories/merge merge Merge Applied 200 -
 GET /approvals approvals None Page[ReviewItem] 200 status,limit,cursor
 GET /approvals/{approval_id} approval None ReviewDetail 200 -
 POST /approvals/{approval_id}/decide decide Decision Decided 200 -
-GET /assets assets None Page[Tile] 200 facet,project_id,validation_status,q,limit,asset_type,cursor
+GET /assets assets None Page[Tile] 200 facet,scope,project_id,validation_status,q,limit,asset_type,cursor
 GET /assets/{asset_id} asset None Specimen 200 -
 PATCH /assets/{asset_id} edit_asset AssetPatch Specimen 200 -
 GET /assets/{asset_id}/versions versions None Page[Edition] 200 limit,cursor
