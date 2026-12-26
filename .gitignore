@@ -11,7 +11,18 @@ dist/
 build/
 release/
 
+# 本机源码启动器由 tools/windows-launcher/build.ps1 生成
+/ProjectMemoryOS.exe
+/ProjectMemoryOS.Desktop.exe
+
 # Runtime data & local state (preserve directory placeholders only)
+/data/*
+!/data/assets/
+!/data/database/
+!/data/indexes/
+!/data/knowledge/
+!/data/projects/
+!/data/staging/
 data/database/*
 !data/database/.gitkeep
 data/assets/*
@@ -26,6 +37,9 @@ data/staging/*
 !data/staging/.gitkeep
 data/vault/
 data/security/
+data/desktop_preferences.json
+data/desktop_recent_projects.json
+data/desktop_project_sessions.json
 *.dpapi.json
 
 logs/*
@@ -49,6 +63,7 @@ Thumbs.db
 .idea/
 
 # Local third-party installers / unpacked extensions
+tools/google-drive/
 tools/obsidian/*.exe
 tools/obsidian/*.zip
 tools/obsidian/obsidian-web-clipper-chrome/
@@ -70,4 +85,3 @@ PROJECT_CONTEXT.md
 TODO.md
 FRONTEND_HANDOFF.md
 PROJECT_AUDIT.md
-

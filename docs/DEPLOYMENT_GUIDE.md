@@ -1,5 +1,7 @@
 # Project Memory OS 2.0 部署与外部授权指南（DEPLOYMENT_GUIDE.md）
 
+> **3.0 使用提示**　以下保留旧版资料。当前安装、工作台、MCP 与备份入口见[首页使用指南](../README.md)和[3.0.0 更新说明](releases/v3.0.0.md)。
+
 ---
 
 ## 1. 运行环境要求

@@ -59,8 +59,15 @@ def render_svg_pixmap(svg_path: str, size: int, dpr_x100: int = 100, color: str 
 
 
 def load_brand_pixmap(size: int = 28, dpr: float = 1.0) -> QPixmap:
-    """加载 D1「瓷白四色流光星盘」品牌图标。"""
-    return render_svg_pixmap(str(RESOURCES_DIR / "pmos.svg"), size, int(round(dpr * 100)))
+    """经典界面与工作台从同一张写实星仪图标加载高分屏资源。"""
+    image = QPixmap(str(RESOURCES_DIR / "pmos_256.png"))
+    if image.isNull():
+        return render_svg_pixmap(str(RESOURCES_DIR / "pmos.svg"), size, int(round(dpr * 100)))
+    edge = max(1, round(size * dpr))
+    pixmap = image.scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatio,
+                          Qt.TransformationMode.SmoothTransformation)
+    pixmap.setDevicePixelRatio(dpr)
+    return pixmap
 
 
 def load_icon(name: str, color: str, size: int = 16, dpr: float = 1.0) -> QIcon:

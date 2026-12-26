@@ -144,6 +144,7 @@ class MemoryCounts(Data):
 
 
 class RecentWork(Data):
+    project_type: str = "general"
     id: Id
     label: str
     updated_at: Time
@@ -151,7 +152,13 @@ class RecentWork(Data):
     next_action: str
 
 
+class OrbitProject(RecentWork):
+    kind: Literal["project"]
+    status: ProjectStatus
+
+
 class Orrery(MemoryCounts):
+    project_total: Count = 0
     as_of: Time
     watermark: Count
     identity: Hit | None
@@ -159,6 +166,8 @@ class Orrery(MemoryCounts):
     marks: list[Mark] = Field(max_length=36)
     recent: Hit | None
     recent_work: list[RecentWork] = Field(max_length=4)
+    orbit_projects: list[OrbitProject] = Field(default_factory=list, max_length=4)
+    orbit_from_history: bool = False
     conflicts: Count
     inbox: Count | None
 
@@ -177,6 +186,11 @@ class ProjectIn(Data):
     status: ProjectStatus = ProjectStatus.ACTIVE
 
 
+class CreateProject(ProjectIn):
+    progress_summary: str = Field("", max_length=2000)
+    plan_summary: str = Field("", max_length=500)
+
+
 class ProjectPatch(Patch):
     name: Name | None = None
     description: str | None = None
@@ -190,7 +204,46 @@ class ProjectPatch(Patch):
     retrospective: str | None = None
 
 
+ArchiveSource = Literal["codex", "antigravity", "claude", "local"]
+
+
+class DirectoryRow(RecentWork):
+    status: ProjectStatus
+    archive_sources: list[ArchiveSource]
+
+
+class Directory(Data):
+    items: list[DirectoryRow]
+    total: Count
+    all_count: Count
+    archive_counts: dict[ArchiveSource, Count]
+    archive_health: dict[Literal["codex", "antigravity", "claude", "links"], Literal["ok", "partial", "unavailable"]]
+    page: Rev
+    counts: dict[str, Count]
+    types: list[str]
+
+
+class EditedProjectField(Data):
+    field: Literal["progress_summary", "plan_summary"]
+    before: str
+    after: str
+
+
+class EditEvent(Data):
+    at: Time
+    actor: str
+    fields: list[str]
+    changes: list[EditedProjectField]
+
+
 class Book(ProjectIn, Item):
+    created_at: Time
+    origin: str
+    memories: list[Hit] = []
+    assets: list[Hit] = []
+    links: list[Hit] = []
+    reviews: list[Hit] = []
+    timeline: list[EditEvent] = []
     protected_fields: list[str] = []
     goals: str
     plan_summary: str
@@ -230,6 +283,7 @@ class MemoryPatch(Patch):
 
 
 class MemoryCard(Item):
+    reviewed: bool = False
     title: str
     category: MemoryCategory
     verification_status: MemoryVerificationStatus
@@ -240,6 +294,7 @@ class MemoryCard(Item):
 
 
 class MemoryFile(MemoryCard):
+    evidence_assets: list[Hit] = []
     content: str
     source: Excerpt
     tags: list[str]
@@ -251,6 +306,11 @@ class MemoryFile(MemoryCard):
 
 class Confirm(Data):
     intent: Literal["confirm_this_memory"]
+    reason: Note
+
+
+class LocalReview(Data):
+    action: Literal["check", "downgrade", "restore"]
     reason: Note
 
 
@@ -304,7 +364,14 @@ class Diff(Data):
     after: str
 
 
+class Supplement(Data):
+    note: Note
+
+
 class ReviewDetail(ReviewItem):
+    target_title: str = ""
+    reason: str = ""
+    decision_note: str = ""
     changes: list[Diff]
     source: Excerpt
 
@@ -372,19 +439,69 @@ class Specimen(Tile):
     usage_instructions: str
     rated_at: Time | None = None
     related: list[Hit]
+    project_name: str | None = None
+    citation_count: Count = 0
+    outdated_count: Count = 0
+    outdated_versions: list[Rev] = Field(default_factory=list)
+    protected_fields: list[str] = Field(default_factory=list)
 
 
 class AssetPatch(Patch):
     name: Name | None = None
     description: str | None = None
     usage_instructions: str | None = None
-    user_rating: int | None = Field(None, ge=1, le=5)
+    user_rating: int | None = Field(None, strict=True, ge=1, le=5)
     user_attitude_note: str | None = Field(None, max_length=2000)
-    clear_user_rating: bool | None = None
-    add_tags: list[Name] | None = None
+    clear_user_rating: Annotated[bool, Field(strict=True)] | None = None
+    add_tags: list[Name] | None = Field(None, max_length=12)
     remove_tags: list[Name] | None = None
     remove_tag_ids: list[Id] | None = None
-    replace_tags: list[Name] | None = None
+    replace_tags: list[Name] | None = Field(None, max_length=12)
+
+    @model_validator(mode="after")
+    def check_asset_edits(self):
+        if self.clear_user_rating and self.user_rating is not None:
+            raise ValueError("不能同时设置和清除评分")
+        if self.replace_tags is not None and (self.add_tags or self.remove_tags or self.remove_tag_ids):
+            raise ValueError("不能同时替换和增删标签")
+        return self
+
+
+class AssetSource(Data):
+    state: Literal["ok", "archive", "missing", "changed", "unavailable"]
+    reason: Literal["missing", "blocked", "large", "busy", "archive", "failed"] | None = None
+    current_size: Count | None = None
+    modified_at: Time | None = None
+    initial_hash: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    current_hash: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
+    can_open: bool = False
+    can_locate: bool = False
+    can_folder: bool = False
+    can_version: bool = False
+    archived_copy: bool = False
+
+
+class AssetCitation(Data):
+    knowledge_id: Id
+    knowledge_rev: Rev
+    title: str
+    version_id: Id | None
+    version_number: Rev | None
+    position: Count | None
+    updated_at: Time
+
+
+class RepinAsset(Data):
+    knowledge_id: Id
+    knowledge_rev: Rev
+    position: Count
+    from_version_id: Id
+
+
+class AssetRepinned(Data):
+    knowledge_id: Id
+    knowledge_rev: Rev
+    version_id: Id
 
 
 class Edition(Data):
@@ -485,6 +602,7 @@ ProfileFieldsPatch = partial_model(ProfileFields)
 
 
 class Person(Item):
+    name: str = ""
     display_name: str
     role: str
     organization: str
@@ -553,6 +671,30 @@ class EditWriting(partial_model(Writing)):
     reason: Note
 
 
+class ArticleHit(Hit):
+    updated_at: Time
+    rev: Rev
+    citation_count: Count
+    lead: str
+    validation_status: ValidationStatus
+
+
+class ArticleTask(Item):
+    line: Count
+    title: str
+    text: str
+    state: Literal["open", "done", "ignored"]
+
+
+class TaskChoice(Data):
+    line: Count
+    action: Literal["done", "ignored", "open"]
+
+
+class CheckCandidate(Data):
+    decision: Literal["verified", "rejected"]
+
+
 class LinkIn(Data):
     source_knowledge_id: Id
     target_knowledge_id: Id
@@ -609,6 +751,8 @@ class Resolve(Data):
     resolution_note: Note
     a_rev: Rev
     b_rev: Rev
+    choice: Literal["keep", "source", "merge", "explain"] = "explain"
+    merged_content: str | None = Field(None, min_length=1, max_length=30000)
 
 
 class Article(Writing, Item):
@@ -619,6 +763,7 @@ class Article(Writing, Item):
     extraction_mode: str
     validation_status: ValidationStatus
     sources: list[Excerpt]
+    references: list[Hit] = []
     revisions: list[Revision]
     conflict_ids: list[Id]
     relations: list[Edge]
@@ -692,14 +837,95 @@ class Report(Data):
 RuleId = Literal["rule-vault-sync", "rule-notion-sync", "rule-encrypted-backup"]
 
 
+class DriveSchedule(Data):
+    enabled: Annotated[bool, Field(strict=True)]
+    interval_minutes: Annotated[int, Field(strict=True, ge=60, le=10080)]
+    backup_scope_rev: Annotated[int, Field(strict=True, ge=1)]
+
+
+class DriveBackup(Data):
+    backup_scope_rev: Annotated[int, Field(strict=True, ge=1)]
+    include_inbox_once: Annotated[bool, Field(strict=True)] | None = None
+    retry_of: Id | None = None
+
+    @model_validator(mode="after")
+    def explicit_once(self):
+        if "include_inbox_once" in self.model_fields_set and self.include_inbox_once is None:
+            raise ValueError("仅本次范围必须明确选择")
+        if "retry_of" in self.model_fields_set and (not self.retry_of or self.include_inbox_once is not None):
+            raise ValueError("补传必须指定原任务，不能另选备份范围")
+        return self
+
+
+class DriveReceipt(Data):
+    job_id: Id
+    status: JobStatus
+    created_at: Time
+    updated_at: Time
+    completed_at: Time | None
+    progress: Unit
+    size_bytes: Count | None = None
+    backup_id: Id | None = None
+    include_inbox: bool
+    include_cas: bool
+    automatic: bool
+    same_connection: bool
+    retry_of: Id | None = None
+    recovered_at: Time | None = None
+    verified_existing: bool = False
+    issue_message: str | None = None
+    stage: Literal["waiting", "encrypting", "verified", "uploading", "uploaded", "authorization",
+                   "verify_failed", "backup_failed", "upload_failed", "cancelled", "failed"]
+
+
+class DriveView(Data):
+    connected: bool
+    available: bool
+    reason: str
+    rule_id: Literal["rule-google-drive"]
+    rev: Rev
+    enabled: bool
+    automation_enabled: bool
+    interval_minutes: int = Field(ge=60, le=10080)
+    scope_changed: bool
+    next_due_at: Time | None
+    last_run_at: Time | None
+    last_status: Literal["never_run", "pending", "running", "retry_scheduled", "completed", "failed", "cancelled"]
+    last_success_at: Time | None
+    active_job_id: Id | None
+    include_cas: bool
+    include_configs: Literal[False]
+    include_inbox: bool
+    backup_scope_rev: Rev
+    latest: DriveReceipt | None
+
+
+class ChannelMembership(Data):
+    added: Annotated[bool, Field(strict=True)]
+
+
+class ChannelRun(Data):
+    include_inbox_once: Annotated[bool, Field(strict=True)] | None = None
+    backup_scope_rev: Annotated[int, Field(strict=True, ge=1)] | None = None
+
+    @model_validator(mode="after")
+    def valid_scope(self):
+        if any(getattr(self, name) is None for name in self.model_fields_set):
+            raise ValueError("备份范围不可为空")
+        return self
+
+
 class Schedule(Patch):
-    enabled: bool | None = None
-    interval_minutes: int | None = Field(None, ge=5, le=10080)
+    enabled: Annotated[bool, Field(strict=True)] | None = None
+    interval_minutes: Annotated[int, Field(strict=True, ge=5, le=10080)] | None = None
+    backup_scope_rev: Annotated[int, Field(strict=True, ge=1)] | None = None
 
 
 class Lane(Data):
     rule_id: RuleId
     rev: Rev
+    added: bool = False
+    scope_changed: bool = False
     enabled: bool
     interval_minutes: int = Field(ge=5, le=10080)
     last_run_at: Time | None
@@ -719,17 +945,23 @@ class Suite(Data):
     automation_enabled: bool
     any_enabled: bool
     items: list[Lane] = Field(min_length=3, max_length=3)
+    registered_counts: dict[Literal["knowledge", "memory", "project", "person", "source"], Count] = Field(default_factory=dict)
 
 
 class RunSuite(Data):
-    include_obsidian: bool
-    include_notion: bool
-    include_backup: bool
+    include_obsidian: Annotated[bool, Field(strict=True)]
+    include_notion: Annotated[bool, Field(strict=True)]
+    include_backup: Annotated[bool, Field(strict=True)]
+    include_inbox_once: Annotated[bool, Field(strict=True)] | None = None
+    backup_scope_rev: Rev | None = None
 
     @model_validator(mode="after")
     def require_lane(self):
         if not (self.include_obsidian or self.include_notion or self.include_backup):
             raise ValueError("至少选择一项")
+        for key in ("include_inbox_once", "backup_scope_rev"):
+            if key in self.model_fields_set and (not self.include_backup or getattr(self, key) is None):
+                raise ValueError("仅在运行加密备份时可指定范围")
         return self
 
 
@@ -761,6 +993,7 @@ class MirrorClash(Item):
     changes: list[Diff]
     can_accept_remote: bool
     can_keep_local: bool
+    observed_at: Time | None = None
 
 
 class ChooseSide(Data):
@@ -805,8 +1038,11 @@ class BackupOption(Data):
 
 class BackupScope(BackupOption):
     rev: Rev
+    include_cas: bool
     secondary: bool
     offsite: bool
+    auto_verify: bool = True
+    single_run_override: bool = False
 
 
 class Backup(Data):
@@ -823,6 +1059,7 @@ class Backup(Data):
     total_size_bytes: Count
     secondary_verified: bool | None
     offsite_verified: bool | None
+    checksum_short: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{12}$")] | None = None
 
 
 class Job(Item):
@@ -838,6 +1075,17 @@ class Job(Item):
     issue_code: Id | None
     related_id: Id | None
     can_retry: bool
+    google_drive: bool = False
+    started_at: Time | None = None
+    completed_at: Time | None = None
+    created_at: Time | None = None
+    request_short: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{8}$")] | None = None
+    operation: Literal["sync", "pull", "resolve", "backup", "verify", "other"] = "other"
+    counts: dict[Literal["created", "updated", "synced", "skipped", "conflicts", "blocked",
+                         "failed", "exported", "imported", "files"], Count] = Field(default_factory=dict)
+    includes_inbox: bool | None = None
+    include_inbox_once: bool | None = None
+    resolution: Literal["keep_local", "accept_remote", "request_approval"] | None = None
 
 
 class Tool(Data):
@@ -958,6 +1206,13 @@ class Switch(Data):
     model: Name
 
 
+class SignalSource(Data):
+    client: Literal["Antigravity", "ChatGPT", "Claude"]
+    last_activity_at: Time | None
+    api_authorized: bool | None = None
+    read_configured: bool | None = None
+
+
 class System(Data):
     app_name: str
     version: str
@@ -966,12 +1221,21 @@ class System(Data):
     job_worker_running: bool
     file_monitor_running: bool
     models: list[Model]
+    platform: str = ""
+    database_size_bytes: Count | None = None
+    database_under_data: bool = False
+    mcp_clients: list[SignalSource] = Field(default_factory=list)
+    mcp_core_read_tools: list[Literal["pmos_brief", "pmos_search", "pmos_read"]] = Field(default_factory=list)
 
 
 class Check(Data):
     name: str
     state: Literal["ok", "warning", "failed", "unknown"]
     message: str
+
+
+class ExportOptions(Data):
+    kind: Literal["diagnostics", "settings"] = "diagnostics"
 
 
 class Exported(Data):
@@ -986,3 +1250,4 @@ class LogLine(Data):
     component: str
     message: str
     request_id: Id | None
+    log_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{16}$")] | None = None

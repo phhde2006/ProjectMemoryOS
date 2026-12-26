@@ -1,4 +1,7 @@
 import hashlib
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import re
 import time
 import secrets
 from .common import number, digest, now
@@ -18,7 +21,7 @@ from app.core.facets import (
     parse_scope,
 )
 from app.core.version_manager import _uri_to_local_path
-from app.workbench.common import Fault, need, screen, hit
+from app.workbench.common import Context, Fault, need, screen, hit, safe
 from app.workbench.catalog import PUBLIC
 from app.workbench.models import AssetType, ValidationStatus
 
@@ -174,10 +177,82 @@ def item(c):
     return _attach_unified_facet(c, row)
 
 
+def _citation_rows(c):
+    """只识别独立的版本引用。普通关联保持无版本，验证记录不充当使用证据。"""
+    return c.all(
+        """WITH pins AS (
+          SELECT k.id knowledge_id,k.current_revision knowledge_rev,k.title,k.updated_at,
+                 v.id version_id,v.version_number,ref.key position
+          FROM knowledge k,
+            json_each(CASE WHEN json_valid(k.source_citations)
+                      THEN k.source_citations ELSE '[]' END) ref
+          JOIN asset_versions v ON v.asset_id=?
+          WHERE ref.type='text' AND typeof(ref.key)='integer'
+            AND ref.value='pmos:asset/'||v.asset_id||'/version/'||v.id
+        ), links AS (
+          SELECT k.id knowledge_id,k.current_revision knowledge_rev,k.title,k.updated_at,
+                 NULL version_id,NULL version_number,NULL position
+          FROM knowledge k
+          WHERE (EXISTS(SELECT 1 FROM knowledge_assets a WHERE a.asset_id=? AND a.knowledge_id=k.id)
+                OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(k.source_citations)
+                       THEN k.source_citations ELSE '[]' END) r
+                       WHERE r.type='text' AND r.value='pmos:asset/'||?))
+            AND NOT EXISTS (SELECT 1 FROM pins p WHERE p.knowledge_id=k.id)
+        )
+        SELECT * FROM pins UNION ALL SELECT * FROM links
+        ORDER BY updated_at DESC,knowledge_id,position""",
+        c.ident, c.ident, c.ident,
+    )
+
+
+def citations(c):
+    asset_row = item(c)
+    if c.op == "asset_citations":
+        return c.page(_citation_rows(c))
+    c.check(asset_row["rev"])
+    target = selected(c, c.path["version_id"])
+    previous = selected(c, c.body["from_version_id"])
+    if target["id"] != asset_row["version_id"] or previous["id"] == target["id"]:
+        raise Fault(409, "version_changed", "当前版本已有变化，请重新核对")
+    note = need(c.rt.knowledge.get_knowledge(c.body["knowledge_id"]))
+    if note.current_revision != c.body["knowledge_rev"]:
+        raise Fault(412, "stale_revision", "笔记已修改，请重新查看引用")
+    old = f"pmos:asset/{c.ident}/version/{previous['id']}"
+    new = f"pmos:asset/{c.ident}/version/{target['id']}"
+    pos = c.body["position"]
+    refs = list(note.source_citations)
+    if pos >= len(refs) or refs[pos] != old:
+        raise Fault(409, "citation_changed", "引用已有变化，请重新核对")
+    if safe(c.rt, note.title) != note.title:
+        raise Fault(403, "protected_citation", "请在笔记原处核对引用")
+    refs[pos] = new
+    # 沿用笔记修订和镜像流程，网页仅能指定已存在的单个引用，无法传入正文或路径。
+    from app.workbench.knowledge import article
+
+    ctx = Context(
+        c.state, "edit_article", {"knowledge_id": note.id}, {},
+        {"source_citations": refs, "reason": f"更新一处素材引用到 v{target['version_number']}"},
+        expected=note.current_revision,
+    )
+    ctx.author = c.author
+    updated = article(ctx)
+    return dict(knowledge_id=note.id, knowledge_rev=updated["rev"], version_id=target["id"])
+
+
+def _protected_fields(rt, asset):
+    # 页面里的脱敏值只读，避免把“本地文件”等占位符当成新的原文写回。
+    return [key for key in ("name", "description", "usage_instructions", "user_attitude_note")
+            if safe(rt, getattr(asset, key)) != getattr(asset, key)]
+
+
 def asset(c):
     r = item(c)
+    a = c.rt.assets.get_asset(c.ident)
+    protected = _protected_fields(c.rt, a)
     if c.op == "edit_asset":
         c.check(r["rev"])
+        if any(key in c.body for key in protected):
+            raise Fault(403, "protected_asset_field", "此字段含受保护的原文，请在本机原生窗口核对。")
         data = dict(c.body)
         add_tags = data.pop("add_tags", [])
         remove_tags = data.pop("remove_tags", [])
@@ -205,8 +280,13 @@ def asset(c):
                     raise Fault(409, "tag_not_removed", "指定标签不存在或已被移除，请刷新后重试")
             if add_tags:
                 c.rt.assets.add_tags(c.ident, add_tags, actor=c.author)
+        if (add_tags or replace_tags is not None) and c.one(
+            "SELECT count(*) n FROM asset_tags WHERE asset_id=?", c.ident,
+        )["n"] > 12:
+            raise Fault(422, "too_many_tags", "每件素材最多 12 个标签，请先移除部分标签")
         r = item(c)
-    a = c.rt.assets.get_asset(c.ident)
+        a = c.rt.assets.get_asset(c.ident)
+        protected = _protected_fields(c.rt, a)
     related = c.all(
         f"""SELECT a.id,a.name FROM assets a JOIN asset_relations l ON
         (l.source_asset_id=? AND l.target_asset_id=a.id) OR (l.target_asset_id=? AND l.source_asset_id=a.id)
@@ -214,8 +294,16 @@ def asset(c):
         c.ident,
         c.ident,
     )
+    refs = _citation_rows(c)
+    outdated = [row["version_number"] for row in refs
+                if row["version_id"] and row["version_id"] != r["version_id"]]
     return dict(
         **tile(r),
+        project_name=r["project_name"],
+        protected_fields=protected,
+        citation_count=len(refs),
+        outdated_count=len(outdated),
+        outdated_versions=sorted(set(outdated)),
         description=a.description,
         usage_instructions=a.usage_instructions,
         rated_at=a.rated_at,
@@ -295,11 +383,32 @@ def validate(c):
     )
 
 
-def read_local(path, limit):
-    if not path.is_absolute() or path.drive.startswith("\\") or ":" in str(path)[2:] or ".." in path.parts:
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"})
+STATIC_SUFFIXES = IMAGE_SUFFIXES | {
+    ".svg", ".stl", ".txt", ".md", ".csv", ".json", ".pptx", ".docx", ".xlsx", ".pdf",
+    ".avif", ".tif", ".tiff", ".psd", ".ai", ".eps", ".fig", ".mov", ".mp4", ".webm",
+}
+
+
+def check_local_path(path):
+    """先做纯路径检查，再访问磁盘。拒绝网络盘、设备、文件流和链接跳转。"""
+    if (not path.is_absolute() or path.drive.startswith("\\")
+            or ":" in str(path)[2:] or ".." in path.parts or "\x00" in str(path)):
         raise Fault(403, "unsafe_source", "只允许登记的本机文件")
+    if os.name == "nt":
+        import ctypes
+
+        if (not re.fullmatch("[A-Za-z]:", path.drive)
+                or ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) not in (2, 3, 5, 6)
+                or any(p.is_reserved() or p.name.endswith((".", " ")) for p in [path, *path.parents])):
+            raise Fault(403, "unsafe_source", "只允许本机常规路径")
     if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in [path, *path.parents]):
         raise Fault(403, "unsafe_source", "不能预览链接文件")
+
+
+@contextmanager
+def _open_local(path, limit):
+    check_local_path(path)
     if not path.is_file():
         raise Fault(410, "source_missing", "原文件暂时无法读取")
     expected = path.resolve(strict=True)
@@ -315,10 +424,89 @@ def read_local(path, limit):
                 raise Fault(403, "unsafe_source", "文件位置已变")
         if os.fstat(f.fileno()).st_size > limit:
             raise Fault(413, "too_large", "文件超过预览上限")
+        yield f
+
+
+def read_local(path, limit):
+    with _open_local(path, limit) as f:
         raw = f.read(limit + 1)
         if len(raw) > limit:
             raise Fault(413, "too_large", "文件超过预览上限")
         return raw
+
+
+def registered_original(asset_row, version):
+    """当前版本沿用资产的来源位置。不可变历史版本只能使用该版自己的文件引用。"""
+    if asset_row["version_id"] == version["id"]:
+        location = (asset_row.get("source_location") or "").strip()
+        if location.startswith("file://") or (location and Path(location).is_absolute()):
+            return _uri_to_local_path(location)
+    uri = version["storage_uri"]
+    if uri.startswith("file://"):
+        return _uri_to_local_path(uri)
+    return None
+
+
+def check_original_path(rt, path):
+    check_local_path(path)
+    if rt.screener.screen_path(path).is_blocked:
+        raise Fault(403, "unsafe_source", "此文件不允许访问")
+
+
+def original_state(rt, asset_row, version):
+    """原件与归档分开核对。只返回文件状态、校验值及可用操作，不传路径。"""
+    sha = version["content_hash"]
+    active = asset_row["version_id"] == version["id"]
+    path = registered_original(asset_row, version)
+    archived = rt.cas.exists(sha)
+    suffix = (path or Path(asset_row["name"])).suffix.lower()
+    data = dict(state="unavailable", initial_hash=sha, archived_copy=archived,
+                can_version=active and suffix in STATIC_SUFFIXES)
+    try:
+        if path is None:
+            if not archived:
+                return {**data, "state": "missing", "reason": "archive"}
+            path = rt.cas.get_blob_path(sha)
+            archive_only = True
+        else:
+            archive_only = False
+            check_original_path(rt, path)
+            data["can_folder"] = path.parent.is_dir()
+            data["can_locate"] = active and suffix in STATIC_SUFFIXES
+        with _open_local(path, 256 * 1024**2) as f:
+            start = os.fstat(f.fileno())
+            h = hashlib.sha256()
+            total = 0
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                total += len(chunk)
+                if total > 256 * 1024**2:
+                    raise Fault(413, "too_large", "文件超过校验上限")
+                h.update(chunk)
+            end = os.fstat(f.fileno())
+            if (start.st_size, start.st_mtime_ns) != (end.st_size, end.st_mtime_ns) or total != end.st_size:
+                return {**data, "reason": "busy"}
+        value = h.hexdigest()
+        data.update(current_hash=value, current_size=end.st_size,
+                    modified_at=datetime.fromtimestamp(end.st_mtime, timezone.utc))
+        if value != sha:
+            return {**data, "state": "changed", "reason": "archive" if archive_only else None}
+        # 原件大图始终经隔离进程转成 WebP。SVG 不交给系统文件关联或网页直接解析。
+        data.update(state="archive" if archive_only else "ok", can_locate=False,
+                    can_open=not archive_only and suffix in IMAGE_SUFFIXES | {".svg"}
+                    and end.st_size <= (2 if suffix == ".svg" else 64) * 1024**2)
+        return data
+    except Fault as error:
+        if error.status == 410:
+            return {**data, "state": "missing", "reason": "missing"}
+        return {**data, "reason": "large" if error.status == 413 else "blocked"}
+    except (OSError, ValueError, OverflowError):
+        return {**data, "reason": "failed"}
+
+
+def asset_source(c):
+    row = item(c)
+    version = selected(c, c.path["version_id"])
+    return original_state(c.rt, row, version)
 
 
 def get_verified(rt, v):
@@ -327,9 +515,17 @@ def get_verified(rt, v):
     if not path.is_file():
         if v["storage_uri"].startswith("cas://"):
             raise Fault(410, "source_missing", "归档副本缺失")
-        path = _uri_to_local_path(v["storage_uri"])
-        if rt.screener.screen_path(path).is_blocked:
-            raise Fault(403, "unsafe_source", "此文件不允许预览")
+        # 只在当前登记版本定位原件；不更新历史版本的 URI 或校验和。
+        row = rt.db.query_one(
+            "SELECT source_location FROM assets WHERE id=? AND current_version=?",
+            (v["asset_id"], v["version_number"]),
+        )
+        path = registered_original(
+            dict(version_id=v["id"] if row else "", source_location=row["source_location"] if row else ""), v
+        )
+        if path is None:
+            raise Fault(410, "source_missing", "原件未登记")
+        check_original_path(rt, path)
     raw = read_local(path, 64 * 1024**2)
     if hashlib.sha256(raw).hexdigest() != sha:
         raise Fault(409, "source_drift", "这一版的原件已变，不能拿新版代替")
@@ -422,6 +618,9 @@ def preview(c):
 HANDLERS = dict(
     assets=assets,
     asset=asset,
+    asset_source=asset_source,
+    asset_citations=citations,
+    repin_asset=citations,
     edit_asset=asset,
     versions=versions,
     evidence=evidence,

@@ -17,6 +17,7 @@ from app.ai_gateway.openai_provider import OpenAIProvider
 from app.ai_gateway.retry import RetryManager
 from app.ai_gateway.router import ModelRouter, ProviderRegistry
 from app.automation.scheduler import AutomationManager
+from app.backup import optional_channels as channels
 from app.backup.manager import BackupManager
 from app.classification.evaluator import AssetValueEvaluator
 from app.classification.knowledge_manager import KnowledgeManager
@@ -28,6 +29,7 @@ from app.core.config import AppConfig, ConfigManager
 from app.core.diagnostics import DiagnosticService
 from app.core.job_manager import (
     BackgroundJobManager,
+    JobCancelledError,
     JobContext,
     JobType,
     NonRetryableJobError,
@@ -310,6 +312,7 @@ class MemoryOSRuntime:
             self.credentials,
             self.audit,
             logger=self.logger.getChild("automation"),
+            drive_runtime=self,
         )
 
         self._register_default_job_handlers()
@@ -427,9 +430,12 @@ class MemoryOSRuntime:
             }
 
         def _handle_notion_sync(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+            channels.check_job(self, channels.NOTION, payload, ctx)
+            optional = payload.get("rule_id") == channels.NOTION
+            plan_id = payload.get("desktop_plan_id")
             if not self.credentials.has_credential("notion"):
                 msg = "Blocked by external authorization: 尚未在 DPAPI 凭据库配置 notion 凭据，无法执行 Notion 云端同步"
-                self.automation.mark_rule_outcome("rule-notion-sync", "skipped_no_token", msg)
+                self.automation.mark_notion_unavailable(plan_id, "skipped_no_token", msg)
                 raise NonRetryableJobError(msg)
             if payload.get("resolution"):
                 self.notion_sync.resolve_conflict(**payload,actor="desktop_ui")
@@ -437,6 +443,12 @@ class MemoryOSRuntime:
             if payload.get("pull_only"):
                 return self.notion_sync.pull_remote_changes(actor="desktop_ui").model_dump()
             ctx.report_progress(0.15, "开始执行 Notion 六库云端镜像同步")
+            if optional:
+                channels.check_job(self, channels.NOTION, payload, ctx)
+                if not channels.notion_databases_ready(self):
+                    msg = "Notion 六库登记不完整，请先在设置中完成初始化"
+                    self.automation.mark_notion_unavailable(plan_id, "error", msg)
+                    raise NonRetryableJobError(msg)
             try:
                 if payload.get("retry_failed_only"):
                     report = self.notion_sync.retry_failed_syncs(
@@ -449,11 +461,19 @@ class MemoryOSRuntime:
                         force_local_authoritative=bool(payload.get("force_local_authoritative", False)),
                         parent_page_id=payload.get("parent_page_id"),
                         actor=str(payload.get("actor", "job_worker")),
+                        **({"create_missing": False} if optional else {}),
                     )
+            except JobCancelledError:
+                raise
             except NotionAuthError as exc:
-                self.automation.mark_rule_outcome("rule-notion-sync", "error", str(exc))
-                raise NonRetryableJobError(str(exc)) from exc
+                msg = "请检查 Notion 凭据、页面授权与六库登记" if optional else str(exc)
+                self.automation.mark_notion_unavailable(plan_id, "error", msg)
+                raise NonRetryableJobError(msg) from None
             except Exception as exc:
+                if optional:
+                    msg = "Notion 同步未完成，请检查连接和配置"
+                    self.automation.mark_rule_outcome(channels.NOTION, "error", msg)
+                    raise NonRetryableJobError(msg) from None
                 self.automation.mark_rule_outcome("rule-notion-sync", "error", str(exc))
                 raise
             status_tag = "warn_conflict" if report.conflict_count > 0 else "ok"
@@ -466,6 +486,10 @@ class MemoryOSRuntime:
             return report.model_dump()
 
         def _handle_backup(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+            from app.backup.drive_workflow import run_drive_backup
+            if payload.get("destination") == "google_drive":
+                return run_drive_backup(self, payload, ctx)
+            channels.check_job(self, channels.LOCAL, payload, ctx)
             if payload.get("verify_only"):
                 row = self.db.query_one("SELECT backup_path FROM backup_records WHERE id=? AND encrypted=1",
                                         (payload["verify_only"],))
@@ -478,20 +502,27 @@ class MemoryOSRuntime:
                 if not rep.valid:
                     raise NonRetryableJobError("备份没有通过校验")
                 return {"verified":True}
-            ctx.report_progress(0.2, "正在执行 SQLite 一致性在线热备与 3-2-1 加密归档")
+            local = channels.is_local_backup(payload)
+            # 经典版另有单次明确选择目标目录的入口，也只写这一个主目录。
+            primary = local or payload.get("actor") == "desktop_ui"
+            ctx.report_progress(0.2, "正在创建并校验本机加密归档" if primary else "正在执行 SQLite 一致性在线热备与 3-2-1 加密归档")
+            if payload.get("automatic"):
+                channels.check_job(self, channels.LOCAL, payload, ctx)
             try:
                 rec = self.backups.create_backup(
-                    target_dir=payload.get("target_dir"),
-                    encrypt=payload.get("encrypt"),
+                    target_dir=None if local else payload.get("target_dir"),
+                    encrypt=True if primary else payload.get("encrypt"),
                     include_cas=payload.get("include_cas"),
-                    include_configs=payload.get("include_configs"),
+                    include_configs=False if primary else payload.get("include_configs"),
                     include_inbox=payload.get("include_inbox"),
-                    secondary_dir=payload.get("secondary_dir"),
-                    offsite_dir=payload.get("offsite_dir"),
-                    verify_after_create=bool(payload.get("verify_after_create", True)),
+                    secondary_dir=None if primary else payload.get("secondary_dir"),
+                    offsite_dir=None if primary else payload.get("offsite_dir"),
+                    primary_only=primary,
+                    verify_after_create=primary or bool(payload.get("verify_after_create", True)),
                     actor=str(payload.get("actor", "job_worker")),
                 )
-                if rec.verification_status == "failed":
+                if (rec.verification_status == "failed" or
+                        (primary and (not rec.encrypted or rec.status != "completed" or rec.verification_status != "verified"))):
                     raise NonRetryableJobError("生成的恢复点没有通过校验")
             except Exception as exc:
                 self.automation.mark_rule_outcome("rule-encrypted-backup", "error", str(exc))
@@ -534,6 +565,7 @@ class MemoryOSRuntime:
             return res
 
         def _handle_vault_sync(payload: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+            channels.check_job(self, channels.VAULT, payload, ctx)
             if "sync_id" in payload:
                 ctx.report_progress(0.3, "正在重新核对本机与 Obsidian 对照")
                 result = self.vault.versions.resolve(**payload)
@@ -543,8 +575,14 @@ class MemoryOSRuntime:
                 return result
             ctx.report_progress(0.3, "正在执行 SQLite <-> Obsidian Vault 双向同步")
             try:
+                if payload.get("automatic"):
+                    channels.check_job(self, channels.VAULT, payload, ctx)
                 imp = self.vault.sync_from_vault(actor=str(payload.get("actor", "obsidian_sync")))
+                if payload.get("automatic"):
+                    channels.check_job(self, channels.VAULT, payload, ctx)
                 exp = self.vault.sync_all_to_vault()
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 self.automation.mark_rule_outcome("rule-vault-sync", "error", str(exc))
                 raise

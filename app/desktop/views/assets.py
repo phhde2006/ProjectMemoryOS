@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -60,6 +59,7 @@ from app.core.facets import (
     user_rating_label,
 )
 from app.core.models import AssetTag, AssetType, ImportMode, ValidationStatus
+from app.desktop.night_dialog import NightMessageBox as QMessageBox
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import (
     ASSET_TYPE_LABELS,

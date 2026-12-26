@@ -509,4 +509,9 @@ def test_personal_knowledge_model_credibility_correction_approval_and_reviews(
 
     tick = runtime.automation.run_due_rules(force_all=False, actor="test_auto")
     assert len(tick.failed_rules) == 0
-    assert "rule-vault-sync" in tick.executed_rules
+    assert "rule-vault-sync" in tick.skipped_rules
+    assert "rule-vault-sync" not in tick.executed_rules
+    # 原有本机接口仍可显式使用，后台巡检不得擅自执行旧镜像计划。
+    rule = next(r for r in runtime.automation.list_rules() if r.rule_id == "rule-vault-sync")
+    manual = runtime.automation.run_rule(rule, actor="user")
+    assert "exported_memories" in manual and "conflicts_detected" in manual

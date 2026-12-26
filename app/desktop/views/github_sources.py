@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.desktop.night_dialog import NightMessageBox as QMessageBox
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import configure_table, short_ts
 

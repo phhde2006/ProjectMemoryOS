@@ -1,18 +1,42 @@
 """Only allowlisted telemetry crosses the desktop boundary."""
 
+from datetime import datetime
 import json
+import os
+import platform
+import re
 import uuid
 
+from app.backup.optional_channels import notion_databases_ready
 from app.core.job_manager import JobType
 from app.core.logging_config import redact_text
-from app.mcp.permissions import TOOL_REQUIRED_PERMISSION
-from .common import Fault, conflict, flag, need, now, ticket, safe
+from app.mcp.permissions import CORE_READONLY_TOOLS, TOOL_REQUIRED_PERMISSION
+from .common import Fault, conflict, digest, flag, need, now, ticket, safe
 
 LANES = {
     "rule-vault-sync": "vault_sync",
     "rule-notion-sync": "notion_sync",
     "rule-encrypted-backup": "backup",
 }
+# 仅在展现和筛选时合并来源，原客户端配置、授权与历史记录保留各自身份。
+CLIENT_GROUPS = {
+    "Antigravity": ("Antigravity", "Gemini"),
+    "ChatGPT": ("ChatGPT", "Codex"),
+    "Claude": ("Claude",),
+}
+CLIENTS = tuple(CLIENT_GROUPS)
+_CLIENT_ALIASES = {
+    alias.casefold() + suffix: group
+    for group, aliases in CLIENT_GROUPS.items()
+    for alias in aliases for suffix in ("", "desktop")
+}
+VAULT_KINDS = ("knowledge", "memory", "project", "person", "source")
+
+
+def _client_label(value):
+    """会话名可能是用户填入的自由文本，传到前端之前只保留可识别的来源类别。"""
+    key = re.sub(r"[\s_.-]", "", str(value or "")).casefold()
+    return _CLIENT_ALIASES.get(key, "其他来源")
 
 
 def vault_comparison(c):
@@ -24,6 +48,14 @@ def vault_comparison(c):
             preview["can_keep_local"] = preview["can_accept_remote"] = False
             preview["reason"] = "包含受保护内容，请在原端核对"
     return preview
+
+
+def _notion_ready(rt):
+    # 初始化单独征得同意。执行同步、拉取或开启计划不隐式创建镜像库。
+    if not rt.credentials.has_credential("notion"):
+        raise Fault(409, "not_configured", "请先配置 Notion 集成令牌")
+    if not notion_databases_ready(rt):
+        raise Fault(409, "not_initialized", "请先在备份页完成 Notion 镜像库初始化")
 
 
 def conflicts(c):
@@ -68,6 +100,7 @@ def conflicts(c):
         if not row or not json.loads(row["changes"]):
             raise Fault(403, "manual_resolution", "请先核对单条差异，当前保留两份内容")
         c.check(c.rev("notion", c.ident))
+        _notion_ready(c.rt)
         return ticket(
             c.rt.jobs.submit_job(
                 JobType.NOTION_SYNC,
@@ -104,11 +137,17 @@ def conflicts(c):
                 else None
             )
             changes = json.loads(snapshot["changes"]) if snapshot else []
+            rev = c.rev(provider, r["id"])
+            event = c.one(
+                """SELECT at FROM ui_events WHERE topic='sync' AND entity_id=? AND rev=?
+                ORDER BY seq DESC LIMIT 1""", r["id"], rev,
+            )
             rows.append(
                 dict(
                     **r,
                     provider=provider,
-                    rev=c.rev(provider, r["id"]),
+                    rev=rev,
+                    observed_at=event and event["at"],
                     label=label,
                     can_accept_remote=bool(changes),
                     can_keep_local=bool(changes),
@@ -130,22 +169,72 @@ def suite(c):
             by_status=s["by_status"],
             last_synced_at=s["last_synced_at"],
         )
-    if c.op == "schedule":
-        if c.ident not in LANES:
-            raise Fault()
-        c.check(c.rev("sync", c.ident))
-        rt.automation.update_rule_schedule(c.ident, actor="user", **c.body)
 
     def active(rid):
+        # Google 归档和本地归档都使用 backup 队列，但任务回执与渠道开关彼此独立。
         r = c.one(
             """SELECT id FROM jobs WHERE job_type=? AND status IN
-          ('pending','running','retry_scheduled') ORDER BY created_at DESC LIMIT 1""",
-            LANES[rid],
+              ('pending','running','retry_scheduled')
+              AND (job_type!='backup' OR (json_extract(payload,'$.destination') IS NULL
+                   AND json_extract(payload,'$.verify_only') IS NULL))
+              ORDER BY created_at DESC LIMIT 1""", LANES[rid],
         )
         return r and r["id"]
 
+    if c.op in ("set_channel", "schedule", "run_channel"):
+        rid = c.ident
+        if rid not in LANES:
+            raise Fault()
+        c.check(c.rev("sync", rid))
+        channel = need(next((i for i in rt.automation.get_sync_backup_suite()["items"]
+                             if i["rule_id"] == rid), None))
+        local = rid == "rule-encrypted-backup"
+        if c.op == "set_channel":
+            if not c.body["added"] and active(rid):
+                raise Fault(409, "busy", "该方式仍有任务，请先完成或取消任务再移除")
+            rt.automation.set_channel_added(rid, c.body["added"], actor=c.author)
+        elif not channel.get("added") and c.op == "schedule" and c.body == {"enabled": False}:
+            # 兼容旧客户端关闭残留计划。只接受单纯的关闭请求，不添加方式或改写间隔。
+            rt.automation.set_channel_added(rid, False, actor=c.author)
+        else:
+            if not channel.get("added"):
+                raise Fault(409, "not_added", "请先在「设置 → 备份方式」添加此项")
+            options = dict(c.body)
+            scope_rev = options.pop("backup_scope_rev", None)
+            if not local and (scope_rev is not None or "include_inbox_once" in options):
+                raise Fault(422, "invalid_scope", "仅本地加密备份可以选择原稿范围")
+            if local and (c.op == "run_channel" or options.get("enabled") is True):
+                if scope_rev != c.rev("backup_scope", "inbox"):
+                    raise Fault(412, "stale_revision", "备份范围已有变化，请重新核对")
+            if rid == "rule-notion-sync" and (c.op == "run_channel" or options.get("enabled")):
+                _notion_ready(rt)
+            if c.op == "schedule":
+                if not options:
+                    raise Fault()
+                if options.get("enabled") and not rt.config.settings.automation.enabled:
+                    raise Fault(409, "disabled", "请先启用本机后台任务")
+                rt.automation.configure_channel(rid, actor=c.author, **options)
+            else:
+                if active(rid):
+                    raise Fault(409, "busy", "该方式已有任务，请等待当前任务完成")
+                result = rt.automation.run_sync_backup_suite(
+                    include_obsidian=rid == "rule-vault-sync", include_notion=rid == "rule-notion-sync",
+                    include_backup=local, via_job_queue=True, actor=c.author,
+                    confirmed_inbox_scope=rt.backups.include_inbox if local else None, **options,
+                )
+                item = result["results"].get(rid) or {}
+                if not item.get("job_id"):
+                    raise Fault(409, "unavailable", "未能提交任务，请检查授权或等待正在运行的任务完成")
+                return ticket(need(rt.jobs.get_job(item["job_id"])))
+
     if c.op == "run_suite":
-        res = rt.automation.run_sync_backup_suite(**c.body, via_job_queue=True, actor="user")
+        options = dict(c.body)
+        scope_rev = options.pop("backup_scope_rev", None)
+        if scope_rev is not None:
+            if scope_rev != c.rev("backup_scope", "inbox"):
+                raise Fault(412, "stale_revision", "备份选项已有变化，请重新核对范围")
+            options["confirmed_inbox_scope"] = rt.backups.include_inbox
+        res = rt.automation.run_sync_backup_suite(**options, via_job_queue=True, actor="user")
         out = []
         for k, v in res["results"].items():
             status = "queued" if v.get("job_id") else v["status"]
@@ -183,6 +272,8 @@ def suite(c):
             status = "unknown"
         item.update(
             last_status=status,
+            added=r.get("added") is True,
+            scope_changed=r.get("scope_changed") is True,
             rev=c.rev("sync", rid),
             active_job_id=active(rid),
             last_success_at=r["last_run_at"] if status == "ok" else None,
@@ -192,7 +283,131 @@ def suite(c):
         if c.ident == rid:
             return item
         lanes.append(item)
-    return {**result, "items": lanes}
+    registered = {k: 0 for k in VAULT_KINDS}
+    for row in c.all("SELECT entity_type,COUNT(DISTINCT entity_id) n FROM vault_sync_state GROUP BY entity_type"):
+        if row["entity_type"] in registered:
+            registered[row["entity_type"]] = row["n"]
+    return {**result, "items": lanes, "registered_counts": registered}
+
+
+def _drive_receipt(row, connection_id):
+    from app.backup.google_drive import failure_message
+
+    # 历史结果只展示允许的计数及状态，不返回路径、任务载荷、连接标识或底层命令行。
+    state = row["status"]
+    result = json.loads(row["result"] or "{}")
+    payload = json.loads(row["payload"])
+    stage = result.get("stage")
+    if state == "cancelled":
+        stage = "uploaded" if result.get("uploaded") else "cancelled"
+    elif state in ("pending", "retry_scheduled"):
+        stage = "waiting"
+    elif state == "running":
+        stage = "uploading" if row["progress"] >= .72 else stage or "encrypting"
+    elif state == "completed":
+        stage = "uploaded" if result.get("uploaded") else "failed"
+    elif stage not in ("authorization", "verify_failed", "upload_failed", "backup_failed"):
+        stage = "failed"
+    return dict(job_id=row["id"], status=state, stage=stage,
+                created_at=row["created_at"], updated_at=row["updated_at"],
+                completed_at=row["completed_at"], progress=row["progress"],
+                size_bytes=result.get("size_bytes"), backup_id=result.get("backup_id"),
+                include_inbox=payload.get("include_inbox") is True, include_cas=payload.get("include_cas") is True,
+                automatic=payload.get("automatic") is True, retry_of=payload.get("retry_of"),
+                recovered_at=row.get("recovered_at") if stage == "upload_failed" else None,
+                verified_existing=result.get("verified_existing") is True and stage == "uploaded",
+                issue_message=failure_message(result["issue_code"]) if result.get("issue_code") else None,
+                same_connection=bool(connection_id and payload.get("connection_id") == connection_id))
+
+
+def drive(c):
+    from app.backup import drive_workflow as flow
+
+    rt = c.rt
+    if c.op in ("drive_schedule", "drive_backup"):
+        c.check(c.rev("sync", flow.RULE))
+        if c.body["backup_scope_rev"] != c.rev("backup_scope", "inbox"):
+            raise Fault(412, "stale_revision", "备份范围有变化，请重新核对")
+        try:
+            if c.op == "drive_schedule":
+                flow.configure(rt, **c.body)
+            else:
+                return ticket(flow.submit(rt, actor=c.author, **c.body))
+        except flow.DriveBlocked as exc:
+            raise Fault(409, "drive_unavailable", str(exc)) from None
+    info = flow.local_status(rt)
+    connection = info["connection_id"]
+    base = """SELECT j.id,j.created_at,j.updated_at,j.completed_at,j.status,j.progress,j.payload,j.result,
+                CASE WHEN j.status='failed' THEN (SELECT MAX(a.timestamp) FROM audit_logs a
+                    WHERE a.action='drive.uploaded' AND a.target_type='backup'
+                    AND a.target_id=json_extract(j.result,'$.backup_id')) END AS recovered_at
+                FROM jobs j WHERE j.job_type='backup'
+                AND json_extract(CASE WHEN json_valid(j.payload) THEN j.payload ELSE '{}' END,'$.destination')='google_drive'
+                AND EXISTS(SELECT 1 FROM audit_logs a WHERE a.target_type='job' AND a.target_id=j.id AND a.action='drive.queued')"""
+    order = " ORDER BY j.created_at DESC,j.id DESC"
+    if c.op == "drive_receipts":
+        return c.page(c.all(base + order), lambda r: _drive_receipt(r, connection))
+    current = base + " AND json_extract(j.payload,'$.connection_id')=?"
+    last = c.one(current + order + " LIMIT 1", connection) if connection else None
+    success = c.one(current + """ AND j.status='completed' AND json_extract(j.result,'$.uploaded')=1
+                                    ORDER BY j.completed_at DESC LIMIT 1""", connection) if connection else None
+    active = c.one(current + " AND j.status IN ('pending','running','retry_scheduled') LIMIT 1",
+                   connection) if connection else None
+    rule = need(flow.rule_of(rt))
+    scope = flow.scope_of(rt)
+    automatic = rt.config.settings.automation.enabled
+    changed = rule.enabled and not flow.matches(rule, info, scope)
+    return dict(available=info["available"], connected=info["connected"], reason=info["reason"],
+                rule_id=flow.RULE, rev=c.rev("sync", flow.RULE), enabled=rule.enabled,
+                automation_enabled=automatic, interval_minutes=rule.interval_minutes,
+                scope_changed=changed, next_due_at=flow.next_due(rule) if automatic and not changed else None,
+                last_run_at=last["created_at"] if last else None, last_status=last["status"] if last else "never_run",
+                last_success_at=success["completed_at"] if success else None,
+                active_job_id=active["id"] if active else None,
+                latest=_drive_receipt(last, connection) if last else None, **scope)
+
+
+def _job_details(j, request_short):
+    """只读取明确列出的计数及状态。任务载荷、异常原文和远端响应不跨过桌面边界。"""
+    result = j.result
+    payload = j.payload
+    mode = "other"
+    if j.job_type == JobType.BACKUP:
+        mode = "verify" if payload.get("verify_only") else "backup"
+    if j.job_type in (JobType.VAULT_SYNC, JobType.NOTION_SYNC):
+        mode = "resolve" if payload.get("resolution") else "pull" if payload.get("pull_only") else "sync"
+    counts = {}
+    for key, fields in {
+        "created": ("created_count",),
+        "updated": ("updated_count", "pulled_updated"),
+        "synced": ("synced_count",),
+        "skipped": ("skipped_unchanged", "skipped_count", "inbox_skipped_count"),
+        "conflicts": ("conflict_count", "conflicts_detected"),
+        "blocked": ("blocked_sensitive",),
+        "failed": ("failed_count",),
+        "imported": ("imported_from_vault",),
+        "files": ("file_count",),
+    }.items():
+        for field in fields:
+            value = result.get(field)
+            if type(value) is int and value >= 0:
+                counts[key] = value
+                break
+    exports = [result.get("exported_" + k) for k in ("knowledge", "memories", "projects", "people")]
+    if all(type(n) is int and n >= 0 for n in exports):
+        counts["exported"] = sum(exports)
+    if isinstance(result.get("errors"), list) and "failed" not in counts:
+        counts["failed"] = len(result["errors"])
+    decision = result.get("decision") or payload.get("resolution")
+    inbox = result.get("includes_inbox", payload.get("include_inbox"))
+    return dict(
+        operation=mode, counts=counts, created_at=j.created_at, started_at=j.started_at,
+        completed_at=j.completed_at, request_short=request_short,
+        includes_inbox=inbox if mode == "backup" and type(inbox) is bool else None,
+        include_inbox_once=inbox if mode == "backup" and payload.get("scope_once") is True
+        and type(inbox) is bool else None,
+        resolution=decision if decision in ("keep_local", "accept_remote", "request_approval") else None,
+    )
 
 
 def jobs(c):
@@ -220,14 +435,19 @@ def jobs(c):
         settings = rt.config.settings.backup
         return dict(
             include_inbox=rt.backups.include_inbox,
+            include_cas=bool(settings.include_cas_assets),
             rev=rev,
             secondary=bool(settings.secondary_backup_dir),
             offsite=bool(settings.offsite_encrypted_dir),
+            auto_verify=True,
+            single_run_override=True,
         )
     if c.op == "backups":
         return c.page(
             c.all("""SELECT id,created_at,verified_at,encrypted,verification_status,status,total_size_bytes,
             includes_inbox,inbox_file_count,inbox_skipped_count,
+            CASE WHEN length(archive_sha256)=64 AND lower(archive_sha256) NOT GLOB '*[^a-f0-9]*'
+            THEN lower(substr(archive_sha256,1,12)) END checksum_short,
             '本机加密归档' location_label,NULL secondary_verified,NULL offsite_verified
             FROM backup_records ORDER BY created_at DESC,id""")
         )
@@ -244,17 +464,32 @@ def jobs(c):
             need(c.one("SELECT id FROM backup_records WHERE encrypted=1 AND id=?", c.ident))
             jt, payload = JobType.BACKUP, {"verify_only": c.ident}
         else:
-            if not rt.credentials.has_credential("notion"):
-                raise Fault(409, "not_configured", "请先连接 Notion")
+            if not any(r.rule_id == "rule-notion-sync" and r.config.get("desktop_added") is True
+                       for r in rt.automation.list_rules()):
+                raise Fault(409, "not_added", "请先在「设置 → 备份方式」添加 Notion")
+            _notion_ready(rt)
+            if c.one("SELECT 1 FROM jobs WHERE job_type='notion_sync' "
+                     "AND status IN ('pending','running','retry_scheduled') LIMIT 1"):
+                raise Fault(409, "busy", "请先等待当前 Notion 任务完成")
             jt, payload = JobType.NOTION_SYNC, {"pull_only": True}
         job = rt.jobs.submit_job(jt, payload, actor=c.author, max_retries=0)
         if job.payload != payload:
             conflict()
         return ticket(job)
 
+    request_ids = {}
+    for row_ in c.all(
+        """SELECT substr(r.id,1,8) short_id,j.value job_id FROM operation_receipts r,
+        json_each(CASE WHEN json_valid(r.job_ids) THEN r.job_ids ELSE '[]' END) j
+        WHERE r.job_ids != '[]' ORDER BY r.created_at"""
+    ):
+        if re.fullmatch("[a-f0-9]{8}", row_["short_id"] or ""):
+            request_ids.setdefault(row_["job_id"], row_["short_id"])
+
     def row(j):
         warn = any(
-            j.result.get(k) for k in ("conflicts_detected", "conflict_ids", "errors", "failed", "resumed")
+            j.result.get(k) for k in ("conflicts_detected", "conflict_count", "conflict_ids",
+                                      "errors", "failed", "blocked_sensitive", "resumed")
         )
         outcome = (
             ("warning" if warn else "ok")
@@ -263,12 +498,11 @@ def jobs(c):
             if j.status == "failed"
             else None
         )
-        can_retry = j.status in ("failed", "cancelled") and j.job_type in (
-            JobType.VAULT_SYNC,
-            JobType.NOTION_SYNC,
-            JobType.INCREMENTAL_SCAN,
-            JobType.BACKUP,
-            JobType.WIKI_INGEST,
+        # 历史渠道及云端传输不能通过通用重试复用授权，只允许纯本机归档校验。
+        local_check = (j.job_type == JobType.BACKUP and set(j.payload) == {"verify_only"}
+                       and bool(j.payload["verify_only"]))
+        can_retry = j.status in ("failed", "cancelled") and (
+            j.job_type in (JobType.INCREMENTAL_SCAN, JobType.WIKI_INGEST) or local_check
         )
         return dict(
             id=j.id,
@@ -293,18 +527,55 @@ def jobs(c):
             issue_code="job_failed" if outcome == "error" else None,
             related_id=j.payload.get("source_id"),
             can_retry=can_retry,
+            google_drive=bool(j.job_type == JobType.BACKUP and j.payload.get("destination") == "google_drive"
+                              and c.one("""SELECT 1 FROM audit_logs WHERE action='drive.queued'
+                                          AND target_type='job' AND target_id=? LIMIT 1""", j.id)),
+            **_job_details(j, request_ids.get(j.id)),
         )
 
     if c.op == "jobs":
         st, kind = c.q.get("status", ""), c.q.get("job_type", "")
-        rows = c.all(
-            """SELECT id,updated_at FROM jobs WHERE (?='' OR status=?) AND
-          (?='' OR job_type=?) ORDER BY created_at DESC,id DESC""",
-            st,
-            st,
-            kind,
-            kind,
-        )
+        only_lanes = flag(c.q, "lane_only")
+        current_only = flag(c.q, "current_only")
+        channel = c.q.get("channel")
+        if channel and channel not in LANES:
+            raise Fault()
+        # 设置中的当前队列和各渠道的任务列表只展示已添加方式。历史行不删除。
+        visible = set()
+        if current_only or channel:
+            visible = {r.rule_id for r in rt.automation.list_rules()
+                       if r.rule_id in LANES and r.config.get("desktop_added") is True}
+        if channel and channel not in visible:
+            return c.page([])
+        where, args = [], []
+        for field, value in (("status", st), ("job_type", kind)):
+            if value:
+                where.append(field + "=?")
+                args.append(value)
+        if only_lanes:
+            where.append("job_type IN ('backup','vault_sync','notion_sync')")
+        local = """(job_type='backup' AND json_extract(payload,'$.destination') IS NULL
+                    AND json_extract(payload,'$.verify_only') IS NULL)"""
+        if channel:
+            where.append("job_type=?")
+            args.append(LANES[channel])
+            if channel == "rule-encrypted-backup":
+                where.append(local)
+        if current_only:
+            shown = ["""job_type NOT IN ('backup','vault_sync','notion_sync')""",
+                     """(job_type='backup' AND (json_extract(payload,'$.verify_only') IS NOT NULL
+                         OR (json_extract(payload,'$.destination')='google_drive' AND EXISTS(
+                           SELECT 1 FROM audit_logs a WHERE a.target_type='job' AND a.target_id=jobs.id
+                             AND a.action='drive.queued'))))"""]
+            for rid in sorted(visible):
+                if rid == "rule-encrypted-backup":
+                    shown.append(local)
+                else:
+                    shown.append("job_type=?")
+                    args.append(LANES[rid])
+            where.append("(" + " OR ".join(shown) + ")")
+        rows = c.all("SELECT id,updated_at FROM jobs WHERE " + (" AND ".join(where) or "1")
+                     + " ORDER BY created_at DESC,id DESC LIMIT ?", *args, 50 if only_lanes else -1)
         return c.page(rows, lambda r: row(need(rt.jobs.get_job(r["id"]))))
     j = need(rt.jobs.get_job(c.ident))
     if c.op == "job":
@@ -335,6 +606,10 @@ def sources(c):
           FROM source_registry s ORDER BY s.id""")
         return c.page(rows, lambda r: {**r, "label": "来源 · " + r["id"][-6:]})
     if c.op == "toggle":
+        if c.ident == "rule-google-drive":
+            raise Fault(403, "confirmation_required", "请在同步页核对备份范围与 Google 云端硬盘授权")
+        if c.ident in LANES and c.body["enabled"]:
+            raise Fault(409, "confirmation_required", "请在备份页确认对应方式的自动计划")
         c.check(c.rev("sync", c.ident))
         c.rt.automation.set_rule_enabled(c.ident, c.body["enabled"], actor=c.author)
     items = []
@@ -352,27 +627,60 @@ def sources(c):
 def activity(c):
     if c.op == "tools":
         return [dict(name=n, min_permission=p) for n, p in TOOL_REQUIRED_PERMISSION.items()]
+    selected = c.q.get("client")
+    if selected:
+        group = _client_label(selected)
+        if group == "其他来源" and selected != group:
+            return c.page([])
+        selected = group
     if c.op == "agents":
-        return c.page(
-            c.all(
-                "SELECT id,agent_name client,project_id,started_at,ended_at FROM agent_sessions ORDER BY started_at DESC,id"
-            )
+        rows = c.all(
+            "SELECT id,agent_name client,project_id,started_at,ended_at FROM agent_sessions ORDER BY started_at DESC,id"
         )
+        for row in rows:
+            row["client"] = _client_label(row["client"])
+        return c.page([row for row in rows if not selected or row["client"] == selected])
     where = []
     params = []
-    for key in ("client", "decision", "action"):
+    if selected in CLIENT_GROUPS:
+        keys = [key for key, group in _CLIENT_ALIASES.items() if group == selected]
+        placeholders = ",".join("?" for _ in keys)
+        where.append("lower(replace(replace(replace(replace(client,' ',''),'-',''),'_',''),'.',''))"
+                     f" IN ({placeholders})")
+        params.extend(keys)
+    elif selected:
+        where.append("client=?")
+        params.append(selected)
+    for key in ("decision", "action"):
         if key in c.q:
             where.append(key + "=?")
             params.append(c.q[key])
-    return c.page(
-        c.all(
-            """SELECT call_id id,at,client,tool,required,granted,action,decision,reason_code,
+    rows = c.all(
+        """SELECT call_id id,at,client,tool,required,granted,action,decision,reason_code,
         duration_ms,NULL target FROM agent_activity WHERE """
-            + (" AND ".join(where) or "1")
-            + " ORDER BY at DESC,id",
-            *params,
-        )
+        + (" AND ".join(where) or "1")
+        + " ORDER BY at DESC,id",
+        *params,
     )
+    for row in rows:
+        row["client"] = _client_label(row["client"])
+    return c.page(rows)
+
+
+def _signal_sources(c):
+    from .mcp_status import read_configured
+
+    latest = {}
+    for row in c.all("SELECT client,MAX(at) at FROM agent_activity GROUP BY client ORDER BY at"):
+        latest[_client_label(row["client"])] = row["at"]
+    # 供应商凭据与外部客户端授权不同。活动只代表曾经调用，不能作为可用性证明。
+    configured = read_configured(c.rt.config)
+    sources = []
+    for client, aliases in CLIENT_GROUPS.items():
+        states = [configured.get(alias) for alias in aliases]
+        available = True if True in states else False if False in states else None
+        sources.append(dict(client=client, last_activity_at=latest.get(client), read_configured=available))
+    return sources
 
 
 def system(c):
@@ -413,6 +721,10 @@ def system(c):
         rt.ai_gateway.switch_provider_model(n, c.body["model"], actor="user")
         c.bump("model", n)
         return model(n)
+    try:
+        size = rt.config.db_path.stat().st_size
+    except OSError:
+        size = None
     return dict(
         app_name=cfg.app_name,
         version=cfg.version,
@@ -424,34 +736,129 @@ def system(c):
         file_monitor_running=rt.monitor.is_running,
         migrations=[m.version for m in rt.migrations.get_applied_migrations()],
         models=[model(name) for name in rt.ai_registry.list_names() if name in ("openai", "gemini")],
+        platform=platform.system(),
+        database_size_bytes=size,
+        database_under_data=rt.config.db_path.parent == rt.config.database_dir,
+        mcp_clients=_signal_sources(c),
+        mcp_core_read_tools=list(CORE_READONLY_TOOLS),
     )
+
+
+_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+_LOG_ID_LIST = re.compile(r"[a-f0-9]{16}(?:,[a-f0-9]{16}){0,99}")
+_LOG_PATH = re.compile(
+    r"(?i)(?:file:/{1,3}|[A-Z]:[\\/]|\\\\|(?<![\w:])/(?:[^/\s]+/)+|~[\\/]|(?<!\w)\.{1,2}[\\/])"
+    r"[^\r\n，。；|]*"
+)
+_LOG_USER = re.compile(
+    r"""(?i)(\b(?:user(?:name)?|login|account)|用户名|用户帐号|用户账号)['"]?\s*[:=：]\s*"""
+    r"""(?:"[^"]*"|'[^']*'|[^\s,;，。；|'"]+)"""
+)
+_LOG_PRIVATE = re.compile(
+    r"(?i)(?:authorization|password|passwd|token|api[_ -]?key|secret|cookie|bearer|credential|private[_ -]?key"
+    r"|密码|口令|密钥|令牌|访问凭据|请求正文|返回正文|提示词|聊天记录|\[redacted"
+    r"""|(?:request|response|payload|prompt|body|content|query|messages?|completion|input|output)['"]?\s*[:=：]"""
+    r"|[\w-]{32,}\.[\w-]{8,}\.[\w-]{8,}|[A-Za-z0-9_+/=-]{36,})"
+)
+
+
+def _log_text(rt, text):
+    """消息与组件均走相同脱敏链。上下文、堆栈、正文等额外字段一律不读入展示对象。"""
+    value = " ".join(str(text).split())
+    value = _LOG_PATH.sub("…", value)
+    value = _LOG_USER.sub(r"\1=‹用户›", value)
+    user = os.environ.get("USERNAME") or os.environ.get("USER")
+    if user:
+        value = re.sub(r"(?<!\w)" + re.escape(user) + r"(?!\w)", "‹用户›", value, flags=re.I)
+    value = re.sub(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", "‹用户›", value)
+    value = re.sub(r"(?i)\b(?:https?://|www\.)[^\s，。；]+", "…", value)
+    if redact_text(value) != value or _LOG_PRIVATE.search(value):
+        return "内容已隐藏"
+    return safe(rt, value).replace("本地文件", "…")[:220]
+
+
+def _log_rows(rt, level=None):
+    path = rt.config.log_file_path
+    if not path.is_file():
+        return []
+    with path.open("rb") as stream:
+        offset = max(0, os.fstat(stream.fileno()).st_size - 512 * 1024)
+        if offset:
+            stream.seek(offset - 1)
+            # 窗口从半行开始时舍弃残片，不将内部字段错认成独立日志。
+            if stream.read(1) != b"\n":
+                stream.readline(512 * 1024)
+        lines = stream.read(512 * 1024).splitlines()
+    rows = []
+    for line in reversed(lines):
+        try:
+            raw = json.loads(line)
+            if not isinstance(raw, dict) or raw.get("level") not in _LOG_LEVELS:
+                continue
+            if level and raw["level"] != level:
+                continue
+            stamp = datetime.fromisoformat(raw["timestamp"])
+            if stamp.tzinfo is None or not all(isinstance(raw[k], str) for k in ("logger", "message")):
+                continue
+            row = dict(at=stamp.isoformat(), level=raw["level"], component=_log_text(rt, raw["logger"])[:72],
+                       message=_log_text(rt, raw["message"]), request_id=None)
+            row["log_id"] = digest(row)[:16]
+            rows.append(row)
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+    return rows
+
+
+def copy_log_text(rt, ids):
+    """仅从本机日志重建已展示的脱敏行。文件已滚动、未知编号或重复编号均拒绝。"""
+    if not isinstance(ids, str) or not _LOG_ID_LIST.fullmatch(ids):
+        return None
+    keys = ids.split(",")
+    if len(keys) != len(set(keys)):
+        return None
+    try:
+        rows = {row["log_id"]: row for row in _log_rows(rt)}
+    except OSError:
+        return None
+    if not all(key in rows for key in keys):
+        return None
+    return "\n".join(" · ".join(row[k] for k in ("at", "level", "component", "message"))
+                     for row in (rows[key] for key in keys))
+
+
+def _write_export(rt, kind, data):
+    """导出目标和文件名均由宿主决定，前端只能选择预定义的内容集合。"""
+    target = rt.config.logs_dir / "diagnostics"
+    target.mkdir(exist_ok=True)
+    prefix = "settings-" if kind == "settings" else "workbench-"
+    p = target / (prefix + uuid.uuid4().hex[:10] + ".json")
+    report = dict(version=rt.config.settings.version, exported_at=now(), **data)
+    with p.open("x", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
+    return dict(filename=p.name, size_bytes=p.stat().st_size, exported_at=report["exported_at"])
 
 
 def diagnostics(c):
     rt = c.rt
     if c.op == "logs":
-        rows = []
-        p = rt.config.log_file_path
-        if p.is_file():
-            with p.open("rb") as f:
-                f.seek(max(0, p.stat().st_size - 512 * 1024))
-                for line in reversed(f.read(512 * 1024).splitlines()):
-                    try:
-                        d = json.loads(line)
-                        if d["level"] != c.q.get("level", d["level"]):
-                            continue
-                        rows.append(
-                            dict(
-                                at=d["timestamp"],
-                                level=d["level"],
-                                component=d["logger"],
-                                message=redact_text(str(d["message"]))[:220],
-                                request_id=None,
-                            )
-                        )
-                    except (KeyError, ValueError, TypeError):
-                        continue
-        return c.page(rows)
+        return c.page(_log_rows(rt, c.q.get("level")))
+    if c.op == "export" and c.body.get("kind") == "settings":
+        # 不序列化配置对象。授权状态、目标路径、规则参数和凭据均不在白名单内。
+        schedules = {
+            r.rule_id: dict(enabled=r.enabled, interval_minutes=r.interval_minutes)
+            for r in rt.automation.list_rules() if r.rule_id == "rule-google-drive"
+            or (r.rule_id in LANES and r.config.get("desktop_added") is True)
+        }
+        budget = rt.cost_controller.budget
+        return _write_export(rt, "settings", dict(
+            schedules=schedules,
+            backup=dict(include_inbox=rt.backups.include_inbox),
+            runtime_budget=dict(
+                daily_limit_usd=budget.daily_spending_limit_usd,
+                monthly_limit_usd=budget.monthly_spending_limit_usd,
+                per_task_max_tokens=budget.per_task_max_tokens,
+            ),
+        ))
     checks = [
         dict(
             name=i.title,
@@ -467,27 +874,23 @@ def diagnostics(c):
             else "可选",
         )
         for i in rt.diagnostics.build_first_run_checklist()
+        if not re.search(r"Notion|Obsidian|Vault|3-2-1", i.title, re.IGNORECASE)
     ]
-    if flag(c.q, "check_db_integrity"):
+    if c.op == "export" or flag(c.q, "check_db_integrity"):
         ok = rt.db.query_one("PRAGMA quick_check")[0] == "ok"
         checks.append(
             dict(name="本机数据库", state="ok" if ok else "failed", message="正常" if ok else "请检查")
         )
     if c.op != "export":
         return checks
-    target = rt.config.logs_dir / "diagnostics"
-    target.mkdir(exist_ok=True)
-    p = target / ("workbench-" + uuid.uuid4().hex[:10] + ".json")
-    report = dict(version=rt.config.settings.version, checks=checks, exported_at=now())
-    with p.open("x", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
-    return dict(filename=p.name, size_bytes=p.stat().st_size, exported_at=report["exported_at"])
+    return _write_export(rt, "diagnostics", dict(checks=checks))
 
 
 HANDLERS = {
     op: f
     for f, names in [
-        (suite, "notion suite run_suite schedule"),
+        (drive, "drive drive_schedule drive_backup drive_receipts"),
+        (suite, "notion suite run_suite schedule set_channel run_channel"),
         (
             conflicts,
             "mirror_conflicts resolve_mirror vault_comparison resolve_vault vault_history vault_record",

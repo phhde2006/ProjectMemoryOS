@@ -51,7 +51,11 @@ def need(obj):
 
 PENDING_MEMORY = (
     "verification_status IN ('ai_inferred','unconfirmed') "
-    "AND expiration_status IN ('active','expiring_soon')"
+    "AND expiration_status IN ('active','expiring_soon') "
+    "AND NOT EXISTS (SELECT 1 FROM memory_revisions checked "
+    "WHERE checked.memory_id=personal_memories.memory_id "
+    "AND checked.revision_number=personal_memories.current_revision "
+    "AND checked.operation='review_checked')"
 )
 
 
@@ -274,7 +278,7 @@ class Context:
                 quote=None,
                 state="missing",
             )
-        quote = safe(self.rt, r["raw_excerpt"][:600])
+        quote = safe(self.rt, r["raw_excerpt"] or "")[:600]
         return dict(
             source_id=r["id"],
             label=r["title"],

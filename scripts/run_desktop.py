@@ -35,8 +35,10 @@ def _ensure_venv_site_packages() -> None:
 
 _ensure_venv_site_packages()
 
-APP_USER_MODEL_ID = "ProjectMemoryOS.Desktop.1.0"
+APP_USER_MODEL_ID = "ProjectMemoryOS.Desktop"
 APP_ICON_PATH = PROJECT_ROOT / "app" / "desktop" / "resources" / "pmos.ico"
+# 启动器自行显示失败面板。只消费本次启动的标志，避免影响随后直接打开的脚本。
+_MANAGED_LAUNCH = os.environ.pop("PMOS_LAUNCH_MANAGED", "") == "1"
 
 
 def _set_windows_app_id() -> None:
@@ -49,7 +51,7 @@ def _set_windows_app_id() -> None:
 
 
 def _notify_launch_error(exc: BaseException) -> None:
-    """在 pythonw 无控制台模式下，将启动异常写入日志并弹窗提示。"""
+    """所有启动异常均记录日志，直接运行脚本时另弹窗提示。"""
     log_dir = PROJECT_ROOT / "logs"
     log_file = log_dir / "desktop_launch_error.log"
     detail = traceback.format_exc()
@@ -65,7 +67,7 @@ def _notify_launch_error(exc: BaseException) -> None:
         f"Project Memory OS 桌面端启动失败：\n{exc}\n\n"
         f"详细堆栈已记录至：\n{log_file}"
     )
-    if sys.platform == "win32":
+    if sys.platform == "win32" and not _MANAGED_LAUNCH:
         try:
             ctypes.windll.user32.MessageBoxW(
                 0,

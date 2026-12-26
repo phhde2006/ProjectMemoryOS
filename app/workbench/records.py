@@ -49,11 +49,18 @@ def memories(c):
     if not 0 <= minimum <= 1:
         raise Fault()
     cond = " AND ".join(["confidence>=?", *filters])
+    order = {"recent": "updated_at DESC,memory_id DESC", "earliest": "updated_at,memory_id",
+             "title": "title COLLATE NOCASE,memory_id", "confidence": "confidence DESC,updated_at DESC"}.get(
+        q.get("sort", "recent"))
+    if not order:
+        raise Fault()
     rows = c.all(
         f"""SELECT memory_id id,current_revision rev,
     coalesce(nullif(title,''),substr(content,1,70)) title,category,verification_status,
-    expiration_status,confidence,updated_at FROM personal_memories
-    WHERE {cond} ORDER BY updated_at DESC,memory_id DESC""",
+    expiration_status,confidence,updated_at,
+    EXISTS(SELECT 1 FROM memory_revisions r WHERE r.memory_id=personal_memories.memory_id
+           AND r.revision_number=personal_memories.current_revision AND r.operation='review_checked') reviewed
+    FROM personal_memories WHERE {cond} ORDER BY {order}""",
         minimum,
         *args,
     )
@@ -81,6 +88,17 @@ def memory(c):
     p = mm.trace_provenance(mid)
     return dict(
         **card(p.memory),
+        reviewed=any(r.revision_number==p.memory.current_revision and r.operation=="review_checked" for r in p.revisions),
+        evidence_assets=[
+            hit("asset", a["id"], a["name"]) for a in c.all(
+                """SELECT DISTINCT a.id,a.name FROM assets a
+                   WHERE a.security_classification IN ('public','internal')
+                     AND (a.id IN (SELECT linked_asset_id FROM source_materials WHERE id=?)
+                     OR a.id IN (SELECT ka.asset_id FROM knowledge_assets ka
+                                 JOIN knowledge k ON k.id=ka.knowledge_id
+                                 WHERE k.source_material_id=?)) LIMIT 20""",
+                p.memory.source_id, p.memory.source_id)
+        ] if p.memory.source_id else [],
         content=p.memory.content,
         tags=p.memory.tags,
         expires_at=p.memory.expires_at,
@@ -112,8 +130,30 @@ def update(c):
     rec = need(mm.get_memory(mid))
     c.check(rec.current_revision)
     reason = b.pop("reason")
+    if c.op == "review_memory":
+        action = b["action"]
+        if rec.verification_grade == "A":
+            raise Fault(403, "native_required", "A 级记忆须通过原生窗口逐条确认")
+        if action == "restore":
+            if rec.expiration_status not in ("archived", "expired", "revoked"):
+                conflict()
+            fields = {"expiration_status": "active"}
+            operation = "restore"
+        elif action == "downgrade":
+            if rec.verification_grade not in ("B","C") or rec.expiration_status not in ("active","expiring_soon"):
+                conflict()
+            fields = {"verification_status": "unconfirmed", "confidence": min(rec.confidence, .5)}
+            operation = "downgrade"
+        else:
+            # 核实只标记当前修订，不伪造来源或把推断升级为本人亲述。正文再改后重新待核实。
+            if not c.one(f"SELECT 1 FROM personal_memories WHERE memory_id=? AND {PENDING_MEMORY}",mid):
+                conflict()
+            fields = {}
+            operation = "review_checked"
+        result = mm.update_memory(mid, **fields, actor=c.author, change_reason=reason, operation=operation)
+        return applied(c, result.memory, operation)
     if c.op == "confirm_memory":
-        if rec.verification_grade == "A" or rec.expiration_status not in ("active", "expiring_soon"):
+        if rec.expiration_status not in ("active", "expiring_soon"):
             conflict()
         return applied(c, mm.confirm_memory(mid, reason=reason, actor="user").memory, "confirm")
     if c.op == "merge":
@@ -125,7 +165,8 @@ def update(c):
             if m.current_revision != d["rev"]:
                 raise Fault(412, "stale_revision", "副本已更新")
             if (
-                m.verification_grade != rec.verification_grade
+                m.category != rec.category
+                or m.verification_grade != rec.verification_grade
                 or m.expiration_status != "active"
                 or d["id"] in [mid, *ids]
             ):
@@ -196,6 +237,9 @@ def review(c, r, detail=False):
         if can and b.get("file_digest"):
             out["can_approve"] = c.rt.vault.versions.approval_current(r["id"], b["file_digest"])
         out.update(
+            target_title=m.title if m else "",
+            reason=str(b.get("change_reason") or b.get("reason") or ""),
+            decision_note=r.get("decision_note",""),
             changes=[
                 dict(field=k, before=str(getattr(m, k, "")), after=str(v))
                 for k, v in b.items()
@@ -225,8 +269,16 @@ def approvals(c):
     if c.op == "approval":
         return rec
     c.check(rec["rev"])
-    if rec["status"] != "pending" or (c.body["decision"] == "approved" and not rec["can_approve"]):
+    if rec["status"] != "pending" or (c.body.get("decision") == "approved" and not rec["can_approve"]):
         conflict()
+    if c.op == "supplement":
+        # 本地留下补充说明，保持待处理状态，不代表已向申请人发信。
+        c.db.write_transaction(lambda conn: conn.execute(
+            "UPDATE pending_approvals SET decision_note=? WHERE id=? AND status='pending'",
+            (c.body["note"], c.ident)))
+        c.rt.audit.record(actor=c.author,action="approval.supplement",target_type="approval",
+                          target_id=c.ident,details={"status":"pending"})
+        return review(c, current(), True)
     result = c.rt.memories.decide_approval(c.ident, **c.body, actor="user")
     m = c.rt.memories.get_memory(rec["target_id"])
     return dict(
@@ -250,7 +302,7 @@ def people(c):
         args.append(q["q"].lower())
     return c.page(
         c.all(
-            """SELECT p.id,coalesce(nullif(nickname,''),name) display_name,organization,role,
+            """SELECT p.id,p.name,coalesce(nullif(nickname,''),name) display_name,organization,role,
         relationship_type,closeness,last_contact_date,status,updated_at,v.rev FROM people_entities p
         JOIN entity_versions v ON v.kind='person' AND v.id=p.id WHERE """
             + " AND ".join(filters)
@@ -264,6 +316,7 @@ def person_label(c, p):
     return dict(
         id=p.id,
         rev=c.rev("person", p.id),
+        name=p.name,
         display_name=p.nickname or p.name,
         organization=p.organization,
         role=p.role,
@@ -430,8 +483,8 @@ HANDLERS = {
     "memory_counts": memory_counts,
     "people": people,
     **dict.fromkeys(("memory", "memory_revision", "add_memory"), memory),
-    **dict.fromkeys(("edit_memory", "retire_memory", "rollback_memory", "confirm_memory", "merge"), update),
-    **dict.fromkeys(("approvals", "approval", "decide"), approvals),
+    **dict.fromkeys(("edit_memory", "retire_memory", "rollback_memory", "confirm_memory", "review_memory", "merge"), update),
+    **dict.fromkeys(("approvals", "approval", "decide", "supplement"), approvals),
     **dict.fromkeys(("person", "add_person", "edit_person", "archive_person", "contact"), person),
     **dict.fromkeys(
         ("interaction", "interactions", "edit_interaction", "archive_interaction", "add_interaction"),

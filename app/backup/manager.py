@@ -277,6 +277,7 @@ class BackupManager:
         offsite_dir: Path | str | None = None,
         key_bytes: bytes | None = None,
         verify_after_create: bool = True,
+        primary_only: bool = False,
         actor: str = "system",
     ) -> BackupRecord:
         bcfg = self._config.settings.backup
@@ -290,8 +291,8 @@ class BackupManager:
         if do_inbox:
             for location in (
                 target_dir or self._config.backups_dir,
-                secondary_dir or bcfg.secondary_backup_dir,
-                offsite_dir or bcfg.offsite_encrypted_dir,
+                None if primary_only else secondary_dir or bcfg.secondary_backup_dir,
+                None if primary_only else offsite_dir or bcfg.offsite_encrypted_dir,
                 tempfile.gettempdir(),
             ):
                 if location and Path(location).expanduser().resolve().is_relative_to(inbox_root.resolve()):
@@ -303,12 +304,13 @@ class BackupManager:
             else self._validate_and_prepare_backup_dir(self._config.backups_dir)
         )
 
-        resolved_secondary = (
+        # 网盘任务只创建本机主副本。旧版多目录策略和未加密的旁附清单不能随任务外发。
+        resolved_secondary = None if primary_only else (
             Path(secondary_dir).expanduser().resolve()
             if secondary_dir
             else (Path(bcfg.secondary_backup_dir).expanduser().resolve() if bcfg.secondary_backup_dir else None)
         )
-        resolved_offsite = (
+        resolved_offsite = None if primary_only else (
             Path(offsite_dir).expanduser().resolve()
             if offsite_dir
             else (Path(bcfg.offsite_encrypted_dir).expanduser().resolve() if bcfg.offsite_encrypted_dir else None)

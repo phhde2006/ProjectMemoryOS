@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -20,14 +19,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.desktop.night_dialog import NightMessageBox as QMessageBox
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import configure_table, open_in_explorer, short_ts
 
 
 class SystemSettingsView(QWidget):
-    def __init__(self, bridge: DesktopServiceBridge) -> None:
+    def __init__(self, bridge: DesktopServiceBridge, *, embedded: bool = False) -> None:
         super().__init__()
         self._bridge = bridge
+        self._embedded = embedded
         self._logs_dir: str = ""
         self._setup_ui()
 
@@ -58,13 +59,14 @@ class SystemSettingsView(QWidget):
         btn_checklist.clicked.connect(self._show_first_run_checklist)
         btn_diag = QPushButton("导出脱敏诊断包")
         btn_diag.clicked.connect(self._export_diagnostics)
-        btn_token = QPushButton("生成 / 轮换本地 API Token (DPAPI)")
-        btn_token.setProperty("primary", True)
-        btn_token.clicked.connect(self._rotate_local_api_token)
         btns.addWidget(btn_logs)
         btns.addWidget(btn_checklist)
         btns.addWidget(btn_diag)
-        btns.addWidget(btn_token)
+        if not self._embedded:
+            btn_token = QPushButton("生成 / 轮换本地 API Token (DPAPI)")
+            btn_token.setProperty("primary", True)
+            btn_token.clicked.connect(self._rotate_local_api_token)
+            btns.addWidget(btn_token)
         btns.addStretch()
 
         il.addWidget(t1)
@@ -99,12 +101,16 @@ class SystemSettingsView(QWidget):
             f"CAS 托管对象库：{snap.cas_dir}\n"
             f"日志目录：{snap.logs_dir}  |  推荐大容量数据目录：{snap.suggested_non_system_dir}"
         )
-        tok = snap.api_token_status
+        api = ""
+        if not self._embedded:
+            tok = snap.api_token_status
+            api = (
+                f"本地 REST API：http://{snap.api_host}:{snap.api_port}/api/v1"
+                f"（鉴权：{'强制开启' if snap.api_require_auth else '关闭'}，"
+                f"Token 掩码：{tok['masked_preview'] or '尚未初始化'}，来源：{tok['source']}）\n"
+            )
         self.lbl_api.setText(
-            f"本地 REST API：http://{snap.api_host}:{snap.api_port}/api/v1"
-            f"（鉴权：{'强制开启' if snap.api_require_auth else '关闭'}，"
-            f"Token 掩码：{tok['masked_preview'] or '尚未初始化'}，来源：{tok['source']}）\n"
-            f"后台任务调度器：{'运行中' if snap.job_worker_running else '未启动'}  |  "
+            f"{api}后台任务调度器：{'运行中' if snap.job_worker_running else '未启动'}  |  "
             f"文件监控服务：{'运行中' if snap.file_monitor_running else '待机'}"
         )
 
@@ -123,6 +129,13 @@ class SystemSettingsView(QWidget):
         )
 
     def _rotate_local_api_token(self) -> None:
+        from app.desktop.night_dialog import night_confirm
+
+        if not night_confirm(
+            self, "更换本机 API 令牌？", "原令牌会立即失效。使用旧令牌的本机程序需要重新配置。",
+            accept="更换令牌", danger=True,
+        ):
+            return
         try:
             status = self._bridge.generate_local_api_token()
             QMessageBox.information(

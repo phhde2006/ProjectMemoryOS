@@ -3,8 +3,8 @@
     在 Windows 桌面创建 Project Memory OS 无控制台黑框快捷方式（兼容 PowerShell 5.1+）。
 
 .DESCRIPTION
-    默认在当前用户桌面生成 "Project Memory OS.lnk"，通过虚拟环境 pythonw.exe
-    直接启动 PySide6 中文桌面客户端，不弹出命令行黑框，并关联专属多分辨率图标。
+    默认在当前用户桌面生成 "Project Memory OS.lnk"。优先使用内嵌专属图标的
+    ProjectMemoryOS.exe 和桌面宿主。没有编译启动器的源码安装仍可使用静默脚本。
 
 .EXAMPLE
     .\scripts\create_desktop_shortcut.ps1
@@ -28,6 +28,9 @@ $VenvPath = if ([System.IO.Path]::IsPathRooted($VenvDir)) {
     Join-Path $ProjectRoot $VenvDir
 }
 
+$Launcher = Join-Path $ProjectRoot "ProjectMemoryOS.exe"
+$DesktopHost = Join-Path $ProjectRoot "ProjectMemoryOS.Desktop.exe"
+$UseLauncher = ($VenvDir -eq ".venv") -and (Test-Path -LiteralPath $Launcher -PathType Leaf) -and (Test-Path -LiteralPath $DesktopHost -PathType Leaf)
 $PythonW = Join-Path $VenvPath "Scripts\pythonw.exe"
 $LaunchScript = Join-Path $ProjectRoot "scripts\run_desktop.py"
 $VbsLauncher = Join-Path $ProjectRoot "scripts\launch_desktop.vbs"
@@ -40,7 +43,7 @@ if (-not (Test-Path $PythonW)) {
 if (-not (Test-Path $LaunchScript)) {
     throw "未找到桌面启动脚本（$LaunchScript）。"
 }
-if (-not (Test-Path $VbsLauncher)) {
+if (-not $UseLauncher -and -not (Test-Path -LiteralPath $VbsLauncher -PathType Leaf)) {
     throw "未找到静默启动包装器（$VbsLauncher）。"
 }
 
@@ -58,26 +61,33 @@ $ShortcutFile = Join-Path $TargetDir ("{0}.lnk" -f $ShortcutName)
 
 $WshShell = New-Object -ComObject WScript.Shell
 $Shortcut = $WshShell.CreateShortcut($ShortcutFile)
-$Shortcut.TargetPath = $WScriptExe
-$Shortcut.Arguments = ('//B "{0}"' -f $VbsLauncher)
+if ($UseLauncher) {
+    $Shortcut.TargetPath = $Launcher
+    $Shortcut.Arguments = ""
+} else {
+    $Shortcut.TargetPath = $WScriptExe
+    $Shortcut.Arguments = ('//B "{0}"' -f $VbsLauncher)
+}
 $Shortcut.WorkingDirectory = $ProjectRoot
-$Shortcut.Description = "Project Memory OS — 个人跨项目 AI 资产中枢"
-$Shortcut.WindowStyle = 1
-if (Test-Path $IconPath) {
+$Shortcut.Description = "记忆工坊 · Project Memory OS"
+$Shortcut.WindowStyle = 3
+if ($UseLauncher) {
+    $Shortcut.IconLocation = ("{0},0" -f $Launcher)
+} elseif (Test-Path -LiteralPath $IconPath) {
     $Shortcut.IconLocation = ("{0},0" -f $IconPath)
 }
 $Shortcut.Save()
 
-# 通知 Windows Shell 刷新桌面与任务栏图标缓存，确保新图标即时生效
+# 仅更新刚创建的快捷方式，不重置用户的整个 Shell 图标缓存。
 try {
     $shellNotifySig = @"
-[DllImport("shell32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+[DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+public static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, IntPtr dwItem2);
 "@
-    if (-not ("PmosShellNotify.NativeMethods" -as [type])) {
-        Add-Type -MemberDefinition $shellNotifySig -Name "NativeMethods" -Namespace "PmosShellNotify" | Out-Null
+    if (-not ("PmosShellNotify.ItemUpdate" -as [type])) {
+        Add-Type -MemberDefinition $shellNotifySig -Name "ItemUpdate" -Namespace "PmosShellNotify" | Out-Null
     }
-    [PmosShellNotify.NativeMethods]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+    [PmosShellNotify.ItemUpdate]::SHChangeNotify(0x2000, 0x3005, [IO.Path]::GetFullPath($ShortcutFile), [IntPtr]::Zero)
 } catch {
     Write-Warning ("通知 Windows 刷新图标缓存时出现非致命提示：{0}" -f $_.Exception.Message)
 }

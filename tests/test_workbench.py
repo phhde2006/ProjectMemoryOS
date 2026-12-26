@@ -45,6 +45,36 @@ def test_read_spaces(host):
     assert len(ok(host, "tools")) == 39
 
 
+@pytest.mark.parametrize(
+    ("client_name", "label"),
+    [
+        ("codex", "ChatGPT"),
+        ("ChatGPT", "ChatGPT"),
+        ("Gemini", "Antigravity"),
+        ("claude", "Claude"),
+        ("Claude Desktop", "Claude"),
+        ("antigravity", "Antigravity"),
+        ("unknown-client", "其他来源"),
+    ],
+)
+def test_signal_bridge_readonly_mcp_client(runtime, host, client_name, label):
+    """真实只读检索应能按客户端筛选，足迹里不写入检索内容。"""
+    from app.mcp.server import create_mcp_server
+
+    _, tools = create_mcp_server(
+        runtime, profile="core", permission_level="read", client_name=client_name
+    )
+    query = "本机测试用的检索内容"
+    tools.pmos_search(kind="project", q=query, limit=1)
+    events = ok(host, "activity", q={"client": label})["items"]
+    assert len(events) == 1
+    assert events[0]["client"] == label
+    assert events[0]["tool"] == "pmos_search"
+    assert events[0]["granted"] == events[0]["action"] == "read"
+    assert events[0]["decision"] == "allowed"
+    assert query not in str(events)
+
+
 def test_single_confirmation(runtime, host):
     mid = runtime.memories.create_memory(
         content="校对样张", category="preferences", verification_status="ai_inferred", is_ai_inferred=True

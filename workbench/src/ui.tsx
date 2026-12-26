@@ -10,15 +10,16 @@ import {
   Inbox,
   X,
 } from "lucide-react";
-import { desk, useDesk, native, jump, protect, markDraft, requestNumber, say, type Row } from "./bridge";
+import { pageOf } from "./navigation";
+import { desk, useDesk, jump, protect, markDraft, requestNumber, say, finishDraft, cancelLeave, type Row } from "./bridge";
 export const kindNames = {
   project: "项目",
   memory: "记忆",
-  asset: "标本",
+  asset: "素材",
   knowledge: "知识",
   person: "人脉",
-  source: "材料",
-  asset_group: "标本",
+  source: "笔记",
+  asset_group: "素材",
   people_group: "人脉",
 };
 export const categories = {
@@ -83,15 +84,13 @@ export const relations = {
   DERIVED_FROM: "源自",
   APPLIED_IN: "用在",
 };
-export const colors = ["#256ddf", "#de5943", "#db930a", "#28885f"];
+export const colors = ["#78BAFF", "#E8B86A", "#CDD8EC", "#6FE0D2"];
 export function Head({ title, kicker, children }: { title: string; kicker: string; children?: ReactNode }) {
+  const meta=pageOf(useDesk(s=>s.place.space));
   return (
     <div className="head">
-      <button className="key small" aria-label="返回" onClick={desk().back}>
-        <ArrowLeft size={17} />
-      </button>
       <div>
-        <small>{kicker}</small>
+        <small className="eyebrow"><span>{meta.number}</span> / {meta.key==="asset" || meta.key==="sync" ? kicker.replace(/^\d+\s*\/\s*/,"") : meta.kicker}</small>
         <h1>{title}</h1>
       </div>
       <div className="actions">{children}</div>
@@ -113,7 +112,12 @@ export function useDiameter(ref: { current: HTMLDivElement | null }) {
 }
 export function Tabs({ items, value, set }) {
   return (
-    <div className="tabs">
+    <div className="tabs" onKeyDown={e=>{
+      if(e.nativeEvent.isComposing || !["ArrowLeft","ArrowRight"].includes(e.key))return;
+      const buttons=Array.from(e.currentTarget.querySelectorAll("button:enabled")) as HTMLButtonElement[];
+      const next=(buttons.indexOf(e.target as HTMLButtonElement)+(e.key==="ArrowLeft"?-1:1)+buttons.length)%buttons.length;
+      e.preventDefault();buttons[next]?.focus(); buttons[next]?.click();
+    }}>
       {Object.entries(items).map(([k, v]) => (
         <button key={k} aria-pressed={k === value} onClick={() => k !== value && protect(() => set(k))}>
           {String(v)}
@@ -140,32 +144,33 @@ export function Filter({ value, set, placeholder = "查找" }) {
 export function Result({
   res,
   hint = "暂时没有记录",
+  allowEmpty=false,
   children,
 }: {
   res: any;
   hint?: string;
+  allowEmpty?: boolean;
   children?: ReactNode;
 }) {
-  if (res.isError)
+  if (res.isError && !res.data)
     return (
       <div className="empty">
         <AlertCircle />
-        {res.error.message}
+        <strong>无法读取{res.label || "这部分内容"}</strong>
+        <span>{res.error.message}</span>
         <button className="key" onClick={() => res.refetch()}>
           <RotateCcw size={15} />
-          再试一次
+          {res.isFetching ? "重试中…" : "重试"}
         </button>
       </div>
     );
   if (res.isPending)
     return (
       <div className="skeleton" aria-label="正在读取">
-        <i />
-        <i />
-        <i />
+        <i /><i /><i /><span>仍在加载… <button type="button" className="text" onClick={()=>desk().back()}>取消</button></span>
       </div>
     );
-  if ((res.items || res.data?.items || res.data)?.length === 0)
+  if (!allowEmpty && (res.items || res.data?.items || res.data)?.length === 0)
     return (
       <div className="empty">
         <Inbox />
@@ -194,10 +199,14 @@ export function Detail({
   children,
   close = desk().back,
   wide = false,
+  className="",
+  label="详情",
 }: {
   children: ReactNode;
   close?: () => void;
   wide?: boolean;
+  className?: string;
+  label?: string;
 }) {
   return (
     <div
@@ -206,7 +215,7 @@ export function Detail({
         if (e.target === e.currentTarget) protect(close, e.currentTarget);
       }}
     >
-      <aside role="dialog" aria-modal="true" className={"drawer " + (wide ? "wide" : "")}>
+      <aside role="dialog" aria-modal="true" aria-label={label} className={"drawer " + (wide ? "wide " : "")+className}>
         <button
           aria-label="合上"
           className="small key x"
@@ -221,7 +230,7 @@ export function Detail({
 }
 export function Add({ children, onClick }) {
   return (
-    <button className="key blue" onClick={onClick}>
+    <button data-write className="key blue" onClick={onClick}>
       <Plus size={16} />
       {children}
     </button>
@@ -311,7 +320,7 @@ export function Form({
   }
   function watch(node: HTMLFormElement) {
     const { changed } = values(node);
-    // Keep even a temporarily cleared required field protected until the editor is closed.
+    // 临时清空必填项时，仍应保护草稿。
     const modified = fields.some(([k, , t]) => {
       const el = node.elements.namedItem(k) as HTMLInputElement | null;
       return el && !masked(initial, k) && el.value !== initialText(initial, k, t);
@@ -330,14 +339,14 @@ export function Form({
       onSubmit={async (e) => {
         e.preventDefault();
         const node = e.currentTarget;
-        if (sending.current || desk().busy || completed) return;
+        if (sending.current || desk().busy || completed || desk().offline) return;
         const { all, delta, changed } = values(node);
         if (edit && !changed) return say("还没有修改内容");
         sending.current = true;
         setSaving(true);
         try {
           const body = edit && !fullPayload ? delta : all;
-          // A lost reply must not turn a retry of an unchanged draft into a second note.
+          // 回执丢失后，原样重试复用同一个请求号。
           const signature = JSON.stringify(body);
           if (receipt.current?.fields !== signature)
             receipt.current = { fields: signature, id: requestNumber() };
@@ -345,10 +354,11 @@ export function Form({
           if (!result || desk().locked) return;
           reset(node);
           done(true);
-          afterSave?.(result);
+          if (!finishDraft(node)) afterSave?.(result);
         } catch (err) {
           say((err as Error).message || "保存未完成，草稿已保留");
         } finally {
+          cancelLeave();
           sending.current = false;
           setSaving(false);
         }
@@ -361,6 +371,7 @@ export function Form({
           autoFocus: !i,
           defaultValue: initialText(initial, k, t),
           autoComplete: "off",
+          maxLength: k==="name" && fields.some(f=>f[0]==="project_type") ? 40 : k==="progress_summary" ? 2000 : k==="plan_summary" ? 500 : undefined,
           disabled: !!masked(initial, k) || saving,
         };
         return (
@@ -376,7 +387,7 @@ export function Form({
                 ))}
               </select>
             ) : t === "area" ? (
-              <textarea rows={4} {...props} />
+              <textarea rows={k==="progress_summary"||k==="plan_summary"?3:4} {...props} />
             ) : (
               <input
                 {...props}
@@ -446,14 +457,6 @@ export function InlineEdit({
     </button>
   );
 }
-export function Classic({ area = "settings", label = "打开经典界面" }) {
-  return (
-    <button className="key" onClick={() => native(area)}>
-      {label}
-      <ChevronRight size={15} />
-    </button>
-  );
-}
 export function Source({ value }) {
   return value ? (
     <blockquote>
@@ -470,7 +473,7 @@ export function LiveClock() {
   }, []);
   return (
     <time>
-      {value.toLocaleString("zh-CN", { month: "long", day: "numeric", weekday: "short" })}
+      <span>{value.toLocaleString("zh-CN", { month: "long", day: "numeric" })} {value.toLocaleString("zh-CN", {weekday:"short"})}</span>
       <strong>{value.toTimeString().slice(0, 5)}</strong>
     </time>
   );

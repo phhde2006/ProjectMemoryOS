@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.desktop.night_dialog import NightMessageBox as QMessageBox
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import MetricCard, configure_table, short_ts
 
@@ -34,7 +34,7 @@ class _CredentialDialog(QDialog):
     def __init__(self, provider: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"通过 Windows DPAPI 安全配置 {provider.upper()} API 凭据")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(570)
         layout = QVBoxLayout(self)
 
         tip = QLabel(
@@ -61,8 +61,9 @@ class _CredentialDialog(QDialog):
 
 
 class AIProvidersView(QWidget):
-    def __init__(self, bridge: DesktopServiceBridge) -> None:
+    def __init__(self, bridge: DesktopServiceBridge, *, embedded=False) -> None:
         super().__init__()
+        self._embedded = embedded
         self._bridge = bridge
         self._setup_ui()
 
@@ -92,9 +93,12 @@ class AIProvidersView(QWidget):
         btn_gh = QPushButton("配置 GitHub Token (DPAPI)")
         btn_gh.clicked.connect(lambda: self._config_key("github"))
         hdr.addWidget(lbl_p, 1)
-        hdr.addWidget(btn_oai)
-        hdr.addWidget(btn_gem)
-        hdr.addWidget(btn_gh)
+        if self._embedded:
+            lbl_p.setText("模型服务与用量")
+        else:
+            hdr.addWidget(btn_oai)
+            hdr.addWidget(btn_gem)
+            hdr.addWidget(btn_gh)
         root.addLayout(hdr)
 
         self.providers_table = QTableWidget()
@@ -214,10 +218,13 @@ class AIProvidersView(QWidget):
 
     def _config_key(self, provider: str) -> None:
         dlg = _CredentialDialog(provider, self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        secret = dlg.inp_secret.text().strip()
-        dlg.inp_secret.clear()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            secret = dlg.inp_secret.text().strip()
+        finally:
+            dlg.inp_secret.clear()
+            dlg.deleteLater()
         if not secret:
             QMessageBox.warning(self, "未输入密钥", "请输入有效的 API Key 或 Token。")
             return

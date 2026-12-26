@@ -4,9 +4,42 @@
 
 ---
 
-## [未发布] · 白昼瓷釉星仪工坊 & AI 友好调用层
+## [3.0.0] - 2026-12-26
 
-### 安全与架构加固（深度审查、`0ce30fe` 回归复测 & `0d1f611` 更新复审全部 7 大项组合与升级边界修复）
+### 新增
+
+- Windows 桌面改用深色「记忆工坊」。九个工作区覆盖星仪、项目、记忆、灯箱、知识、人脉、跨 AI 共享、备份和设置。将智能检索、素材管理、关系分析、协作工具、任务详情、数据源管理嵌入工作台。
+- 新增 Windows 启动器、独立桌面宿主、星空启动页和应用图标。按资料库识别已有窗口，等到首帧就绪再收起启动页。支持启动自检和跳过启动页。
+- 项目册支持团队项目、独立竞赛及按本机或客户端来源查看归档。读取已关联的 Codex、Antigravity、Claude Desktop 会话归档标记，按项目去重，不回写外部客户端，也不覆盖原项目状态。
+- 备份页默认展示 Google 云端硬盘。支持组件安装与校验、独立授权、定时和手动备份、云端回执核对，以及同一授权下的一次原归档核验与补传。
+- 在「设置 → 备份方式」中按需添加本地加密备份、Obsidian 与 Notion。每种方式独立启用和调整周期。移除时停止该项计划，保留历史与文件。
+
+### 体验与性能优化
+
+- 星仪只展示最近打开的至多四个项目，按数量分配轨道位置。拖动时节点沿轨道移动，名称完整换行，引线随位置与避让空间调整。「精简动效」关闭时，星环缓慢旋转并有明暗变化。
+- 星仪优先使用 WebGL 2，依据实际渲染环境显示设备信息。不可用时降级到低帧率 CPU 绘制或静态图，窗口转入后台时暂停自动动效。
+- 工作台适配宽屏与窗口缩放。侧栏支持拖动、记忆宽度和双击复位。统一原生确认弹窗、选择器、快捷命令和草稿保护，移除重复的锁定入口与界面切换按钮。
+- 跨 AI 共享按 ChatGPT、Antigravity 和 Claude 汇总客户端活动。检测到匹配本库的 MCP 配置时收起 API 表单，仍可随时展开。分别展示历史活动和配置状态。
+
+### 修复与数据保护
+
+- 修正无边框窗口中下拉控件无法操作、窗口缩放后大面积留白、环带整体上下摆动、名称截断等问题。
+- 修正安装版与便携版 MCP 识别，核对同一套程序及资料库。旧偏好或旧配置不再固定运行版本。桌面、CLI、API 与 Windows 文件版本统一为 3.0.0。
+- 区分本机校验与云端上传结果。上传失败时保留恢复点。在同名文件存在时只核验，内容不一致时停止。收件箱原稿默认排除，单次范围与长期计划分开确认。
+- 发布脚本限定配置模板，拒绝包含本机运行数据、凭据和未知配置的目录，逐文件检查便携包，再生成 SHA-256 清单。安装版与便携版使用独立的可写根目录。
+
+### 升级提示
+
+- 升级前先校验加密归档，单独保管恢复密钥和引用文件。由源码版切到安装版时，请特别核对原资料根目录。首次使用或更换客户端后，用只读 MCP 调用验证接入。
+- 本次发布还包含 2.1.0 之后主分支已合入的搜索分页、记忆提议去重、知识来源核验、素材分类与评分、镜像分歧处理及迁移 016、017。既有数据库按迁移记录补齐更新。
+
+[查看安装与升级说明](docs/releases/v3.0.0.md)
+
+### 2.1.0 之后的开发记录
+
+以下条目保留当时的实现与阶段性测试结果。日常入口、默认行为及发布版本以上面的 3.0.0 说明为准。
+
+#### 安全与架构加固（深度审查、`0ce30fe` 回归复测 & `0d1f611` 更新复审全部 7 大项组合与升级边界修复）
 
 - **迁移 `017` 与 P0-01 旧库空基线/过期裁决防护**：新增非破坏性迁移 `migrations/017_post_016_integrity_hardening.sql`（历史迁移 `001`–`016` 零改动），为 `notion_comparisons` 持久化远端完整可编辑投影 `remote_projection_json`、为 `asset_versions` 持久化创建者 `created_by` 并精确修正 015→016 升级后历史未升格自评的 `promotion_eligible=0`；`NotionSyncEngine._sync_single_entity` 统一保护直推/定时/中断任务恢复三条路径（旧映射缺基线时仅双方完全相等才只读建立基线，任何差异一律进 `conflict` 保留远端）；`resolve_conflict` 核对完整远端字段投影，裁决前同时间戳再改写使 `keep_local`/`accept_remote` 两种裁决均作废。
 - **P0-02 验证统一结论、独立验证者、修订与过期边界**：`ValidationManager` 与 MCP 统一以最终结论 `verified` 且独立合格才标 `version_verified=True`（同版先 `passed` 后 `failed` 三端均不再宣称 `verified`）；REST 默认/匿名占位身份禁止直接将 `agent_submission` 升格 `verified`；`find_reusable_components(verified_only=True)` 在 SQL 层排除 `curated_untested`；`MemoryManager.is_source_resolvable` 按 `pmos:` 实体与精确修订号核查（`rev/999` 不得进 B 级/底色/简报），`search_memories` 统一排除已过期记忆；知识与记忆新增 `get_revision(id, rev)` 直查突破 50 条窗口（第 51 版可精确读回 `rev/1`）。
@@ -15,7 +48,7 @@
 - **P1-05/06/07 精简引导、简报保知识、稳态分页、提交后镜像与原子删标**：`readonly`/`core` 档搜索 `hint` 与 `guide` 仅推荐当前可见工具；`pmos_brief` 在 2 KiB 字节裁剪时先缩长标题/移除多余普通资产始终保全精确命中知识；`pmos_search` 非资产三类取消 500 截断实现任意页恒定总数真分页；`pmos_propose` 改为提交后按同 ID 幂等同步 Vault 镜像（主页失败重试仅留 1 实体/1 回执/1 笔记）；`update_asset_metadata` 单一事务原子更新元数据与标签（歧义删标报错连带摘要一起回滚）并新增 `remove_tag_ids` 入参；`SearchEngine` 新增强编号硬约束与文本证据簇封顶（封存原 24 题 `top1=24/24`、改写 24 题 `top1=23/24, top3=24/24, zeros=0`、硬编号反例 `0`；全量 **151/151 pytest** 与 `workbench/smoke.py` PASS；真机 GPU、真实云端与本机外部客户端切换 `core` 仍待后续实测）。
 - **前置 `0ce30fe` / `0d1f611` 加固记录（保留）**：新增非破坏性迁移 `migrations/016_audit_hardening_persistence.sql`（`synced_projection_json`、`actor`/`promotion_eligible`、`mcp_proposal_receipts`）；Notion 超 1,900 字防截断三方合并、分页拉取与路径脱敏；Obsidian 改写高信度记录背书隔离；`scripts/run_mcp.py` 委托 `app.cli.mcp_main` 支持 `--profile readonly|core|full`；4 核心工具接入 `agent_activity` 与外部 MCP 禁改星级/评语。
 
-### 新增（先 AI，再我 · 资产分级分类与 AI 精简调用）
+#### 新增（先 AI，再我 · 资产分级分类与 AI 精简调用）
 
 - 新增统一业务分类与精简投影底座 `app/core/facets.py`：定义 3 大作用域（`curated` 核心精选 / `ppt_library` PPT 模板索引库 / `all`）与 9 大互斥中文业务分类（独立拆分 `paper_chart` 科研与论文图例，自动纠偏历史错标为 `image` 的 `.svg` 文件）。
 - 升级 `SearchEngine` 与 FastMCP `search_assets`（保持 39 工具零破坏）：新增 `scope`、`facet`、`any_tags`/`exclude_tags`、`offset`、`sort_by`、轻量分页仅水合当前页，以及 `view="counts"|"index"|"full"` 三级省 Token 投影与 `ppt_library` 智能提示；新增 4 个只读 MCP Resources（`pmos://guide`、`pmos://taxonomy`、`pmos://profile/brief`、`pmos://projects/active`）。
@@ -24,11 +57,11 @@
 - 新增 **资产 1~5 星主观权重评分与态度评语全链路**：新增无损迁移 `migrations/015_asset_user_rating.sql`（`user_rating` / `user_attitude_note` / `rated_at`）、`AssetManager.rate_asset` 与 `asset.rate` 审计；检索引擎支持 5★/4★ 显著提权、1★（避雷弃用）强降权但保留可见性并附 `attitude_warning`、态度评语纳入 FTS5/子串搜索、支持 `min_user_rating`/`only_rated`/`sort_by="rating"`；MCP（`search_assets`/`get_asset`/`get_asset_usage_guide`/`find_reusable_components`/`register_asset`/`update_asset_metadata`，保持 39 工具）、REST API（`POST /api/v1/assets/{id}/rating`）、PySide6 桌面端右侧内联打分卡与「4★+ 优选」「已评分」快捷集合、以及 Web 工作台灯箱双端同步支持；新增 `tests/test_asset_user_rating.py`（全量 132 项测试通过）。
 - 新增 **资产多维分类标签体系（手工+AI 协同）与 PMOS 服务端内置 Skill Hub**：基于既有 `asset_tags(tag, category)` 表零迁移激活 6 大标准标签维度（`项目`/`类型`/`问题/Bug`/`解决方法`/`主题/技术`/`通用`），支持中英文前缀写法（如 `项目:<项目名>`、`类型:bug`、`问题:<Bug名>`、`解法:<解决方法>`）、增量增删防覆盖与分类精准检索；新增 `app/mcp/builtin_skills.py` 将 4 套 PMOS 专属操作技能（`tagging-and-writing` / `asset-retrieval` / `inbox-curator` / `memory-steward`）原生内置于 MCP 服务端（通过 `instructions`、`pmos://skills`、`pmos://skills/{skill_name}` 与 3 个 MCP Prompts 下发，任意 Agent 接入 PMOS 即用无需逐端安装）；桌面端右侧新增彩色流式标签分类编辑卡（联想补全、逗号多贴、一键快捷贴标、点击筛选与点 × 删除），Web 工作台与 REST API（`/api/v1/assets/{id}/tags`、`/api/v1/tags/catalog`）同步补齐；新增 `tests/test_asset_tagging_and_builtin_skills.py`（全量 135 项测试通过）。
 
-### 仓库许可
+#### 仓库许可
 
 - 为原创内容增加 MITNC-1.0 许可，保留第三方条款与署名。
 
-### 使用与安全修复
+#### 使用与安全修复
 
 - 项目表单仅提交改动的字段。遮罩和隐藏字段无法清空原文，过期的界面版本不能覆盖新数据。
 - 受管的记忆与知识笔记分别记录本机修订、正文指纹和镜像文件指纹。双方都有修改时暂停覆盖，可并排核对、逐条选择，在「镜像分歧」回看当时的两份原文。已确认记忆仍需单条审批。
@@ -38,13 +71,13 @@
 - 首屏可切换最近项目、续写进展和计划。待核实记忆与修改审批分别计数。罗盘按可用空间聚合，数字可展开。优化小窗口标签和中文快速搜索回车。
 - 新增迁移 `012`–`014`。不回填无法核实的旧同步基线或历史重试费用。旧库升级前请先核验近期备份。
 
-### 新增
+#### 新增
 
 - 源码版默认启动记忆工坊，包含可拨动的星仪、项目档案、单条记忆盖印、版本灯箱、知识与 Wiki、人脉名片、工具足迹、同步和检修。保留 `--classic` 经典入口。
 - 新增 Qt 离线资源、前端源码与锁文件、进程内工作台接口、媒体预览进程、隔离交互验收脚本。详见`workbench/README.md`。
 - 增量迁移 `008`–`011` 记录界面事件、操作回执、审批基准、互动时间线、Wiki 步骤、工具活动及 Notion 对照。接入已有数据库前请确认加密备份可恢复。
 
-### 变更
+#### 变更
 
 - 独立 HTTP API 收紧主机、端口与来源检查。记忆升格须经过本人确认，外部客户端不能以请求字段代替授权。
 - 资产预览绑定归档或已登记版本。Vault 检测到手动编辑时保留差异，Notion 对有单页对照的项目与知识支持人工裁决。

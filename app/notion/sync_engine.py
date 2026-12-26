@@ -400,6 +400,7 @@ class NotionSyncEngine:
         force_local_authoritative: bool = False,
         parent_page_id: str | None = None,
         actor: str = "system",
+        create_missing: bool = True,
     ) -> NotionSyncReport:
         """同步全部 6 大本地实体表至 Notion 云端镜像。"""
         if not self._client.has_token():
@@ -408,7 +409,10 @@ class NotionSyncEngine:
             )
 
         databases = self.get_registered_databases()
-        if len(databases) < len(NotionEntityType):
+        if not all(databases.get(kind) for kind in NotionEntityType):
+            # 可选备份方式的建库有独立确认。任务排队期间配置可能变化，使用前再检查一次。
+            if not create_missing:
+                raise NotionAuthError("Notion 镜像库尚未配齐，请先在备份页确认初始化")
             databases = self.setup_databases(parent_page_id=parent_page_id, actor=actor)
 
         latest_backup_ref = self._get_latest_backup_reference()

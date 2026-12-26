@@ -157,6 +157,7 @@ def api_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="启动 Project Memory OS 本地 REST API 服务")
     parser.add_argument("--host", default=None, help="监听主机地址（默认读取 settings.yaml，仅限回环）")
     parser.add_argument("--port", type=int, default=None, help="监听端口（默认 8765）")
+    parser.add_argument("--no-worker", action="store_true", help="只提供回环 API，保留桌面端的任务调度权")
     parser.add_argument(
         "--init-token",
         action="store_true",
@@ -165,7 +166,7 @@ def api_main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = resolve_project_root()
-    runtime = MemoryOSRuntime.from_root(root, start_jobs=True)
+    runtime = MemoryOSRuntime.from_root(root, start_jobs=not args.no_worker)
     try:
         api_cfg = runtime.config.settings.api
         host = validate_bind_host(
@@ -178,9 +179,7 @@ def api_main(argv: Sequence[str] | None = None) -> int:
         auth = LocalAPIAuthManager(runtime.credentials)
         if args.init_token and not auth.get_active_token(auto_generate=False):
             auth.get_active_token(auto_generate=True)
-            print(
-                f"[安全提示] 已自动生成本地 API Token 并通过 Windows DPAPI 加密保存（预览：{auth.get_masked_preview()}）"
-            )
+            print("本机 API 鉴权已初始化，凭据由 Windows DPAPI 加密保存。")
         app = create_app(runtime, auto_generate_token=args.init_token)
         print(f"Project Memory OS Local REST API 启动于 http://{host}:{port}/api/v1/health")
         uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=False, access_log=False)
@@ -257,7 +256,7 @@ def desktop_main(argv: Sequence[str] | None = None) -> int:
 
         if sys.platform == "win32":
             try:
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ProjectMemoryOS.Desktop.2.1")
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ProjectMemoryOS.Desktop")
             except Exception:  # noqa: BLE001
                 pass
 
@@ -269,6 +268,7 @@ def desktop_main(argv: Sequence[str] | None = None) -> int:
             QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
         app = QApplication(qt_args)
         app.setApplicationName("Project Memory OS")
+        app.setApplicationVersion(__version__)
 
         icon_path = RESOURCES_DIR / "pmos.ico"
         if not icon_path.is_file():

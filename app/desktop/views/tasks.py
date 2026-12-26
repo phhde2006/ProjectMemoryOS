@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QSplitter,
     QTableWidget,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.job_manager import JobRecord, JobStatus
+from app.desktop.night_dialog import NightMessageBox as QMessageBox
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import (
     JOB_STATUS_LABELS,
@@ -33,8 +33,9 @@ from app.desktop.widgets import (
 
 
 class TaskCenterView(QWidget):
-    def __init__(self, bridge: DesktopServiceBridge) -> None:
+    def __init__(self, bridge: DesktopServiceBridge, *, embedded=False) -> None:
         super().__init__()
+        self._embedded = embedded
         self._bridge = bridge
         self._jobs: list[JobRecord] = []
         self._setup_ui()
@@ -77,7 +78,10 @@ class TaskCenterView(QWidget):
         bar.addWidget(self.cmb_status)
         bar.addStretch()
         bar.addWidget(btn_integrity)
-        bar.addWidget(btn_retry)
+        if not self._embedded:
+            bar.addWidget(btn_retry)
+        else:
+            self.c_failed.hint_label.setText("在设置页核对后重试")
         bar.addWidget(btn_cancel)
         root.addLayout(bar)
 
@@ -105,6 +109,10 @@ class TaskCenterView(QWidget):
 
     def refresh_data(self) -> None:
         all_jobs = self._bridge.list_jobs(limit=300)
+        if self._embedded:
+            all_jobs = [j for j in all_jobs if j.job_type.value not in ("vault_sync", "notion_sync")
+                        and (j.job_type.value != "backup" or j.payload.get("destination") == "google_drive"
+                             or j.payload.get("verify_only") is not None)]
         pending_cnt = sum(
             1 for j in all_jobs if j.status in (JobStatus.PENDING, JobStatus.RETRY_SCHEDULED)
         )
@@ -159,6 +167,12 @@ class TaskCenterView(QWidget):
             f"执行结果：{job.result}",
             f"错误详情：{job.error_message or '无'}",
         ]
+        if self._embedded:
+            # 本机任务的原始载荷可能含文件路径、授权标记或正文。只显示进度摘要。
+            lines = lines[:3] + [f"重试次数　{job.retry_count}/{job.max_retries}",
+                                job.progress_message or "等待任务进度更新"]
+            if job.error_message:
+                lines.append("任务遇到错误，可在设置页查看脱敏日志。")
         self.txt_log.setPlainText("\n".join(lines))
 
     def _run_integrity_check(self) -> None:

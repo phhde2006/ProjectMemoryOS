@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from xml.sax.saxutils import escape
 import PySide6
@@ -13,9 +14,9 @@ rcc = Path(PySide6.__file__).parent / ("rcc.exe" if os.name == "nt" else "Qt/lib
 files = sorted(
     p.relative_to(dist)
     for p in dist.rglob("*")
-    if p.is_file() and p.suffix in {".js", ".css", ".html", ".svg"}
+    if p.is_file() and (p.suffix in {".js", ".css", ".html", ".svg", ".webp"} or p.name == "pmos_256.png")
 )
-assert Path("index.html") in files and Path("porcelain.js") in files
+assert {Path(name) for name in ("index.html", "porcelain.js", "pmos_256.png")} <= set(files)
 qrc = dist / "porcelain.qrc"
 qrc.write_text(
     '<RCC><qresource prefix="/workbench">'
@@ -23,5 +24,11 @@ qrc.write_text(
     + "</qresource></RCC>",
     encoding="utf8",
 )
-subprocess.run([str(rcc), "--binary", "--no-compress", str(qrc), "-o", str(target)], check=True)
+# 先在同一分区独立生成资源，构建失败时保留当前版本，避免写坏运行中的工作台。
+with tempfile.TemporaryDirectory(dir=target.parent, prefix=".pmos-build-") as work:
+    candidate = Path(work) / target.name
+    subprocess.run([str(rcc), "--binary", "--no-compress", str(qrc), "-o", str(candidate)], check=True)
+    if not candidate.stat().st_size:
+        raise RuntimeError("离线资源为空，未替换当前版本")
+    os.replace(candidate, target)
 print(target.name, target.stat().st_size)

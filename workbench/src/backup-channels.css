@@ -1,0 +1,78 @@
+/* 仅在添加第二种方式后展示切换行，单一网盘保留原布局。 */
+.wb-console.ops-board > .tabs {
+  flex-wrap: wrap;
+  gap: 0 clamp(12px, 1.5vw, 26px);
+}
+.wb-console .channel-settings > p { margin: 6px 0 18px; }
+.wb-console .channel-option {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 17px 14px;
+  border-top: 1px solid var(--con-line);
+}
+.wb-console .channel-option > svg {
+  color: var(--con-link);
+  justify-self: center;
+}
+.wb-console .channel-option .drive-symbol { width: 28px; height: 26px; }
+.wb-console .channel-option small { display: block; margin-top: 4px; }
+.wb-console .channel-default {
+  border: 1px solid var(--con-edge);
+  border-radius: 8px;
+  background: linear-gradient(100deg, var(--con-tint), var(--con-well) 95%);
+}
+.wb-console .channel-fixed {
+  color: var(--con-link);
+  padding-inline: 8px;
+  font-size: 14px;
+}
+.wb-console .channel-caption, .wb-console .channel-foot, .wb-console .channel-bar,
+.wb-console .channel-bar > button {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+.wb-console .channel-caption { justify-content: space-between; margin: 24px 0 10px; }
+.wb-console .channel-option > .key { min-width: 86px; color: var(--con-body); }
+.wb-console .channel-option .channel-add { color: var(--con-link); border-color: var(--con-edge); }
+.wb-console .channel-option .channel-remove:enabled:hover { color: var(--con-alert); }
+.wb-console .channel-foot { border-top: 1px solid var(--con-line); padding: 16px 0 2px; }
+.wb-console .channel-foot svg, .wb-console .channel-icon { flex: none; color: var(--con-link); }
+.wb-console .channel-bar { gap: 6px; margin: 8px 0 16px; flex-wrap: wrap; }
+.wb-console .channel-bar > button {
+  min-height: 38px;
+  line-height: 20px;
+  padding: 7px 14px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  font-size: 14px;
+  color: var(--con-body);
+}
+.wb-console .channel-bar > button:hover:enabled { background: var(--con-hover); color: var(--con-fg); }
+.wb-console .channel-bar > button[aria-pressed=true] {
+  background: var(--con-tint);
+  border-color: var(--con-edge);
+  color: var(--con-link);
+  font-weight: 600;
+}
+.wb-console .channel-bar > button .drive-symbol { width: 18px; height: 16px; }
+.wb-console .channel-hero .drive-buttons { max-width: min(35vw, 408px); }
+.wb-console select.channel-interval { width: 156px; min-height: 40px; flex: none; }
+.wb-console .channel-minutes { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; }
+.wb-console .channel-minutes input { width: 106px; min-height: 40px; }
+.wb-console .channel-minutes input[aria-invalid=true] { border-color: var(--con-alert); }
+@media (max-width: 1080px) {
+  .wb-console .channel-bar > button { padding-inline: 10px; gap: 6px; }
+  .wb-console .channel-hero .drive-buttons { max-width: 100%; }
+  .wb-console .channel-option { padding-inline: 8px; }
+}
+@media (max-width: 900px) {
+  .wb-console .channel-bar { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .wb-console .channel-bar > button { justify-content: center; }
+  .wb-console .channel-option { grid-template-columns: 28px minmax(0, 1fr) auto; gap: 10px; }
+  .wb-console .channel-fixed { padding-inline: 4px; }
+  .wb-console .channel-settings .drive-name { gap: 6px; }
+  .wb-console .channel-option .key { min-width: 76px; }
+}

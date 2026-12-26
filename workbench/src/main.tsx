@@ -1,317 +1,146 @@
-import { useState, useEffect, Component } from "react";
+import "./ui.css";
+import { useEffect, useLayoutEffect, Component } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClientProvider, useQuery } from "@tanstack/react-query";
-import {
-  Orbit,
-  PanelsTopLeft,
-  Stamp,
-  Layers3,
-  Waypoints,
-  UsersRound,
-  Radio,
-  SlidersHorizontal,
-  Search,
-  Plus,
-  RefreshCw,
-  LockKeyhole,
-  ArrowUpRight,
-  X,
-} from "lucide-react";
-import { desk, useDesk, useDelay, db, connect, call, native, jump, open, lock, protect } from "./bridge";
-import { Home, Star } from "./home";
-import { Memories, Projects, People, Compose } from "./records";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { ArrowLeft, Plus, LockKeyhole, Search, PanelLeft, CircleCheck, OctagonAlert, X, LoaderCircle, Sparkles } from "lucide-react";
+import { desk, useDesk, db, connect, native, open, goPage, setSimple, reconnect, bindWindowDrag,
+  cancelLeave, dismissToast, pauseToast, resumeToast, useRead, rememberEntity } from "./bridge";
+import { Home } from "./home";
+import { Compose } from "./records";
+import { People } from "./people";
+import { Memories } from "./memory";
+import { Projects, ProjectDialog } from "./projects";
+import { ProgressDrawer } from "./progress";
 import { Atlas } from "./atlas";
 import { Lightbox } from "./lightbox";
 import { Signals, Operations, Sync } from "./console";
-import { Classic, LiveClock, kindNames } from "./ui";
-import brand from "../../app/desktop/resources/pmos.svg?inline";
-import "./ui.css";
-const views = {
-  home: Home,
-  project: Projects,
-  memory: Memories,
-  asset: Lightbox,
-  person: People,
-  knowledge: Atlas,
-  source: Atlas,
-  signals: Signals,
-  sync: Sync,
-  ops: Operations,
-};
-const nav: [string, string, any][] = [
-  ["home", "星仪", Orbit],
-  ["project", "项目", PanelsTopLeft],
-  ["memory", "记忆", Stamp],
-  ["asset", "灯箱", Layers3],
-  ["knowledge", "知识", Waypoints],
-  ["person", "人脉", UsersRound],
-  ["signals", "信号桥", Radio],
-  ["sync", "同步", RefreshCw],
-  ["ops", "检修", SlidersHorizontal],
-];
-function Dial({ quick }) {
-  const [s, set] = useState(""),
-    [idx, pick] = useState(0);
-  const delayed = useDelay(s);
-  const [enter, queue] = useState<string | null>(null);
-  const term = s.trim();
-  const text = enter ?? delayed;
-  const res = useQuery({
-    queryKey: ["find", text],
-    queryFn: () => call("find", { body: { text } }),
-    enabled: !!text,
-    gcTime: 0,
-  });
-  const actions = [
-    ["记一笔", "memory"],
-    ["新建项目", "project"],
-    ["添加名片", "person"],
-    ["整理手稿", "inbox"],
-  ].map(([label, k]) => ({
-    label,
-    hint: "新建",
-    do: () => (k === "inbox" ? desk().go("knowledge", undefined, "inbox") : desk().modal(k)),
-  }));
-  const picks = quick
-    ? actions
-    : [...actions, ...nav.map(([k, label]) => ({ label, hint: "打开", do: () => desk().go(k) }))];
-  const waiting = term !== text || (!!term && res.isFetching);
-  const results =
-    waiting || (term && res.isError)
-      ? []
-      : [
-          ...(res.data || []).map((h) => ({ label: h.label, hint: kindNames[h.kind], do: () => jump(h) })),
-          ...picks.filter((p) => p.label.includes(text)),
-        ];
-  useEffect(() => {
-    if (enter === null || enter !== term || waiting) return;
-    queue(null);
-    if (!res.isError) results[idx]?.do();
-  }, [enter, term, waiting, res.dataUpdatedAt, res.isError, idx]);
-  return (
-    <div
-      className="veil centered"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) desk().back();
-      }}
-    >
-      <section className="dial" role="dialog" aria-label="命令盘">
-        <div className="row">
-          <Search />
-          <input
-            autoFocus
-            placeholder={quick ? "要记点什么？" : "找项目、记忆、标本，或输入命令"}
-            value={s}
-            onChange={(e) => {
-              queue(null);
-              set(e.target.value);
-              pick(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-              if (e.key === "Enter") {
-                e.preventDefault();
-                if (e.repeat || enter !== null) return;
-                const query = e.currentTarget.value.trim();
-                if (query !== text || waiting) queue(query);
-                else results[idx]?.do();
-                return;
-              }
-              if (["ArrowDown", "ArrowUp"].includes(e.key)) {
-                e.preventDefault();
-                const next =
-                  (idx + (e.key === "ArrowDown" ? 1 : -1) + results.length) % (results.length || 1);
-                pick(next);
-                document.getElementById("cmd" + next)?.scrollIntoView({ block: "nearest" });
-              }
-            }}
-          />
-          <button aria-label="关闭" onClick={desk().back}>
-            <X size={18} />
-          </button>
+import { LiveClock } from "./ui";
+import { pages, pageOf } from "./navigation";
+import { Dial } from "./commands";
+import { RailResize } from "./rail-resize";
+import { useInteraction, useMotionPreference } from "./interaction";
+import brand from "../../app/desktop/resources/pmos_256.png?no-inline";
+
+const views = {home:Home, project:Projects, memory:Memories, asset:Lightbox, person:People, knowledge:Atlas,
+  source:Atlas, signals:Signals, sync:Sync, ops:Operations};
+
+class Guard extends Component<any,{error:boolean}> {
+  state = { error:false };
+  static getDerivedStateFromError(){return {error:true}}
+  componentDidCatch(){if(desk().place.space==="home")native("first-frame-failed")}
+  render(){return this.state.error ? <main className="empty">
+    <h2>无法显示{pageOf(desk().place.space).title}</h2>
+    <button className="key" onClick={()=>this.setState({error:false})}>重试</button>
+    <button className="key" onClick={()=>goPage("home")}>回到星仪</button><button className="key" onClick={()=>goPage("ops")}>打开设置</button>
+  </main> : this.props.children}
+}
+function Rail({mobile=false}:{mobile?:boolean}){
+  const {place, simple, version}=useDesk();
+  const current=pageOf(place.space);
+  return <aside id={mobile?undefined:"workbench-rail"} className={"rail"+(mobile?" mobile-rail":"")} role={mobile?"dialog":undefined} aria-label="工作台目录" aria-modal={mobile||undefined}>
+    <div className="brand">
+      <img width={40} height={40} alt="" src={brand}/>
+      <div><b>记忆工坊</b><span>PROJECT MEMORY OS</span></div>
+      {mobile&&<button className="icon" data-close aria-label="关闭目录" onClick={desk().back}><X size={16}/></button>}
+    </div>
+    <nav aria-label="主导航" onKeyDown={e=>{
+      if(e.nativeEvent.isComposing || !["ArrowUp","ArrowDown","Home","End"].includes(e.key))return;
+      e.preventDefault();
+      const buttons=Array.from(e.currentTarget.querySelectorAll("button"));
+      const i=buttons.indexOf(e.target as HTMLButtonElement);
+      buttons[e.key==="Home"?0:e.key==="End"?buttons.length-1:(i+buttons.length+(e.key==="ArrowUp"?-1:1))%buttons.length]?.focus();
+    }}>
+      {pages.map(({key,name,icon:Icon,number})=><button type="button" key={key} data-page={key} aria-label={name} data-tip={number+" / "+name}
+         tabIndex={current.key===key?0:-1} aria-current={current.key===key?"page":undefined}
+         onClick={()=>goPage(key)}>
+        <span className="num">{number}</span><Icon size={18} strokeWidth={1.65}/><span className="nav-title">{name}</span>
+      </button>)}
+    </nav>
+    <div className="rail-tools">
+      <button role="switch" aria-checked={simple} aria-label="精简动效" data-tip={"精简动效 · "+(simple?"开":"关")} onClick={()=>setSimple(!simple)}>
+        <Sparkles size={17}/><span>精简动效</span><i className="switch" aria-hidden/><small>{simple?"开":"关"}</small>
+      </button>
+      <span className="version num" title={"版本 "+version}>{version}</span>
+    </div>
+    {!mobile&&<RailResize/>}
+  </aside>
+}
+function Breadcrumb(){
+  const {space,id,tab}=useDesk(s=>s.place);
+  const meta=pageOf(space);
+  const op=({knowledge:"article",source:"material"} as Record<string,string>)[space]||space;
+  const canRead=!!id&&["project","asset","memory","person","knowledge","source"].includes(space)&&tab!=="approval";
+  const item=useRead(op,{[space+"_id"]:id},{},canRead);
+  const d=canRead&&item.data;
+  const label=d&&(d.display_name||d.name||d.title||d.label||d.person?.name||d.memory?.title||d.asset?.name||d.card?.name);
+  useEffect(()=>{if(label&&id)rememberEntity(space,id,label)},[space,id,label]);
+  return <div className="crumb"><span className="num">{meta.number}</span><span>/</span><b>{meta.title}</b>
+    {label&&<><span>/</span><span title={label}>{label}</span></>}
+  </div>
+}
+function Topbar(){
+  useLayoutEffect(bindWindowDrag, []);
+  const {trail,modal,back,place,nativePanel}=useDesk();
+  return <header className="topbar">
+    <button className="small-menu" aria-label="目录" onClick={()=>modal("menu")}><PanelLeft size={18}/>目录</button>
+    <button className="icon back" aria-label="返回" title="返回 · Alt + ←" disabled={!nativePanel&&!trail.length&&!place.id} onClick={back}><ArrowLeft size={18}/></button>
+    <Breadcrumb/>
+    <button className="command" aria-label="搜索，或输入命令" aria-keyshortcuts="Control+k" onClick={()=>modal("search")}>
+      <Search size={17}/><span>搜索，或输入命令</span><kbd>Ctrl K</kbd>
+    </button>
+    <button className="key quick-create" aria-label="新建" data-write onClick={()=>modal("quick")}><Plus size={17}/>新建</button>
+    <LiveClock/>
+  </header>
+}
+function Workbench(){
+  const {place, pop, search, msg,busy,locked, simple,leave,saveLeave,opening,expired,offline,lastRead,errors,undo}=useDesk();
+  useInteraction();useMotionPreference();
+  const View=views[place.space]||Home;
+  const panel=useDesk(s=>s.nativePanel);
+  return <div className={"app"+(simple?" simple":"")+(offline?" offline":"")}>
+    {locked ? <div className="locked">
+      {!opening&&<><img alt="" src={brand}/><h2>记忆工坊</h2>
+        <p>{expired?"会话已过期，请重新解锁":msg||"工作台已锁定"}</p>
+        <button className="key blue" autoFocus onClick={open}><LockKeyhole size={16}/>解锁工作台</button>
+      </>}
+    </div>:<>
+      <button className="skip" onClick={()=>document.querySelector<HTMLElement>(".continue,.viewport main button:enabled,.viewport main input:enabled")?.focus()}>跳到主要内容</button>
+      <Rail/><Topbar/>
+      <div className="content">
+        {offline&&<div className="connection" role="alert">○ 与工作台服务的连接中断，显示的是 {new Date(lastRead).toTimeString().slice(0,5)} 的内容<button className="text" onClick={reconnect}>重试</button></div>}
+        <div className="viewport" id="content" data-space={place.space} tabIndex={-1} inert={!!panel}>
+          <Guard key={[place.space,place.tab].join("/")}><View/></Guard>
         </div>
-        <div className="choices">
-          {results.map((r, i) => (
-            <button key={i} id={"cmd" + i} className="line" aria-pressed={i === idx} onClick={r.do}>
-              <small>{r.hint}</small>
-              <b>{r.label}</b>
-              <ArrowUpRight size={16} />
-            </button>
-          ))}
-          {!results.length && (
-            <p>
-              {waiting ? "正在找…" : res.isError ? "查找未完成，请重新输入。" : "没找到，试试少输几个字。"}
-            </p>
-          )}
+      </div>
+      {pop==="quick"?<Dial quick/>:pop==="menu"?<div className="veil directory" onMouseDown={e=>{if(e.target===e.currentTarget)desk().back()}}><Rail mobile/></div>:pop==="project"?<ProjectDialog/>:pop==="progress"?<ProgressDrawer/>:pop&&!["node-list","identity"].includes(pop)?<Compose kind={pop}/>:null}
+      {search&&<Dial/>}
+    </>}
+    {leave&&!locked&&<div className="veil centered leave">
+      <section className="paper confirm-leave" role="dialog" aria-modal="true" aria-labelledby="leave-title">
+        <h3 id="leave-title">有未保存的更改</h3>
+        <p>离开后，未保存的内容会丢失。</p>
+        <div className="actions">
+          <button className="key danger" onClick={leave}>放弃更改</button>
+          <button autoFocus data-initial className="key" onClick={cancelLeave}>继续编辑</button>
+          {saveLeave&&<button className="key blue" data-write onClick={saveLeave}>保存并离开</button>}
         </div>
       </section>
-    </div>
-  );
+    </div>}
+    {!locked&&(busy||msg)&&<div role="status" aria-live="polite" className={"toast"+(errors?" bad":"")} onMouseEnter={pauseToast} onMouseLeave={resumeToast}>
+      {busy?<LoaderCircle className="spinner" size={17}/>:errors?<OctagonAlert size={17}/>:<CircleCheck size={17}/>}
+      {busy?"正在核对…":msg}
+      {!busy&&undo&&<button className="text" data-write onClick={undo}>撤销</button>}
+      {!busy&&<button className="icon" aria-label="关闭回执" onClick={dismissToast}><X size={15}/></button>}
+    </div>}
+  </div>
 }
-class Guard extends Component<any, { error: boolean }> {
-  state = { error: false };
-  static getDerivedStateFromError() {
-    return { error: true };
-  }
-  render() {
-    return this.state.error ? (
-      <main>
-        <h2>这张工作面暂时没能展开</h2>
-        <button className="key" onClick={() => desk().go("home")}>
-          回到星仪
-        </button>{" "}
-        <Classic />
-      </main>
-    ) : (
-      this.props.children
-    );
-  }
+async function prepareFont(){
+  try{
+    const font=await new FontFace("PMOSRounded",'local("Noto Sans SC"), local("NotoSansSC-Thin")',{weight:"100 900"}).load();
+    document.fonts.add(font);
+    document.documentElement.dataset.rounded="true";
+  }catch{document.documentElement.dataset.rounded="false"}
 }
-function Workbench() {
-  const { place, go, modal, pop, msg, busy, locked, simple, leave } = useDesk();
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (locked || e.isComposing) return;
-      if (desk().leave && e.key !== "Tab") {
-        if (e.key === "Escape") useDesk.setState({ leave: null });
-        return;
-      }
-      if (e.ctrlKey && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        desk().modal("search");
-      }
-      if (e.key === "Escape") {
-        if (desk().pop) {
-          desk().back();
-          return;
-        }
-        const closer = document.querySelectorAll<HTMLButtonElement>(".veil .x");
-        if (closer.length) closer[closer.length - 1].click();
-        else desk().back();
-      }
-      if (e.key === "Tab") {
-        const dialogs = document.querySelectorAll("[role=dialog]");
-        const d = dialogs[dialogs.length - 1];
-        if (!d) return;
-        const elements = d.querySelectorAll<HTMLElement>("button:not(:disabled),input,textarea,select");
-        const first = elements[0],
-          last = elements[elements.length - 1];
-        if (!d.contains(document.activeElement) || (!e.shiftKey && document.activeElement === last)) {
-          e.preventDefault();
-          first?.focus();
-        } else if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last?.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [locked]);
-  const View = views[place.space] || Home;
-  return (
-    <div className={"app " + (simple ? "simple" : "")}>
-      {locked ? (
-        <div className="locked">
-          <img src={brand} />
-          <h2>记忆工坊</h2>
-          <div className="actions">
-            <button className="key blue" onClick={open}>
-              连接本机
-            </button>
-            <Classic />
-          </div>
-        </div>
-      ) : (
-        <>
-          <header>
-            <button className="brand" onClick={() => go("home")}>
-              <img alt="" src={brand} />
-              记忆工坊
-            </button>
-            <button className="command" onClick={() => modal("search")}>
-              <Search size={17} />
-              找一找，或执行命令<kbd>Ctrl K</kbd>
-            </button>
-            <div className="toolbar">
-              <LiveClock />
-              <button
-                aria-label="锁定"
-                className="text"
-                onClick={() =>
-                  protect(() => {
-                    native("lock");
-                    lock();
-                  })
-                }
-              >
-                <LockKeyhole size={16} />
-              </button>
-              <button className="key small" title="新建" aria-label="新建" onClick={() => modal("quick")}>
-                <Plus size={20} />
-              </button>
-            </div>
-          </header>
-          <Guard key={[place.space, place.tab].join("/")}>
-            <View />
-          </Guard>
-          <footer>
-            <nav>
-              {nav.map(([k, name, Icon]) => (
-                <button
-                  className={
-                    "key " +
-                    (place.space === k || (k === "knowledge" && place.space === "source") ? "blue" : "")
-                  }
-                  key={k}
-                  onClick={() => go(k)}
-                >
-                  <Icon strokeWidth={1.75} size={18} />
-                  {name}
-                </button>
-              ))}
-            </nav>
-          </footer>
-          {pop &&
-            (pop === "quick" || pop === "search" ? (
-              <Dial quick={pop === "quick"} />
-            ) : (
-              <Compose kind={pop} />
-            ))}
-        </>
-      )}
-      {leave && (
-        <div className="veil centered leave">
-          <section
-            className="paper confirm-leave"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="leave-title"
-          >
-            <h3 id="leave-title">这份草稿还没保存</h3>
-            <p>离开后，这次输入的内容就会丢失。</p>
-            <div className="actions">
-              <button className="key" onClick={leave}>
-                放弃改动
-              </button>
-              <button autoFocus className="key blue" onClick={() => useDesk.setState({ leave: null })}>
-                继续编辑
-              </button>
-            </div>
-          </section>
-        </div>
-      )}
-      {(busy || msg) && (
-        <div role="status" className="toast">
-          {busy ? "正在核对…" : msg}
-        </div>
-      )}
-    </div>
-  );
-}
-createRoot(document.getElementById("root")!).render(
-  <QueryClientProvider client={db}>
-    <Workbench />
-  </QueryClientProvider>,
-);
+void prepareFont();
+createRoot(document.getElementById("root")!).render(<QueryClientProvider client={db}><Workbench/></QueryClientProvider>);
 connect();

@@ -1100,10 +1100,12 @@ class DesktopServiceBridge:
 
     def generate_local_api_token(self) -> dict[str, Any]:
         """在 Windows DPAPI 中安全生成/轮换本地 API Token，仅返回脱敏状态。"""
-        auth = LocalAPIAuthManager(self._runtime.credentials)
-        # 先删除旧 token 再生成新 token
-        self._runtime.credentials.delete_credential("local_api")
-        auth.get_active_token(auto_generate=True)
+        import secrets
+
+        # 与本机 API 的首次生成规则一致。加密成功后由凭据库替换文件，失败时不预先删除旧值。
+        self._runtime.credentials.set_credential(
+            LocalAPIAuthManager.PROVIDER_KEY, f"pmos_{secrets.token_urlsafe(32)}"
+        )
         self._runtime.audit.record(
             actor=self.ACTOR,
             action="local_api_token.rotated",
@@ -1333,7 +1335,14 @@ class DesktopServiceBridge:
 
     def get_auto_sync_suite(self) -> dict[str, Any]:
         """获取 Obsidian + Notion + D 盘加密备份三端自动同步与灾备状态。"""
-        return self._runtime.automation.get_sync_backup_suite()
+        suite = self._runtime.automation.get_sync_backup_suite()
+        # 经典版仅回显原有勾选值，不据此添加渠道、恢复授权或启动任务。
+        raw = {r.rule_id: r.enabled for r in self._runtime.automation.list_rules()}
+        for item in suite["items"]:
+            if not item["added"]:
+                item["enabled"] = raw.get(item["rule_id"], False)
+        suite["any_enabled"] = any(item["enabled"] for item in suite["items"])
+        return suite
 
     def update_auto_sync_rule(
         self,

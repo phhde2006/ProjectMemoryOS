@@ -1,6 +1,8 @@
 # Project Memory OS 项目汇报文档（PROJECT_REPORT.md）
 
-> 当前版本：**v2.1.0 + Unreleased 主分支安全与架构加固（Project Memory OS 2.1 —— Personal Memory & Cognitive OS，含白昼瓷釉星仪工坊、经典 B1 暖灰纸感工作站、资产 9 分类/评分/多维标签、统一出站与防自证护栏、MCP 极简三档位与 Windows 独立安装包分发体系）**  
+> **旧版阶段报告**　本文记录 2.1.0 之后的开发与验收情况。3.0.0 的使用方法和当前发布范围见[首页](README.md)与[更新说明](docs/releases/v3.0.0.md)。
+
+> 当时版本　**v2.1.0 + Unreleased 主分支安全与架构加固（Project Memory OS 2.1 —— Personal Memory & Cognitive OS，含白昼瓷釉星仪工坊、经典 B1 暖灰纸感工作站、资产 9 分类/评分/多维标签、统一出站与防自证护栏、MCP 极简三档位与 Windows 独立安装包分发体系）**
 > 交付状态划分：**本地六层核心底座、无损迁移 `001`–`017`、多源摄取、Obsidian 9 目录 Vault 双向同步与分歧裁决（含 Galaxy View 3D 星团与 `04-People/` 单向导出）、9 步 LLM Wiki 引擎、Personal Knowledge Model（5 子模块 + A/B/C/D 精确来源与修订可解析校验 + 全入口过期过滤 + 高敏审批）、人际关系表（Personal CRM + 互动时间线）、知识图谱与冲突检测、三端低风险自动守护、FastMCP 2.0（`readonly`/`core`/`full` 三档 + 权限交集过滤 + 提交后镜像跨进程幂等提议 + 服务端 Skill Hub + 全字段递归出站终检与路径脱敏 + 原子元数据和删标事务）、FastAPI `/api/v1` 回环接口（与 MCP 统一验证与独立验证者校验）、Notion 受控云端镜像（旧库空基线只读比对防护、三方字段投影基线、同戳过期裁决作废、超长正文防截断合并、分页拉取与全字段路径脱敏）、白昼星仪工坊与 PySide6 经典 15 视图（双端同源 9 分类与按 ID 精确删标）、以及 AES-256-GCM 加密备份与脱盘恢复覆盖审计（CAS 逐字节哈希校验、损坏高星入待办、副本逐份哈希与大小强核验）均通过隔离自动化验证（151/151 pytest + `workbench/smoke.py` PASS + 独立复验包 36/36 原验收与 28/28 已运行新边界/对照全过）；OpenAI/Gemini 线上实连、真实云端 Notion 同步、真机 GPU 帧率、本机 `.venv` 分词器实装与本机客户端切换 `core` 实测仍为 `Not yet verified`（预算字节上界与 Mock/隔离测试均已通过）。**  
 > 生产库零丢失实测状态：正式库已无损应用迁移 `001`–`016`（迁移 `017` 已在隔离正式库只读副本上无损验证，尚未写入生产库）、`PRAGMA integrity_check = ok`、精选库 4★+ 高星纯引用已全部安全托管进 CAS（`high_rated_unprotected_ids = []`）、最新 D 盘加密归档已通过独立空目录逐字节恢复演练、全量 151 项隔离测试与星仪离屏冒烟测试 100% 通过。  
 > 最后更新：2026-12-25

@@ -87,8 +87,9 @@ def decode(raw, kind, size, view):
                     or ("url" in v.lower() and re.search(r"url\s*\(\s*(?!#)", v, re.I))
                 ):
                     raise ValueError()
-        raw = svg_to_bytes(svg_string=text, skip_system_fonts=True, width=size, height=size)
-    if kind == "model":
+        # 宽高是等比缩放的边界。明确 CSS 标准分辨率，兼容用厘米、毫米指定尺寸的 SVG。
+        raw = svg_to_bytes(svg_string=text, skip_system_fonts=True, width=size, height=size, dpi=96.0)
+    if kind in ("model", "model_3d"):
         img = model(raw, size, view)
     else:
         img = Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP", "GIF", "BMP"])

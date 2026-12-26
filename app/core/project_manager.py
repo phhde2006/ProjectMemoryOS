@@ -249,7 +249,16 @@ class ProjectManager:
                 action="project.update",
                 target_type="project",
                 target_id=project_id,
-                details={"name": new_name, "status": new_status},
+                details={
+                    "name": new_name, "status": new_status,
+                    # 记录实际变更的字段名，审计日志不收录私人正文。
+                    "changed_fields": [
+                        field for field, value in (
+                            ("progress_summary", progress_summary), ("plan_summary", plan_summary)
+                        )
+                        if field in keys and value is not None and value.strip() != existing[field]
+                    ],
+                },
             )
             updated = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
             assert updated is not None

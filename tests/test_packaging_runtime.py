@@ -73,6 +73,18 @@ def test_frozen_installed_mode_uses_localappdata_when_no_portable_marker(tmp_pat
     assert cfg.migrations_dir == (bundle_dir / "migrations").resolve()
 
 
+def test_existing_user_settings_do_not_pin_runtime_version(tmp_path):
+    """升级保留已有配置，同时桌面、诊断与 API 读到当前程序版本。"""
+    settings = tmp_path / "config/settings.yaml"
+    settings.parent.mkdir()
+    old = 'version: "2.1.0"\napi:\n  port: 18765\n'
+    settings.write_text(old, encoding="utf8")
+    cfg = ConfigManager.load(project_root=tmp_path, env={})
+    assert cfg.settings.version == __version__ == "3.0.0"
+    assert cfg.settings.api.port == 18765
+    assert settings.read_text("utf8") == old
+
+
 def test_unified_cli_version_and_help(capsys) -> None:
     """`pmos --version` 与 `--help` 正常返回当前版本号与帮助文本。"""
     assert unified_main(["--version"]) == 0

@@ -19,14 +19,17 @@ a = QApplication([])
 d = Path(tempfile.mkdtemp(prefix="synthetic-"))
 out = d
 cfg = ConfigManager.load(
-    project_root=root,
-    env={"PMOS_" + k.upper() + "_DIR": str(d / k) for k in ["data", "backups", "logs", "vault"]},
+    project_root=d,
+    env={
+        **{"PMOS_" + k.upper() + "_DIR": str(d / k) for k in ["data", "backups", "logs", "vault", "config"]},
+        "PMOS_MIGRATIONS_DIR": str(root / "migrations"),
+    },
 )
 assert all(
     x.resolve().is_relative_to(d)
-    for x in (cfg.db_path, cfg.vault_dir, cfg.cas_dir, cfg.logs_dir, cfg.backups_dir)
+    for x in (cfg.db_path, cfg.vault_dir, cfg.cas_dir, cfg.logs_dir, cfg.backups_dir, cfg.config_dir)
 )
-rt = MemoryOSRuntime(cfg)
+rt = MemoryOSRuntime(cfg, start_jobs=False)
 
 
 def seed():
@@ -103,6 +106,10 @@ def click(selector):
     QTest.qWait(370)
 
 
+def go(name):
+    click("nav button[aria-label='" + name + "']")
+
+
 def btn(text):
     s = (
         "Array.from(document.querySelectorAll('button')).find(b=>b.innerText.trim() === "
@@ -155,15 +162,15 @@ def eventually(condition, timeout=60):
 def compact(width, height):
     w.resize(width, height)
     QTest.qWait(360)
-    # Count actual ink collisions with other labels or beads, irrespective of stacking order.
+    # 检查实际文字与星点的相交面积，不能靠叠放顺序掩盖遮挡。
     eventually("""(() => {
       const rects = q => Array.from(document.querySelectorAll(q), n => n.getBoundingClientRect());
-      const tags = rects('.tag'), dots = rects('.bead');
+      const tags = rects('.node-label'), dots = rects('.star-node .node-ring');
       const overlaps = (a,b) => a.left<b.right && a.right>b.left && a.top<b.bottom && a.bottom>b.top;
       return tags.length && tags.every((t,i) => !tags.slice(i+1).some(o=>overlaps(t,o))
         && !dots.some(o=>overlaps(t,o))) &&
-        rects('.rail .key, .pending button').every(r=>r.top>=0 && r.bottom < document.querySelector('footer').getBoundingClientRect().top+2)
-        && document.querySelector('.slip-body').scrollHeight <= document.querySelector('.slip-body').clientHeight+2;
+        rects('.pending button, .continue, .all-projects').every(r=>r.top>=0 && r.bottom<=innerHeight+1)
+        && document.querySelector('.viewport').scrollWidth<=document.querySelector('.viewport').clientWidth+1;
     })()""")
 
 
@@ -175,24 +182,29 @@ def test_writing():
     eventually("!!document.querySelector('.ink-draft')")
     assert w.pipe.has_draft
     click(".drawer .x")
-    find("这份草稿还没保存")
+    find("有未保存的更改")
     grab("protect")
     btn("继续编辑")
     assert js('document.querySelector("[name=plan_summary]").value') == "先核对打样，再约时间。"
     click(".drawer .form button.blue")
     find("先核对打样")
     assert not w.pipe.has_draft
-    btn("打开项目")
-    find("编辑")
-    btn("编辑")
+    btn("继续项目")
+    find("编辑信息")
+    btn("编辑信息")
     assert js("document.querySelector('[name=technical_notes]').disabled")
-    field("description", "一份新简介")
-    click(".drawer .form button.blue")
+    fill(".project-dialog [name=description]", "一份新简介")
+    click(".project-dialog .form button.blue")
+    eventually("!document.querySelector('.project-dialog')")
     row = rt.db.query_one("SELECT * FROM projects WHERE name='春季印刷实验'")
     assert row["description"] == "一份新简介" and row["retrospective"] == "保留初版"
     assert row["technical_notes"] == r"D:\Printed\sample.svg" and row["plan_summary"].startswith("先核对")
-    click(".drawer .x")
-    btn("知识")
+    go("星仪")
+    eventually("document.querySelector('.recent-heading h3')?.innerText==='最近打开'")
+    assert js("document.querySelectorAll('.star-node').length===1")
+    assert js("document.querySelector('.node-label').textContent==='春季印刷实验'")
+    assert js("document.querySelector('.all-projects .num').innerText==='6'")
+    go("知识")
     btn("写笔记")
     for key, value in [
         ("title", "试印记录"),
@@ -201,20 +213,20 @@ def test_writing():
     ]:
         field(key, value)
     js("(()=>{const f=document.querySelector('.drawer form');f.requestSubmit();f.requestSubmit()})()")
-    eventually(
-        "document.querySelectorAll('.drawer').length === 1 && !!document.querySelector('.ruler button')"
-    )
-    assert not js("!!document.querySelector('.drawer form')")
+    eventually("!!document.querySelector('.note-reader .history') && !document.querySelector('.drawer')")
     assert rt.db.query_one("SELECT COUNT(*) FROM knowledge WHERE title='试印记录'")[0] == 1
-    click(".ruler button")
-    find("初始创建")
-    btn("编辑")
-    field("content", "试印修订")
-    field("reason", "校正纸张")
-    click(".drawer .form button.blue")
-    find("V2")
-    btn("V1")
+    click(".note-reader .history")
+    click(".history-row button")
     find("一份新的原稿")
+    click(".drawer .x")
+    btn("编辑")
+    fill(".note-editor [name=content]", "试印修订")
+    fill(".note-editor [name=reason]", "校正纸张")
+    click(".note-editor button[type=submit]")
+    find("第 2 版")
+    click(".note-reader .history")
+    eventually("document.querySelector('.note-diff .removed')?.textContent.includes('一份新的原稿')")
+    assert js("document.querySelector('.note-diff .inserted')?.textContent.includes('试印修订')")
     grab("revision")
     click(".drawer .x")
     click(".command")
@@ -224,22 +236,23 @@ def test_writing():
     assert js("!!document.querySelector('.dial')")
     js("""document.querySelector('.dial input').dispatchEvent(
        new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))""")
-    eventually("document.querySelector('.drawer h2')?.innerText === '春季印刷实验'")
-    click(".drawer .x")
+    eventually("document.querySelector('.project-top h1')?.innerText === '春季印刷实验'")
 
 
 def test_compass():
     for i in range(48):
         rt.people.create_person(name=f"样本{i:02d}", relationship_type="friend", closeness=5)
-    btn("人脉")
+    go("人脉")
     eventually("!!document.querySelector('.filter input')")
     fill(".filter input", "样本")
     find("共 48 人")
     grouped = """Array.from(document.querySelectorAll('.compass button'), e=>Number(e.dataset.members))
         .reduce((n,k)=>n+k,0) === 48"""
     eventually(grouped)
-    # Enumerate all visible rosters, not just the sum of badge numbers.
-    seen = set()
+    # 同时核验单人节点和组合节点的名单，不能只统计徽标数字。
+    seen = set(filter(None, js(
+        "Array.from(document.querySelectorAll('.compass button:not(.stack)'),b=>b.title).join('|')"
+    ).split("|")))
     total = int(js("document.querySelectorAll('.compass .stack').length"))
     assert 0 < total < 48
     for n in range(total):
@@ -258,8 +271,8 @@ def test_compass():
     btn("编辑名片")
     fill(".side [name=notes]", "草稿")
     click(".compass button")
-    find("这份草稿还没保存")
-    btn("放弃改动")
+    find("有未保存的更改")
+    btn("放弃更改")
     btn("按圈子")
     eventually(grouped)
     assert js("document.querySelectorAll('.compass button').length") == 1
@@ -272,51 +285,112 @@ def test_compass():
     w.resize(1440, 900)
 
 
-def test_scope_and_versions():
-    obj = rt.knowledge.create_knowledge(
-        title="纸样灯下比色", content="初次比色", source_citations=["打样记录"]
-    )
-    file = d / "vault" / rt.vault.write_knowledge_note(obj)
-    page = file.read_text(encoding="utf8")
-    rt.knowledge.update_knowledge(obj.id, content="本机稿，蓝色油墨需要浅一档。")
-    file.write_text(page.replace("初次比色", "手稿，保留第一轮的颜色，换成棉纸。"), encoding="utf8")
-    assert rt.vault.sync_from_vault().conflicts_detected >= 1
-    btn("同步")
-    btn("恢复点")
-    find("备份收件箱原稿")
-    QTimer.singleShot(120, lambda: answer("备份范围"))
+def test_picker():
+    # 原生点击能揭示弹出层被遮住的问题。直接给 select 指定 value 会绕过故障。
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest as Input
+
+    go("灯箱")
+    select = "document.querySelector('select[aria-label=素材范围]')"
+    eventually("!!" + select)
+    target = w.view.focusProxy() or w.view
+
+    def hit(expr):
+        p = json.loads(js(
+            "JSON.stringify((()=>{const r=" + expr +
+            ".getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})())"
+        ))
+        Input.mouseClick(target, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(round(p[0]), round(p[1])))
+        QTest.qWait(160)
+
+    hit(select)
+    eventually(select + ".matches(':open')")
+    assert not app.activePopupWidget()
+    assert js("[..." + select + ".options].every(o=>o.getBoundingClientRect().width>0)")
+    hit(select + ".options[1]")
+    eventually(select + ".value==='all'")
+    hit(select)
+    Input.keyClick(target, Qt.Key.Key_Escape)
+    eventually("!" + select + ".matches(':open')")
+    assert js(select + ".value==='all'")
+
+
+def test_gpu_setting():
+    # 离屏测试特意关闭硬件加速，验证真实的失效回退、用户选择和静态模式。
+    go("星仪")
+    eventually("document.querySelector('.orrery')?.dataset.renderer==='cpu'")
+    eventually("document.querySelector('.orrery')?.classList.contains('with-grains')")
+    go("设置")
+    find("自动切换为 CPU")
+    switch = "[data-effect-setting] button[aria-label='GPU 加速']"
+    click(switch)
+    find("仅 CPU")
+    target = cfg.data_dir / "desktop_preferences.json"
+    assert json.loads(target.read_bytes())["gpu_acceleration"] is False
+    go("星仪")
+    eventually("document.querySelector('.orrery')?.dataset.renderer==='cpu'")
+    click(".rail-tools button[aria-label='精简动效']")
+    eventually("document.querySelector('.orrery')?.dataset.renderer==='paused'")
+    assert js("document.querySelector('.orrery').dataset.running==='false'")
+    assert not js("document.querySelector('.orrery').classList.contains('with-grains')")
+    click(".rail-tools button[aria-label='精简动效']")
+    go("设置")
+    click(switch)
+    assert "gpu_acceleration" not in json.loads(target.read_bytes())
+    go("跨 AI 共享")
+    eventually("document.querySelector('main h1')?.textContent==='跨 AI 共享'")
+    eventually("""[...document.querySelectorAll('.signal-name strong')].map(e=>e.textContent).join('|')
+                  ==='Antigravity|ChatGPT|Claude'""")
+    assert js("""[...document.querySelectorAll('select[aria-label="筛选来源"] option')].map(o=>o.value).join('|')
+                 ==='|Antigravity|ChatGPT|Claude'""")
+
+
+def test_access_section():
+    from unittest.mock import patch
+
+    # 用合成配置验证同一会话的变化，不触碰真实客户端。
+    state = dict(Codex=False, Claude=None, Antigravity=False)
+    with patch("app.workbench.mcp_status.read_configured", side_effect=lambda cfg: dict(state)):
+        go("设置")
+        find("API 配置")
+        assert js("document.querySelectorAll('.ops-credential').length===4")
+        assert not js("!!document.querySelector('.api-toggle')")
+        state["Codex"] = True
+        btn("重新检测")
+        eventually("document.querySelectorAll('.api-toggle[aria-expanded=false]').length===1")
+        assert js("document.querySelector('.api-toggle').innerText.includes('ChatGPT')")
+        assert js("document.querySelectorAll('.ops-credential').length===0")
+        click(".api-toggle")
+        assert js("document.querySelectorAll('.ops-credential [data-provider]').length===4")
+        click(".api-toggle")
+        state["Codex"] = False
+        btn("重新检测")
+        eventually("document.querySelectorAll('.ops-credential').length===4")
+        assert not js("!!document.querySelector('.api-toggle')")
+
+
+def test_drive():
+    go("备份")
+    find("Google 云端硬盘")
+    eventually("!!document.querySelector('.drive-hero')")
+    assert not js("/Notion|Obsidian|镜像分歧|全部启用项运行/.test(document.querySelector('.viewport').innerText)")
+    assert js("document.querySelector('.drive-backup').disabled")
+    assert js("document.querySelector('.drive-auto [role=switch]').disabled")
+    assert not js("document.querySelector('.rail-tools').innerText.includes('锁定')")
+    assert not js("document.querySelector('.rail-tools').innerText.includes('经典版')")
+    grab("drive")
+    click(".sync-board > .tabs button:nth-child(2)")
+    find("收件箱原稿")
+    QTimer.singleShot(120, lambda: answer("收件箱原稿"))
     click(".backup-scope [role=switch]")
-    eventually(
-        "document.querySelector('.backup-scope [role=switch]')?.getAttribute('aria-checked') === 'true'"
-    )
+    eventually("document.querySelector('.backup-scope [role=switch]')?.getAttribute('aria-checked') === 'true'")
     assert rt.backups.include_inbox is True
-    btn("镜像分歧")
-    eventually("!!document.querySelector('.vault-conflict summary')")
-    click(".vault-conflict summary")
-    find("本机稿")
-    find("手稿，保留")
-    QTest.qWait(2600)
-    eventually(
-        "document.querySelector('.compare').getBoundingClientRect().bottom <= document.querySelector('footer').getBoundingClientRect().top"
-    )
-    grab("versions")
-    QTimer.singleShot(120, lambda: answer("单条裁决"))
-    btn("采用 Obsidian 正文")
-    for _ in range(50):
-        queued = rt.db.query_one(
-            "SELECT id FROM jobs WHERE job_type='vault_sync' AND status='pending' ORDER BY created_at DESC"
-        )
-        if queued:
-            break
-        QTest.qWait(80)
-    assert queued
-    assert rt.jobs.run_job_now(queued[0]).status.value == "completed"
-    assert rt.knowledge.get_knowledge(obj.id).content.startswith("手稿，保留")
-    click(".vault-history summary")
-    eventually("!!document.querySelector('.vault-history .line')")
-    click(".vault-history .line")
-    eventually("document.querySelector('.vault-history .compare')?.innerText.includes('本机稿')")
-    assert js("document.querySelector('.vault-history .compare')?.innerText.includes('手稿，保留')")
+    click(".sync-board > .tabs button:nth-child(3)")
+    find("备份回执")
+    click(".sync-board > .tabs button:nth-child(4)")
+    find("恢复点")
+    grab("restore")
 
 
 try:
@@ -328,26 +402,30 @@ try:
     grab("compact")
     compact(940, 650)
     grab("minimum")
-    click(".nudge button")
+    click(".recent-row:nth-child(2) .recent-pick")
+    eventually("""document.querySelector('.home h1')?.textContent===
+        document.querySelector('.recent-row:nth-child(2) .project-label')?.textContent""")
     w.resize(1440, 900)
     click(".command")
+    find("页面")
+    click(".dial [data-close]")
+    click(".quick-create")
     find("新建项目")
-    click(".dial button")
-    btn("记忆")
+    click(".dial [data-close]")
+    go("记忆")
     find("偏爱蓝色")
-    click(".folio")
-    find("我确认这句话")
+    click(".memory-row")
+    find("在原生窗口确认")
     grab("before-stamp")
     QTimer.singleShot(120, answer)
-    click(".drawer .key.blue")
-    find("我确认过")
+    btn("在原生窗口确认")
+    find("已在原生窗口确认")
     grab("after-stamp")
     assert (
         rt.db.query_one("SELECT count(*) FROM personal_memories WHERE verification_status='user_stated'")[0]
         == 1
     )
-    click(".drawer .x")
-    btn("灯箱")
+    go("灯箱")
     find("纸样")
     for _ in range(100):
         if js("document.querySelectorAll('.plate img').length") == 6:
@@ -355,40 +433,52 @@ try:
         QTest.qWait(100)
     assert js("document.querySelectorAll('.plate img').length") == 6
     click(".tile")
-    find("复制当前版引用")
+    find("复制引用")
     grab("read-asset")
-    click(".drawer .x")
-    btn("人脉")
-    find("翻到背面")
-    btn("翻到背面")
-    find("互动手账")
-    grab("flip")
-    btn("知识")
+    click(".topbar .back")
+    go("人脉")
+    eventually("!!document.querySelector('.compass button')")
+    click(".compass button")
+    find("互动时间线")
+    grab("person")
+    go("知识")
     btn("手稿桌")
-    find("在本机整理")
+    find("新手稿")
+    click(".more-trigger")
+    btn("本机整理")
+    find("开始整理")
     grab("wiki")
-    btn("星仪")
+    go("星仪")
     test_writing()
-    btn("星仪")
+    go("星仪")
     click(".pending button")
-    find("待核实 · 7")
-    assert js("document.querySelectorAll('.folio').length") == 7
-    btn("修改审批 · 0")
-    find("暂时没有待审批")
+    eventually("document.querySelector('.queue-card.verify b')?.innerText==='7'")
+    assert js("document.querySelectorAll('.memory-row').length") == 7
+    click(".queue-card.review")
+    find("没有待处理的修改申请")
     test_compass()
-    test_scope_and_versions()
-    click("button[aria-label=锁定]")
-    find("连接本机")
+    test_picker()
+    test_access_section()
+    test_gpu_setting()
+    test_drive()
+    assert not js("document.querySelector('.topbar').innerText.includes('锁定')")
+    click(".command")
+    fill(".dial input", "锁定")
+    eventually("[...document.querySelectorAll('.dial [role=option]')].some(e=>e.innerText.trim()==='锁定')")
+    btn("锁定")
+    find("工作台已锁定")
     assert js("document.querySelectorAll('nav').length") == 0
     assert not w.pipe.host.state.valid
     print("Screenshots and isolated test data:", d)
     print(
         "PASS: 940/1024/1440, rapid search, draft, delta, receipts, knowledge history, "
-        "48/48 people, separate queues, single approval, mirror resolution, backup scope, 6/6 thumbnails, lock",
+        "48/48 people, separate queues, single approval, embedded picker, MCP/API visibility, "
+        "recent projects, GPU preference, CPU fallback, motion pause, Google Drive only, "
+        "backup scope, 6/6 thumbnails, command lock",
         flush=True,
     )
 finally:
-    w.pipe.has_draft = False  # No modal on a failed synthetic test.
+    w.pipe.has_draft = False  # 合成测试失败时也要能退出。
     w.close()
     QTest.qWait(100)
     rt.close()

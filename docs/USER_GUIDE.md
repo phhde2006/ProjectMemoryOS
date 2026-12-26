@@ -1,5 +1,7 @@
 # Project Memory OS 2.0 用户使用指南（USER_GUIDE.md）
 
+> **3.0 使用提示**　以下保留旧版资料。当前安装、工作台、MCP 与备份入口见[首页使用指南](../README.md)和[3.0.0 更新说明](releases/v3.0.0.md)。
+
 欢迎使用 **Project Memory OS 2.0（Personal Memory & Cognitive OS）**。本系统在完整保留 v1.0 跨项目资产与视觉库管理能力的基础上，全面升级为可长期陪伴学习、科研、开发与复盘的个人认知操作系统。
 
 ---

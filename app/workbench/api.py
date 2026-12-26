@@ -26,6 +26,7 @@ READ_POST = {"open_session", "close_session", "find", "contact"}
 CONFIRM = {
     "confirm_memory",
     "retire_memory",
+    "delete_project",
     "rollback_memory",
     "merge",
     "decide",
@@ -33,6 +34,10 @@ CONFIRM = {
     "archive_interaction",
     "contact",
     "schedule",
+    "drive_schedule",
+    "drive_backup",
+    "set_channel",
+    "run_channel",
     "run_suite",
     "pull",
     "toggle",
@@ -41,12 +46,14 @@ CONFIRM = {
     "export",
     "resolve",
     "rollback_article",
+    "check_candidate",
     "retry",
     "scan",
     "resolve_mirror",
     "resolve_vault",
     "set_backup_scope",
     "validate_asset",
+    "repin_asset",
 }
 
 
@@ -154,7 +161,7 @@ def fail(exc, request_id):
     elif isinstance(exc, (ValueError, errors.ValidationError, RequestValidationError)):
         f = Fault()
     else:
-        f = Fault(500, "internal", "这次没有完成，请在检修抽屉中查看")
+        f = Fault(500, "internal", "这次没有完成，请在「设置」的脱敏日志中查看")
     return JSONResponse(
         {**f.detail, "request_id": request_id}, status_code=f.status, headers={"Cache-Control": "no-store"}
     )

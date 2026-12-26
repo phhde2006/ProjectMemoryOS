@@ -1,0 +1,9 @@
+.native-tools{margin-top:22px}
+.wb-console .console-panel .native-tools h3{margin-bottom:12px}
+.native-tools>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.native-tools .tool-link{display:flex;gap:14px;padding:17px 18px;border:1px solid var(--line);border-radius:8px;text-align:left;justify-content:flex-start;color:var(--accent);background:var(--bg-surface)}
+.native-tools .tool-link:hover{background:var(--bg-hover);border-color:var(--line-strong)}
+.native-tools .tool-link strong,.native-tools .tool-link small{display:block}
+.native-tools .tool-link strong{color:var(--text);font-weight:550;margin-bottom:2px}
+.native-tools .tool-link svg:last-child{margin-left:auto;color:var(--text-3)}
+@media(max-width:1099px){.native-tools>div{grid-template-columns:repeat(2,minmax(0,1fr))}}

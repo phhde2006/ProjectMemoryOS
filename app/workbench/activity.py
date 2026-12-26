@@ -38,7 +38,7 @@ def observe(tools, runtime):
                 )
                 alias = tools.client_name.lower()
                 client = next(
-                    (c for c in ("Codex", "Antigravity", "Gemini", "ChatGPT") if c.lower() in alias),
+                    (c for c in ("Codex", "Antigravity", "Gemini", "ChatGPT", "Claude") if c.lower() in alias),
                     "其他来源",
                 )
                 record = (

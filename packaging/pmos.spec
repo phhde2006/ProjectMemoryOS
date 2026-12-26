@@ -2,30 +2,46 @@
 """PyInstaller 多入口单目录打包配置（共享 _internal/ 依赖）。
 
 产出：
-- dist/ProjectMemoryOS/ProjectMemoryOS.exe  无黑框 PySide6 原生中文桌面端
+- dist/ProjectMemoryOS/ProjectMemoryOS.Desktop.exe  由独立启动器拉起的 PySide6 桌面宿主
 - dist/ProjectMemoryOS/pmos.exe             统一 CLI（init/doctor/api/mcp/desktop/search/backup）
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+import tomllib
+
+from PyInstaller.utils.win32 import versioninfo as vi
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
 ICON_PATH = ROOT / "app" / "desktop" / "resources" / "pmos.ico"
+VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text("utf8"))["project"]["version"]
+NUMBERS = (*map(int, VERSION.split(".")), 0)
+
+
+def version_info(name, description):
+    fields = {
+        "FileDescription": description, "FileVersion": VERSION,
+        "InternalName": name, "OriginalFilename": name + ".exe",
+        "ProductName": "Project Memory OS", "ProductVersion": VERSION,
+    }
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=NUMBERS, prodvers=NUMBERS, fileType=1),
+        kids=[
+            vi.StringFileInfo([vi.StringTable("080404B0", [vi.StringStruct(k, v) for k, v in fields.items()])]),
+            vi.VarFileInfo([vi.VarStruct("Translation", [0x0804, 1200])]),
+        ],
+    )
 
 # 仅打包纯净静态资源与默认脱敏配置/迁移模板；严禁包含 data/、logs/、backups/、任何数据库或凭据
 common_datas: list[tuple[str, str]] = []
 
-for yaml_file in sorted((ROOT / "config").glob("*.yaml")):
-    common_datas.append((str(yaml_file), "config"))
-
-mcp_examples_dir = ROOT / "config" / "mcp_examples"
-if mcp_examples_dir.is_dir():
-    for example_file in sorted(mcp_examples_dir.iterdir()):
-        if example_file.is_file():
-            common_datas.append((str(example_file), "config/mcp_examples"))
+for name in ("settings.yaml", "ai_routing.yaml", "exclusions.yaml", "policies.yaml", "sources.yaml"):
+    common_datas.append((str(ROOT / "config" / name), "config"))
+for name in ("antigravity_mcp.json", "codex_mcp.toml", "gemini_mcp.json", "opencode_mcp.json"):
+    common_datas.append((str(ROOT / "config" / "mcp_examples" / name), "config/mcp_examples"))
 
 for sql_file in sorted((ROOT / "migrations").glob("*.sql")):
     common_datas.append((str(sql_file), "migrations"))
@@ -123,7 +139,8 @@ exe_desktop = EXE(
     a_desktop.scripts,
     [],
     exclude_binaries=True,
-    name="ProjectMemoryOS",
+    name="ProjectMemoryOS.Desktop",
+    version=version_info("ProjectMemoryOS.Desktop", "记忆工坊 · Project Memory OS"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -157,6 +174,7 @@ exe_cli = EXE(
     [],
     exclude_binaries=True,
     name="pmos",
+    version=version_info("pmos", "Project Memory OS CLI"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

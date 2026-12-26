@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QSplitter,
     QTableWidget,
@@ -33,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.desktop.night_dialog import NightMessageBox as QMessageBox
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import MetricCard, configure_table
 from app.graph.knowledge_graph import GraphSnapshot
@@ -58,8 +58,9 @@ EDGE_COLORS: dict[str, str] = {
 class KnowledgeGraphView(QWidget):
     """原生交互式知识关系图谱与冲突拓扑浏览器。"""
 
-    def __init__(self, bridge: DesktopServiceBridge) -> None:
+    def __init__(self, bridge: DesktopServiceBridge, *, embedded=False) -> None:
         super().__init__()
+        self._embedded = embedded
         self._bridge = bridge
         self._snapshot: GraphSnapshot | None = None
         self._setup_ui()
@@ -112,7 +113,8 @@ class KnowledgeGraphView(QWidget):
         bar.addWidget(self.chk_sources)
         bar.addWidget(self.cmb_rel)
         bar.addStretch()
-        bar.addWidget(btn_sync)
+        if not self._embedded:
+            bar.addWidget(btn_sync)
         root.addLayout(bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -232,10 +234,10 @@ class KnowledgeGraphView(QWidget):
             )
             self.scene.addItem(circle)
 
-            short_lbl = node.label[:14] + ("…" if len(node.label) > 14 else "")
+            short_lbl = node.label if self._embedded else node.label[:14] + ("…" if len(node.label) > 14 else "")
             txt = QGraphicsSimpleTextItem(short_lbl)
             txt.setFont(node_font)
-            txt.setBrush(QBrush(QColor("#0F172A")))
+            txt.setBrush(QBrush(QColor("#E7EFFF" if self._embedded else "#0F172A")))
             txt.setPos(pt.x() - radius - 14, pt.y() + radius + 3)
             self.scene.addItem(txt)
 

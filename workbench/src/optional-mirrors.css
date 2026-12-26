@@ -1,0 +1,79 @@
+/* 镜像校对只占用当前备份渠道的详情区域。按面板宽度叠放两份正文。 */
+.optional-mirrors {
+  min-width: 0;
+  color: var(--text-2);
+  container: mirror / inline-size;
+}
+.optional-mirrors:not(:first-child) { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.optional-mirrors > .console-between { margin-bottom: 8px; }
+.optional-mirrors > small { display: block; margin-bottom: 12px; }
+.optional-mirrors h3 span, .optional-mirrors time { color: var(--text-3); }
+.optional-mirrors .empty { min-height: 92px; padding: 16px 8px; }
+.optional-mirrors :is(.mirror-heading, .mirror-record) {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+  padding: 12px 8px;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  color: var(--text-2);
+  font: 450 14px/22px var(--body);
+  overflow-wrap: anywhere;
+  list-style: none;
+}
+.optional-mirrors .mirror-heading::-webkit-details-marker { display: none; }
+.optional-mirrors details[open] > .mirror-heading { margin-bottom: 0; }
+.optional-mirrors :is(.mirror-heading, .mirror-record) strong { flex: 1; }
+.optional-mirrors :is(.mirror-heading, .mirror-record):hover { background: var(--bg-hover); }
+.optional-mirrors :is(.mirror-heading, .mirror-record)[aria-expanded=true] { background: var(--accent-dim); }
+.optional-mirrors [aria-expanded=true] > svg:last-child { transform: rotate(180deg); }
+.optional-mirrors .mirror-review, .optional-mirrors .mirror-archive {
+  padding: 14px 16px;
+  background: var(--bg-inset);
+  border-left: 2px solid var(--accent);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 24px;
+}
+.optional-mirrors .mirror-archive > .console-between { margin-bottom: 8px; }
+.optional-mirrors :is(.mirror-field, .mirror-receipt, .mirror-actions) { margin-top: 12px; }
+.optional-mirrors .mirror-receipt { color: var(--warn); }
+.optional-mirrors .mirror-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 8px 0 12px;
+}
+.optional-mirrors .mirror-pair > div {
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+  border-radius: 6px;
+}
+.optional-mirrors .mirror-pair h4 {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font: 550 13px/20px var(--body);
+}
+.optional-mirrors .mirror-body {
+  max-height: 36vh;
+  overflow: auto;
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.optional-mirrors .mirror-actions .key { max-width: 100%; white-space: normal; }
+.optional-mirrors .vault-history { margin-top: 12px; }
+@container mirror (max-width: 640px) {
+  .optional-mirrors .mirror-pair { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .optional-mirrors :is(.mirror-review, .mirror-archive) { padding: 10px; }
+  .optional-mirrors .mirror-record {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 4px 8px;
+  }
+  .optional-mirrors .mirror-record strong { grid-column: 1 / 3; }
+  .optional-mirrors .mirror-record svg { grid-column: 3; grid-row: 1 / 3; }
+}

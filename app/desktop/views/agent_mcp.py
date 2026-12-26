@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.automation.scheduler import AutomationRuleRecord
+from app.desktop.night_dialog import NightMessageBox as QMessageBox, night_confirm
 from app.desktop.service_bridge import DesktopServiceBridge
 from app.desktop.widgets import MetricCard, configure_table, open_in_explorer, short_ts
 from app.memory.models import ReviewReportRecord
@@ -27,8 +27,9 @@ from app.memory.models import ReviewReportRecord
 class AgentMCPCenterView(QWidget):
     """集中管理跨 AI MCP 服务状态、Obsidian Vault / Inbox、每日每周复盘与自动化策略。"""
 
-    def __init__(self, bridge: DesktopServiceBridge) -> None:
+    def __init__(self, bridge: DesktopServiceBridge, *, embedded=False) -> None:
         super().__init__()
+        self._embedded = embedded
         self._bridge = bridge
         self._vault_dir: str = ""
         self._reviews: list[ReviewReportRecord] = []
@@ -47,6 +48,9 @@ class AgentMCPCenterView(QWidget):
         self.c_inbox = MetricCard("待整理 Inbox", "0", "00-Inbox 自动入库队列", "#D97706")
         for c in (self.c_mcp_tools, self.c_sessions, self.c_vault_notes, self.c_inbox):
             kpi.addWidget(c)
+        if self._embedded:
+            self.c_vault_notes.hide()
+            self.c_sessions.hint_label.setText("Codex / Claude / Antigravity")
         root.addLayout(kpi)
 
         tabs = QTabWidget()
@@ -73,6 +77,12 @@ class AgentMCPCenterView(QWidget):
         btn_file.clicked.connect(self._ingest_file)
         for b in (btn_open_v, btn_sync_v, btn_inbox, btn_file):
             v_btns.addWidget(b)
+        if self._embedded:
+            btn_sync_v.hide()
+            btn_open_v.setText("打开本机材料目录")
+            btn_file.setText("导入文档")
+            btn_inbox.setText("批量整理收件箱")
+            self.lbl_vault_info.hide()
         v_btns.addStretch()
         vl.addLayout(v_btns)
 
@@ -93,7 +103,7 @@ class AgentMCPCenterView(QWidget):
         ql.addWidget(self.inp_wiki_text)
         ql.addWidget(btn_ingest_txt)
         vl.addWidget(quick_card, 1)
-        tabs.addTab(vault_tab, "Obsidian Vault 与 LLM Wiki")
+        tabs.addTab(vault_tab, "材料整理" if self._embedded else "Obsidian Vault 与 LLM Wiki")
 
         # Tab 2: MCP 工具与 Agent 会话
         mcp_tab = QWidget()
@@ -140,6 +150,11 @@ class AgentMCPCenterView(QWidget):
         rl.addWidget(self.txt_review_md, 1)
         tabs.addTab(rev_tab, "每日总结与每周复盘")
 
+        if self._embedded:
+            # 自动化计划统一在工作台的备份、设置页管理。
+            root.addWidget(tabs, 1)
+            return
+
         # Tab 4: 自动化策略管理
         auto_tab = QWidget()
         al = QVBoxLayout(auto_tab)
@@ -173,7 +188,7 @@ class AgentMCPCenterView(QWidget):
         v_status = self._bridge.get_vault_status()
         self._vault_dir = v_status.vault_dir
         self._reviews = self._bridge.list_reviews(limit=30)
-        self._rules = self._bridge.list_automation_rules()
+        self._rules = [] if self._embedded else self._bridge.list_automation_rules()
 
         self.c_mcp_tools.set_metric(str(len(tools)))
         self.c_sessions.set_metric(str(len(sessions)))
@@ -209,6 +224,8 @@ class AgentMCPCenterView(QWidget):
         if self._reviews:
             self.reviews_table.selectRow(0)
 
+        if self._embedded:
+            return
         self.rules_table.setRowCount(len(self._rules))
         for r, rule in enumerate(self._rules):
             self.rules_table.setItem(r, 0, QTableWidgetItem(rule.name))
@@ -237,7 +254,16 @@ class AgentMCPCenterView(QWidget):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "同步失败", str(exc))
 
+    def _allow_ai(self, subject: str) -> bool:
+        return not self._embedded or night_confirm(
+            self, "使用 AI 整理材料？",
+            f"将把{subject}发送给已配置的 AI 服务，可能产生费用。请先核对是否包含敏感信息。",
+            accept="继续整理",
+        )
+
     def _process_inbox(self) -> None:
+        if not self._allow_ai("收件箱中的待整理材料"):
+            return
         try:
             res = self._bridge.process_vault_inbox(use_ai=True)
             QMessageBox.information(
@@ -255,6 +281,8 @@ class AgentMCPCenterView(QWidget):
         if not text:
             QMessageBox.warning(self, "提示", "请输入待整理的文本材料")
             return
+        if not self._allow_ai("本次填写的标题和正文"):
+            return
         try:
             res = self._bridge.ingest_wiki_text(title=title or "快速整理笔记", text=text, use_ai=True)
             self.inp_wiki_title.clear()
@@ -264,7 +292,7 @@ class AgentMCPCenterView(QWidget):
                 "LLM Wiki 整理完成",
                 f"知识标题：{res.knowledge.title}\n提取模式：{res.extraction_mode}\n"
                 f"新建关系：{len(res.relations_created)} | 发现冲突：{len(res.conflicts_detected)}\n"
-                f"Obsidian 路径：{res.vault_note_path}",
+                f"本机笔记路径：{res.vault_note_path}",
             )
             self.refresh_data()
         except Exception as exc:  # noqa: BLE001
@@ -277,7 +305,7 @@ class AgentMCPCenterView(QWidget):
             "",
             "支持文档 (*.md *.txt *.pdf *.docx *.pptx *.xlsx *.html *.json);;所有文件 (*.*)",
         )
-        if not fpath:
+        if not fpath or not self._allow_ai("所选文档的内容"):
             return
         try:
             res = self._bridge.ingest_wiki_file(fpath, use_ai=True)
@@ -293,7 +321,7 @@ class AgentMCPCenterView(QWidget):
     def _gen_daily(self) -> None:
         try:
             rep = self._bridge.generate_daily_summary()
-            QMessageBox.information(self, "每日总结已生成", f"已同步至 Obsidian：{rep.vault_note_path}")
+            QMessageBox.information(self, "每日总结已生成", f"已保存到本机笔记：{rep.vault_note_path}")
             self.refresh_data()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "生成失败", str(exc))
@@ -301,7 +329,7 @@ class AgentMCPCenterView(QWidget):
     def _gen_weekly(self) -> None:
         try:
             rep = self._bridge.generate_weekly_review(days=7)
-            QMessageBox.information(self, "每周复盘已生成", f"已同步至 Obsidian：{rep.vault_note_path}")
+            QMessageBox.information(self, "每周复盘已生成", f"已保存到本机笔记：{rep.vault_note_path}")
             self.refresh_data()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "生成失败", str(exc))

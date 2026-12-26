@@ -1,488 +1,223 @@
-import { useState } from "react";
-import { ArrowRight, NotebookPen, BookOpenCheck, ChevronRight } from "lucide-react";
-import { useRead, useDesk, usePages, desk, jump, change, protect, useDelay, time } from "./bridge";
-import {
-  Result,
-  Head,
-  Form,
-  InlineEdit,
-  Filter,
-  More,
-  Detail,
-  Tabs,
-  Add,
-  Source,
-  Hits,
-  colors,
-  relations,
-  type Field,
-} from "./ui";
-import { History } from "./records";
-const stages = [
-  "读入原稿",
-  "检查敏感内容",
-  "登记出处",
-  "提取要点",
-  "写入笔记",
-  "关联知识",
-  "核对分歧",
-  "候选记忆",
-  "写入笔记库",
+import { useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, FilePenLine, Link2, NotebookPen, X } from "lucide-react";
+import { change, desk, jump, protect, remember, time, useDelay, useDesk, usePages, useRead, type Row } from "./bridge";
+import { Add, Detail, Filter, Form, Head, More, Result, Tabs, kindNames, relations, type Field } from "./ui";
+import { History } from "./history";
+import { Network } from "./knowledge-network";
+import { Clashes, KnowledgeTools } from "./knowledge-tools";
+import "./atlas.css";
+
+const writing:Field[]=[
+  ["title","标题","text",true],["content","正文","area",true],
+  ["source_citations","引用来源，用逗号分开","tags",true],
 ];
-const labels = {
-  waiting: "等待",
-  running: "进行中",
-  done: "完成",
-  skipped: "跳过",
-  blocked: "已拦截",
-  failed: "中断",
-  warning: "本机提取",
-};
-const writing: Field[] = [
-  ["title", "标题", "text", true],
-  ["content", "正文", "area", true],
-  ["source_citations", "出处，用逗号分开", "tags", true],
-];
-function Wiki() {
-  const inbox = usePages("inbox"),
-    archive = usePages("materials");
-  const jobs = usePages("jobs", { job_type: "wiki_ingest", limit: 8 });
-  const [job, set] = useState(""),
-    [ai, online] = useState(false);
-  const id = job || jobs.items[0]?.id;
-  const run = useRead("wiki_run", { job_id: id }, {}, !!id);
-  async function start(b) {
-    const r = await change(
-      "run_wiki",
-      { ...b, use_ai: ai, extract_memories: ai },
-      {},
-      undefined,
-      "手稿已入槽",
-    );
-    if (r) set(r.job_id);
-    return r;
+const noteType={concept:"概念",draft:"手稿",method:"方法",fact:"事实",case:"案例",project:"项目",principle:"原理",tool:"工具",note:"笔记",summary:"摘要"};
+function Material({id}){
+  const read=useRead("material",{source_id:id});
+  const data=read.data;
+  return <main className="material-page">
+    <Head title="原始材料" kicker="05 / 知识与手稿"/>
+    <Result res={read}>{data&&<section className="paper">
+      <small>{data.locator||"来源摘录"}</small><h2>{data.label}</h2>
+      <p>{data.state==="redacted"?"材料含受保护的内容，已隐藏。":data.quote||"暂时没有可展示的引文。"}</p>
+      <button className="text" onClick={()=>desk().back()}>返回原位置</button>
+    </section>}</Result>
+  </main>
+}
+
+function References({note}){
+  const linked=new Set(note.references.map(h=>"pmos:"+h.kind+"/"+h.id+(h.version_id?"/version/"+h.version_id:"")));
+  const plain=note.source_citations.filter(c=>!linked.has(c));
+  return <section className="note-sources">
+    <h4>引用来源</h4>
+    {note.references.map(h=><button key={h.kind+h.id+(h.version_id||"")} className="line note-reference"
+      data-focus-key={"ref-"+h.kind+"-"+h.id+(h.version_id||"")} onClick={e=>{
+        e.currentTarget.focus({preventScroll:true});
+        if(h.kind==="asset"&&h.version_id)desk().go("asset",h.id,undefined,[h.version_id]);
+        else jump(h);
+      }}>
+      <small>{kindNames[h.kind]}</small><b>{h.label}</b>{h.version_id&&<code>{h.hint}</code>}<ChevronRight size={16}/></button>)}
+    {note.sources.map((s,i)=>s.source_id?<button key={s.source_id} data-focus-key={"material-"+s.source_id} className="line" onClick={e=>{
+      e.currentTarget.focus({preventScroll:true});desk().go("source",s.source_id);
+    }}><small>材料</small><b>{s.label}</b><ChevronRight size={16}/></button>:<p key={i}>{s.label}</p>)}
+    {plain.map((c,i)=><p key={i}>{c.startsWith("pmos:")?"该引用目前不可用":c}</p>)}
+    {!plain.length&&!note.sources.length&&!note.references.length&&<p>这份笔记还没有引用来源。</p>}
+  </section>;
+}
+
+function LinkForm({note,close}){
+  const [q,set]=useState("");
+  const list=usePages("articles",{query:useDelay(q)||undefined});
+  const others=list.items.filter(m=>m.id!==note.id);
+  return <Detail close={close} label="关联笔记" className="link-note">
+    <h2>关联笔记</h2><p>{note.title}</p>
+    <Filter value={q} set={set} placeholder="筛选目标笔记"/>
+    <Result res={list} hint="没有符合条件的笔记">
+      {others.length>0?<Form fields={[
+        ["target_knowledge_id","目标笔记",Object.fromEntries(others.map(m=>[m.id,m.label])),true],
+        ["relation_type","关系",relations,true],["evidence","具体依据，至少四个字","area",true]]}
+        onSave={(b,key)=>change("link",{...b,source_knowledge_id:note.id},{},undefined,"已关联两篇笔记",key)}
+        afterSave={close} cancel={close} submit="建立关联"/>:<p>请先写好另一篇笔记。</p>}
+      <More res={list}/>
+    </Result>
+  </Detail>
+}
+
+function Note({id,editOnEntry}){
+  const path={knowledge_id:id};
+  const read=useRead("article",path);
+  const note=read.data;
+  const [link,setLink]=useState(false);
+  // 编辑时冻结原始版本号，后来的刷新不能偷偷替换草稿的保存条件。
+  const [editing,edit]=useState<Row|null>(null);
+  const entered=useRef(false);
+  useEffect(()=>{
+    if(note&&editOnEntry&&!entered.current){entered.current=true;edit(note)}
+  },[note,editOnEntry]);
+  return <article className="paper note-reader" data-scroll aria-label="阅读笔记">
+    <Result res={read}>{note&&<>
+      <header className="row">
+        <small>{noteType[note.knowledge_type]||note.knowledge_type}　·　第 {note.rev} 版</small>
+        <div className="actions">
+          {!editing&&<History item={note} kind="article"/>}
+          <button className="icon" title="合上笔记" aria-label="合上笔记" onClick={()=>desk().back()}><X size={17}/></button>
+        </div>
+      </header>
+      {editing?<div className="note-editor">
+        <h2>编辑笔记</h2>
+        {editing.rev!==note.rev&&<p className="warn">原笔记已经更新，当前草稿仍保留。请核对新版后再编辑。</p>}
+        <Form fields={[...writing,["reason","修改说明","text",true]]} edit initial={editing}
+          onSave={(body,key)=>change("edit_article",body,path,editing.rev,"已保存笔记 · "+new Date().toTimeString().slice(0,5),key)}
+          afterSave={()=>edit(null)} cancel={()=>edit(null)}/>
+      </div>:<>
+        <h2>{note.title}</h2>
+        <div className="actions note-actions">
+          <button className="key" data-write onClick={()=>edit(note)}><FilePenLine size={15}/>编辑</button>
+          <button className="text" data-write onClick={()=>setLink(true)}><Link2 size={15}/>关联笔记</button>
+          {note.knowledge_type==="draft"&&<button className="text" data-write onClick={()=>
+            change("edit_article",{knowledge_type:"concept",reason:"手稿定稿"},path,note.rev,"已移入笔记目录")}>完成手稿</button>}
+          {note.conflict_ids.length>0&&<button className="text warn" data-focus-key="note-clash" onClick={()=>
+            desk().go("knowledge",undefined,"clash",[note.conflict_ids[0]])}>有 {note.conflict_ids.length} 处分歧</button>}
+        </div>
+        <div className="note-text">{note.content}</div>
+        {note.facts.length>0&&<><h4>原始事实</h4><p>{note.facts.join("\n")}</p></>}
+        {note.inferred_notes.length>0&&<><h4>AI 推断 · 待核对</h4><p>{note.inferred_notes.join("\n")}</p></>}
+        <References note={note}/>
+        {note.relations.length>0&&<h4>关联依据</h4>}
+        {note.relations.map(r=><blockquote key={r.id}><small>{relations[r.relation_type]}</small><p>{r.evidence}</p></blockquote>)}
+        {link&&<LinkForm note={note} close={()=>setLink(false)}/>}
+      </>}
+    </>}</Result>
+  </article>
+}
+
+function Catalog({id}){
+  const place=useDesk(s=>s.place);
+  const query=place.state?.query||"";
+  const res=usePages("articles",{query:useDelay(query)||undefined});
+  function choose(next){
+    protect(()=>{
+      const old=document.querySelector<HTMLElement>(".note-catalog")?.scrollTop||0;
+      desk().go("knowledge",next,"list");
+      remember({state:{query},scrolls:[old,0]});
+    });
   }
-  return (
-    <div className="split">
-      <section className="paper">
-        <div className="row">
-          <h3>收件箱 · {inbox.total ?? "—"}</h3>
-          <label>
-            <input type="checkbox" checked={ai} onChange={(e) => online(e.target.checked)} /> 使用外部 AI
-            整理并提议记忆
-          </label>
-        </div>
-        <Result res={inbox} hint="收件箱里暂时没有新材料。可将剪藏放入 00-Inbox。">
-          {inbox.items.map((m) => (
-            <button className="line" key={m.id} onClick={() => start({ inbox_id: m.id })}>
-              <b>{m.title}</b>
-              <small>放入显影槽</small>
-              <ArrowRight size={16} />
-            </button>
-          ))}
-        </Result>
-        <More res={inbox} />
-        <Form
-          fields={[
-            ["title", "手稿标题", "text", true],
-            ["text", "也可以贴一段原文", "area", true],
-          ]}
-          submit={ai ? "核对并交给 AI" : "在本机整理"}
-          onSave={start}
-        />
-        <h4>已经整理的材料</h4>
-        {archive.items.map((m) => (
-          <button key={m.id} className="line" onClick={() => desk().go("source", m.id)}>
-            <b>{m.title}</b>
-            <small>{time(m.updated_at)}</small>
-          </button>
-        ))}
-        <More res={archive} />
-      </section>
-      <section className="paper side">
-        <small>LLM WIKI / 09</small>
-        <h2>显影槽</h2>
-        {id && (
-          <select onChange={(e) => set(e.target.value)} value={id}>
-            {jobs.items.map((j) => (
-              <option key={j.id} value={j.id}>
-                {time(j.updated_at)} · {j.message}
-              </option>
-            ))}
-          </select>
-        )}
-        <div className="steps">
-          {stages.map((s, i) => {
-            const step = run.data?.stages[i];
-            return (
-              <div key={s} className={step?.state || ""}>
-                <span>0{i + 1}</span>
-                <b>{s}</b>
-                <small>{step ? labels[step.state] : "—"}</small>
-              </div>
-            );
-          })}
-        </div>
-        {run.data?.knowledge_id && (
-          <button className="key full blue" onClick={() => desk().go("knowledge", run.data.knowledge_id)}>
-            读整理好的笔记
-          </button>
-        )}
-        {run.data?.candidate_memory_ids.map((k) => (
-          <button className="line" key={k} onClick={() => desk().go("memory", k)}>
-            核对候选记忆
-          </button>
-        ))}
-        {run.data?.status === "failed" && (
-          <button className="text" onClick={() => desk().go("ops", undefined, "jobs")}>
-            查看任务记录
-          </button>
-        )}
-      </section>
-    </div>
-  );
-}
-function Network() {
-  const [center, focus] = useState<any>(),
-    [type, pick] = useState(""),
-    [edge, inspect] = useState<any>();
-  const graph = useRead(
-    "graph",
-    {},
-    {
-      max_nodes: 64,
-      center_id: center?.entity_id,
-      center_kind: center?.kind,
-      relation_types: type ? [type] : undefined,
-      include_sources: true,
-    },
-  );
-  const d = graph.data,
-    nodes = d?.nodes || [],
-    edges = d?.edges || [];
-  const coords = new Map<string, number[]>();
-  nodes.forEach((n, i) => {
-    const a = i * 2.39996,
-      r = i === 0 ? 0 : 36 + Math.sqrt(i / Math.max(nodes.length - 1, 1)) * 180;
-    coords.set(n.id, [390 + 1.35 * r * Math.cos(a), 260 + r * Math.sin(a)]);
-  });
-  const first = nodes[0];
-  return (
-    <div className="split network">
-      <section className="graph">
-        <div className="row">
-          <select
-            aria-label="关系类型"
-            value={type}
-            onChange={(e) => {
-              pick(e.target.value);
-              inspect(null);
-            }}
-          >
-            <option value="">全部有据关系</option>
-            {Object.entries(relations).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </select>
-          <button
-            className="text"
-            onClick={() => {
-              focus(undefined);
-              inspect(null);
-            }}
-          >
-            回到全景
-          </button>
-        </div>
-        <Result res={graph} hint="先整理一份材料。">
-          {!nodes.length ? (
-            <p>还没有星轨，先在手稿桌整理一份材料。</p>
-          ) : (
-            <svg viewBox="0 0 780 520" aria-label="知识星轨">
-              {[70, 131, 185, 228].map((r) => (
-                <ellipse key={r} cx="390" cy="260" rx={r * 1.35} ry={r} stroke="#d3dbe4" fill="none" />
-              ))}
-              {edges.map((e) => {
-                const [a, b] = coords.get(e.source_id)!,
-                  [x, y] = coords.get(e.target_id)!;
-                const path =
-                  "M" +
-                  a +
-                  " " +
-                  b +
-                  " Q" +
-                  ((a + x) / 2 + (y - b) * 0.12) +
-                  " " +
-                  ((b + y) / 2 + (a - x) * 0.12) +
-                  " " +
-                  x +
-                  " " +
-                  y;
-                return (
-                  <g key={e.id} onClick={() => inspect(e)}>
-                    <path
-                      d={path}
-                      fill="none"
-                      stroke={
-                        e.relation_type === "CONTRADICTS"
-                          ? colors[1]
-                          : e.id === edge?.id
-                            ? colors[0]
-                            : "#94a8c2"
-                      }
-                      strokeDasharray={e.origin === "projection" ? "4 4" : ""}
-                      strokeWidth={e.id === edge?.id ? 3 : 1.4}
-                    />
-                    <path d={path} stroke="transparent" fill="none" strokeWidth="10" />
-                  </g>
-                );
-              })}
-              {nodes.map((n, i) => {
-                const [x, y] = coords.get(n.id)!;
-                return (
-                  <g
-                    key={n.id}
-                    transform={"translate(" + x + " " + y + ")"}
-                    onClick={() => {
-                      focus(n);
-                      inspect(null);
-                    }}
-                  >
-                    <title>{n.label}</title>
-                    <circle
-                      r={i === 0 ? 24 : Math.min(17, 8 + n.degree)}
-                      fill={
-                        colors[
-                          n.conflict_ids.length
-                            ? 1
-                            : n.kind === "knowledge"
-                              ? 0
-                              : n.kind === "source"
-                                ? 2
-                                : 3
-                        ]
-                      }
-                      stroke="white"
-                      strokeWidth="4"
-                    />
-                    {(i < 15 || n.conflict_ids.length > 0) && (
-                      <text textAnchor="middle" y={i === 0 ? 44 : 30}>
-                        {n.label.slice(0, 10)}
-                      </text>
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
-          )}
-        </Result>
-        <small>
-          {nodes.length} 个节点 · {edges.length} 条有据关系 · {d?.missing_evidence_count || 0} 条待补依据{" "}
-          {d?.truncated && " · 已收起远处节点"}
-        </small>
-      </section>
-      <section className="paper side">
-        {edge ? (
-          <>
-            <small>
-              {relations[edge.relation_type]} · {edge.origin === "record" ? "原始关系" : "由档案关联"}
-            </small>
-            <h3>
-              {nodes.find((n) => n.id === edge.source_id)?.label} →{" "}
-              {nodes.find((n) => n.id === edge.target_id)?.label}
-            </h3>
-            <blockquote>{edge.evidence}</blockquote>
-          </>
-        ) : (
-          <>
-            <small>当前焦点</small>
-            <h2>{first?.label || "等第一份笔记"}</h2>
-            {first && (
-              <button className="key blue" onClick={() => jump(first)}>
-                翻开档案
-              </button>
-            )}
-          </>
-        )}
-        <h4>查看依据</h4>
-        {edges.map((e) => (
-          <button className="line" key={e.id} onClick={() => inspect(e)}>
-            <small>{relations[e.relation_type]}</small>
-            <b>{e.evidence}</b>
-          </button>
-        ))}
-        <h4>星轨目录</h4>
-        {nodes.map((n) => (
-          <button className="line" key={n.id} onClick={() => jump(n)}>
-            {n.label}
-            <ChevronRight size={14} />
-          </button>
-        ))}
-      </section>
-    </div>
-  );
-}
-function Article({ id }) {
-  const path = { knowledge_id: id },
-    read = useRead("article", path),
-    p = read.data;
-  const [link, form] = useState(false);
-  const notes = usePages("articles", {}, {}, link);
-  return (
-    <Detail wide>
-      <Result res={read}>
-        {p && (
-          <>
-            <small>
-              {p.knowledge_type} · 第 {p.rev} 版
-            </small>
-            <h2>{p.title}</h2>
-            <p>{p.content}</p>
-            {p.facts.length > 0 && (
-              <>
-                <h4>原始事实</h4>
-                <p>{p.facts.join("\n")}</p>
-              </>
-            )}
-            {p.inferred_notes.length > 0 && (
-              <>
-                <h4>推断，待核对</h4>
-                <p>{p.inferred_notes.join("\n")}</p>
-              </>
-            )}
-            <h4>出处</h4>
-            {p.sources.map((s, i) => (
-              <Source key={i} value={s} />
-            ))}
-            <p>{p.source_citations.join("\n")}</p>
-            <div className="actions">
-              <InlineEdit
-                fields={[...writing, ["reason", "修改理由", "text", true]]}
-                initial={p}
-                revision={p.rev}
-                onSave={(b, r) => change("edit_article", b, path, r)}
-              />
-              <button className="key" onClick={() => (link ? protect(() => form(false)) : form(true))}>
-                连到另一份笔记
-              </button>
-            </div>
-            {link && (
-              <>
-                <Form
-                  fields={[
-                    [
-                      "target_knowledge_id",
-                      "目标",
-                      Object.fromEntries(
-                        notes.items.filter((m) => m.id !== id).map((m) => [m.id, m.label]),
-                      ),
-                      true,
-                    ],
-                    ["relation_type", "关系", relations, true],
-                    ["evidence", "具体依据，至少四个字", "area", true],
-                  ]}
-                  onSave={(b) => change("link", { ...b, source_knowledge_id: id })}
-                  afterSave={() => form(false)}
-                />
-                <More res={notes} />
-              </>
-            )}
-            {p.relations.map((r) => (
-              <blockquote key={r.id}>
-                {relations[r.relation_type]} · {r.evidence}
-              </blockquote>
-            ))}
-            <History item={p} kind="article" />
-          </>
-        )}
+  return <div className={"notes-index"+(id?" reading":"")}>
+    <section className="note-catalog" data-scroll>
+      <div className="row find-notes"><Filter value={query} set={query=>remember({state:{...place.state,query}})} placeholder="查找笔记"/>
+        <small>共 {res.total??"…"} 篇</small></div>
+      <Result res={res} hint={query?"没有符合条件的笔记":"还没有笔记。用「写笔记」记下第一条有出处的观察。"}>
+        <div className="note-columns" aria-hidden><span>序号</span><span>标题</span><span>类型</span><span>最近更新</span><span>引用</span><i/></div>
+        {res.items.map((n,i)=><button className="note-columns note-line" key={n.id} data-row aria-pressed={n.id===id}
+          title={n.label} data-focus-key={"note-"+n.id} onClick={()=>n.id!==id&&choose(n.id)}>
+          <span className="num">{String(i+1).padStart(2,"0")}</span><b>{n.label}</b><span>{noteType[n.hint]||n.hint}</span>
+          <time>{time(n.updated_at)}</time><span className="num">{n.citation_count}</span><ChevronRight size={16}/>
+        </button>)}
+        <More res={res}/>
       </Result>
-    </Detail>
-  );
-}
-function Clashes() {
-  const res = usePages("conflicts");
-  return (
-    <section className="paper">
-      <Result res={res} hint="没有待裁决的分歧。">
-        {res.items.map((c) => (
-          <details key={c.id}>
-            <summary>{c.summary}</summary>
-            <Hits items={[c.a, c.b]} />
-            <blockquote>{c.evidence}</blockquote>
-            <Form
-              fields={[
-                ["resolution_note", "你的判断", "area", true],
-                ["status", "结论", { resolved: "已解决", dismissed: "不构成分歧" }],
-              ]}
-              onSave={(b) =>
-                change("resolve", { ...b, a_rev: c.a_rev, b_rev: c.b_rev }, { conflict_id: c.id }, c.rev)
-              }
-            />
-          </details>
-        ))}
-      </Result>
-      <More res={res} />
     </section>
-  );
+    {id&&<Note key={id} id={id} editOnEntry={place.state?.edit}/>}
+  </div>
 }
-export function Atlas() {
-  const { id, space, tab } = useDesk((s) => s.place);
-  const [mode, pick] = useState(tab || "graph"),
-    [q, set] = useState(""),
-    [add, form] = useState(false);
-  const res = usePages("articles", { query: useDelay(q) || undefined }, {}, mode === "list");
-  const src = useRead("material", { source_id: id }, {}, space === "source");
-  return (
-    <main>
-      <Head title="折光星轨" kicker="05 / 知识与手稿">
-        <Add onClick={() => form(true)}>写笔记</Add>
-      </Head>
-      <Tabs
-        items={{ graph: "星轨", list: "笔记目录", inbox: "手稿桌", clash: "分歧" }}
-        value={mode}
-        set={pick}
-      />
-      {mode === "graph" ? (
-        <Network />
-      ) : mode === "clash" ? (
-        <Clashes />
-      ) : mode === "inbox" ? (
-        <Wiki />
-      ) : (
-        <section className="paper">
-          <Filter value={q} set={set} placeholder="查找笔记" />
-          <Result res={res}>
-            <Hits items={res.items} />
-          </Result>
-          <More res={res} />
-        </section>
-      )}
-      {id &&
-        (space === "source" ? (
-          <Detail>
-            <h2>原始材料</h2>
-            <Result res={src}>
-              <Source value={src.data} />
-            </Result>
-          </Detail>
-        ) : (
-          <Article key={id} id={id} />
-        ))}
-      {add && (
-        <Detail close={() => form(false)}>
-          <h2>写一份有出处的笔记</h2>
-          <Form
-            fields={writing}
-            onSave={(b, key) => change("write_article", b, {}, undefined, "已保存笔记", key)}
-            afterSave={(r) => {
-              form(false);
-              desk().go("knowledge", r.id);
-            }}
-          />
-        </Detail>
-      )}
-    </main>
-  );
+
+function Drafts({create}){
+  const drafts=usePages("articles",{knowledge_type:"draft"});
+  return <section className="paper">
+    <div className="row"><h2>手稿桌</h2><button data-write className="key" onClick={create}><NotebookPen size={16}/>新手稿</button></div>
+    <Result res={drafts} hint="还没有保存的手稿。">
+      <div className="draft-grid">{drafts.items.map(n=><article key={n.id}>
+        <small>{time(n.updated_at)}</small><h3>{n.label}</h3><p>{n.lead}</p>
+        <button className="text" data-write data-focus-key={"draft-"+n.id} onClick={()=>{
+          desk().go("knowledge",n.id,"list");remember({state:{edit:true}});
+        }}>继续写 <ChevronRight size={16}/></button>
+      </article>)}</div><More res={drafts}/>
+    </Result>
+  </section>
+}
+
+function WriteDialog({draft,close}){
+  return <Detail label={draft?"新手稿":"写笔记"} className="note-editor" close={close}>
+    <h2>{draft?"新手稿":"写笔记"}</h2>
+    <Form fields={writing} cancel={close} submit={draft?"保存手稿":"保存笔记"}
+      onSave={(b,key)=>change("write_article",draft?{...b,knowledge_type:"draft"}:b,{},undefined,draft?"已保存手稿":"已保存笔记",key)}
+      afterSave={r=>{
+        close();
+        if(!draft)desk().go("knowledge",r.id,"list");
+      }}/>
+  </Detail>
+}
+
+function AtlasPages(){
+  const {id,tab}=useDesk(s=>s.place);
+  const mode=id?"list":tab==="write"?"list":tab||"graph";
+  const [add,set]=useState(tab==="write"?"note":"");
+  const [menu,expand]=useState(false);
+  const popover=useRef<HTMLDivElement>(null);
+  const conflicts=usePages("conflicts");
+  const inbox=usePages("inbox",{}, {}, menu||mode==="inbox");
+  const candidates=usePages("articles",{validation_status:"candidate"},{},menu||mode==="candidates");
+  const ignored=useDesk(s=>s.ignoredInbox);
+  const main={graph:"星轨",list:"笔记目录",drafts:"手稿桌",clash:"分歧"+(conflicts.total?" "+conflicts.total:"")};
+  const names={inbox:"收件箱",organize:"本机整理",tasks:"任务追踪",candidates:"候选核对",ai:"外部 AI"};
+  const counts={inbox:inbox.total!=null?Math.max(0,inbox.total-inbox.items.filter(n=>ignored.includes(n.id)).length):null,candidates:candidates.total};
+  useEffect(()=>{
+    if(!menu)return;
+    const hide=e=>{if(!popover.current?.contains(e.target))expand(false)};
+    document.addEventListener("pointerdown",hide);
+    return ()=>document.removeEventListener("pointerdown",hide);
+  },[menu]);
+  function pick(tab:string){
+    protect(()=>{expand(false);remember({tab,id:undefined,filters:undefined,state:{},at:0,focus:undefined,index:undefined,scrolls:[]})});
+  }
+  function close(){
+    set("");
+    if(tab==="write")desk().back();
+  }
+  return <main className="atlas">
+    <Head title="知识" kicker="05 / 知识与手稿">
+      <Add onClick={()=>protect(()=>set("note"))}>写笔记</Add>
+    </Head>
+    <div className="atlas-nav">
+      <Tabs items={main} value={mode} set={pick}/>
+      <div ref={popover} className="atlas-more" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))expand(false)}}>
+        <button className="text more-trigger" data-collapsible aria-expanded={menu} onClick={()=>expand(!menu)}
+          onKeyDown={e=>{if(e.key==="ArrowDown"){e.preventDefault();expand(true);requestAnimationFrame(()=>popover.current?.querySelector<HTMLButtonElement>(".more-choices button")?.focus())}}}>
+          {names[mode]||"更多"}<ChevronDown size={15}/></button>
+        {menu&&<div className="paper more-choices">{Object.entries(names).map(([k,v])=>
+          <button key={k} className="line" aria-pressed={k===mode} onClick={()=>pick(k)}>
+            {v}{counts[k]!=null&&<span className="num">{counts[k]}</span>}
+          </button>)}</div>}
+      </div>
+    </div>
+    {mode==="graph"?<Network toList={()=>pick("list")}/>:mode==="list"?<Catalog id={id}/>:
+      mode==="drafts"?<Drafts create={()=>set("draft")}/>:mode==="clash"?<Clashes query={conflicts}/>:
+      <KnowledgeTools mode={mode} inbox={inbox} candidates={candidates} pick={pick}/>}
+    {add&&<WriteDialog draft={add==="draft"} close={close}/>}
+  </main>
+}
+
+export function Atlas(){
+  const {id,space}=useDesk(s=>s.place);
+  if(space==="source")return <Material id={id}/>;
+  return <AtlasPages/>;
 }

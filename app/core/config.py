@@ -16,6 +16,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError as PydanticValidationError
 
+from app import __version__
 from app.core.exceptions import ConfigurationError
 
 
@@ -150,7 +151,7 @@ class SettingsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     app_name: str = "Project Memory OS"
-    version: str = "2.1.0"
+    version: str = __version__
     environment: str = "development"
     paths: PathsConfig = Field(default_factory=PathsConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -503,7 +504,8 @@ class ConfigManager:
         policies_data = _read_yaml_file(resolved_config_dir / "policies.yaml", required=False)
 
         try:
-            settings = SettingsConfig.model_validate(settings_data)
+            # 旧版安装保留用户的 YAML。版本始终来自当前程序，不覆写用户文件。
+            settings = SettingsConfig.model_validate({**settings_data, "version": __version__})
             sources = SourcesConfig.model_validate(sources_data)
             exclusions = ExclusionsConfig.model_validate(exclusions_data)
             ai_routing = AIRoutingConfig.model_validate(ai_routing_data)
