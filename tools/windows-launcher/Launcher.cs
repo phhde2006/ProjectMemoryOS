@@ -13,9 +13,9 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("记忆工坊 · Project Memory OS")]
 [assembly: AssemblyProduct("Project Memory OS")]
 [assembly: AssemblyDescription("记忆工坊桌面启动器")]
-[assembly: AssemblyVersion("3.0.0.0")]
-[assembly: AssemblyFileVersion("3.0.0.0")]
-[assembly: AssemblyInformationalVersion("3.0.0")]
+[assembly: AssemblyVersion("3.0.1.0")]
+[assembly: AssemblyFileVersion("3.0.1.0")]
+[assembly: AssemblyInformationalVersion("3.0.1")]
 
 internal static class Launcher {
     static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;

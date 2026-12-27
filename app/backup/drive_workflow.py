@@ -9,6 +9,7 @@ import uuid
 
 from app.backup.google_drive import DriveError, failure_message
 from app.core.job_manager import JobCancelledError, JobStatus, JobType, NonRetryableJobError
+from app.security.private_identity import has_private_identity
 
 RULE = "rule-google-drive"
 TARGET = "google_drive"
@@ -47,13 +48,20 @@ def rule_of(rt):
 def scope_of(rt):
     row = rt.db.query_one("SELECT rev FROM entity_versions WHERE kind='backup_scope' AND id='inbox'")
     return dict(backup_scope_rev=row["rev"] if row else 1, include_inbox=bool(rt.backups.include_inbox),
+                include_private_identity=has_private_identity(rt.config),
                 include_cas=bool(rt.config.settings.backup.include_cas_assets), include_configs=False)
+
+
+def matches_scope(approved, scope):
+    # 历史计划未保存此字段，只能代表未授权加入个人资料。
+    previous = {"include_private_identity": False, **approved}
+    return all(type(previous.get(k)) is type(v) and previous[k] == v for k, v in scope.items())
 
 
 def matches(rule, status, scope):
     return bool(rule and rule.enabled and status["connected"] and rule.config.get("plan_id")
                 and rule.config.get("connection_id") == status["connection_id"]
-                and all(rule.config.get(k) == v for k, v in scope.items()))
+                and matches_scope(rule.config, scope))
 
 
 def next_due(rule):
@@ -94,6 +102,7 @@ def configure(rt, *, enabled, interval_minutes, backup_scope_rev):
         rt.audit.record_in_tx(conn, actor="user", action="drive.schedule", target_type="automation_rule",
                               target_id=RULE, details=dict(enabled=enabled, interval_minutes=interval_minutes,
                                                            include_inbox=scope["include_inbox"],
+                                                           include_private_identity=scope["include_private_identity"],
                                                            include_cas=scope["include_cas"]))
 
     rt.db.atomic(update)
@@ -118,6 +127,8 @@ def repair_source(rt, job_id, connection_id):
     if (not rec or not rec.encrypted or rec.status != "completed" or rec.verification_status != "verified"
             or rec.total_size_bytes != original.result.get("size_bytes")
             or rec.includes_inbox is not original.payload.get("include_inbox")
+            or rec.includes_private_identity is not original.payload.get("include_private_identity", False)
+            or rec.includes_private_identity is not original.result.get("includes_private_identity", False)
             or not rec.archive_sha256):
         raise DriveBlocked("原恢复点缺失或校验状态已变化，请检查本机备份")
     if rt.db.query_one("""SELECT 1 FROM audit_logs WHERE action='drive.uploaded'
@@ -158,6 +169,7 @@ def submit(rt, *, actor, automatic=False, include_inbox_once=None, backup_scope_
                 raise DriveBlocked("补传只能由本人确认，且不能修改原归档范围")
             original, rec = repair_source(rt, retry_of, status["connection_id"])
             scope.update(include_inbox=rec.includes_inbox, include_cas=original.payload["include_cas"],
+                         include_private_identity=rec.includes_private_identity,
                          retry_of=original.id, backup_id=rec.id, archive_sha256=rec.archive_sha256)
         payload = dict(**scope, actor=actor, destination=TARGET, rule_id=RULE, encrypt=True,
                        verify_after_create=True, automatic=automatic, connection_id=status["connection_id"],
@@ -168,6 +180,7 @@ def submit(rt, *, actor, automatic=False, include_inbox_once=None, backup_scope_
         rt.audit.record_in_tx(
             conn, actor=actor, action="drive.queued", target_type="job", target_id=job.id,
             details=dict(plan_hash=_digest(payload), automatic=automatic,
+                         include_private_identity=scope["include_private_identity"],
                          include_inbox=scope["include_inbox"], include_cas=scope["include_cas"]),
         )
         rt.automation.mark_rule_outcome(RULE, "queued")
@@ -198,6 +211,8 @@ def _approved(rt, payload, job_id):
 def _authorized(rt, payload):
     status = local_status(rt)
     if not status["connected"] or payload.get("connection_id") != status["connection_id"]:
+        return False
+    if "retry_of" not in payload and payload.get("include_private_identity", False) is not has_private_identity(rt.config):
         return False
     if not payload.get("automatic"):
         return True
@@ -236,12 +251,17 @@ def run_drive_backup(rt, payload, ctx):
             rec = rt.backups.create_backup(
                 encrypt=True, include_configs=False, include_cas=payload["include_cas"],
                 include_inbox=payload["include_inbox"], verify_after_create=True, primary_only=True,
+                expected_private_identity=payload.get("include_private_identity", False),
                 actor=payload["actor"],
             )
         if not rec.encrypted or rec.status != "completed" or rec.verification_status != "verified":
             result["stage"] = "verify_failed"
             raise DriveBlocked("本机密文未通过校验，已阻止上传")
-        result.update(stage="verified", backup_id=rec.id, size_bytes=rec.total_size_bytes, verified=True)
+        if rec.includes_private_identity is not payload.get("include_private_identity", False):
+            result["stage"] = "verify_failed"
+            raise DriveBlocked("归档中的个人资料范围与确认不一致，已阻止上传")
+        result.update(stage="verified", backup_id=rec.id, size_bytes=rec.total_size_bytes, verified=True,
+                      includes_private_identity=rec.includes_private_identity)
         _checkpoint(rt, ctx.job_id, result)
         ctx.raise_if_cancelled()
         if not _authorized(rt, payload):

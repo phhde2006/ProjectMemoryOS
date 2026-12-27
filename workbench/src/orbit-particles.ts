@@ -1,4 +1,5 @@
 import orbit from "./art/orbit.json";
+import { discHeight } from "./orbit-layout";
 
 // 与离线环带的冰尘分布一致。所有颗粒绕同一盘面法线转动，再投影成圆形亮斑。
 // 在投影时剔除球体背面的颗粒，以单张透明画布完成前后遮挡，不旋转整张位图。
@@ -10,7 +11,8 @@ const bands=[
   [317,56.6,1900,.47,29],[293,44,820,6.5,11],[204,3.7,275,9.5,1],
   [350,42,650,2.8,10],[293,46,222,26,11],[346,38,175,13,9],[300,54,46,40,13],
 ];
-export const width=1400,height=1056;
+// 画布在星球两侧各覆盖 460 个设计单位，按双倍分辨率投影。
+export const width=1840,height=discHeight*2;
 const slope=orbit.ry/orbit.rx;
 const tilt=orbit.tilt*Math.PI/180,c=Math.cos(tilt),s=Math.sin(tilt);
 
@@ -77,11 +79,11 @@ export function cpuDisc(canvas:HTMLCanvasElement){
       const u=points[n]*co-points[n+1]*si;
       const v=(points[n]*si+points[n+1]*co)*slope+points[n+2];
       if(v<0&&u*u+v*v<occluded)continue;
-      const x=2*(orbit.cx+c*u-s*v),y=2*(orbit.cy-96+s*u+c*v);
+      const x=width/2+2*(c*u-s*v),y=height/2+2*(s*u+c*v);
       if(x<4||x>=width-4||y<4||y>=height-4)continue;
       const ix=x|0,iy=y|0;
-      const direction=u*points[n+3],edge=Math.min(1,(x-3)/60,(width-x-3)/68);
-      const energy=points[n+4]*(.68+.53*direction*direction)*(v<0 ? 0.81 : 1)*edge;
+      const direction=u*points[n+3];
+      const energy=points[n+4]*(.68+.53*direction*direction)*(v<0 ? 0.81 : 1);
       const bright=points[n+4]>5.5,dim=bright?7:3,half=bright?3:1,kernel=bright?large:small;
       let offset=(((y-iy)*8|0)*8+((x-ix)*8|0))*dim*dim;
       for(let j=-half;j<=half;j++){

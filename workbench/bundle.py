@@ -11,12 +11,17 @@ root = Path(__file__).resolve().parent
 dist = root / "dist"
 target = root.parent / "app/desktop/resources/workbench.rcc"
 rcc = Path(PySide6.__file__).parent / ("rcc.exe" if os.name == "nt" else "Qt/libexec/rcc")
+fonts = {"SmileySans-Oblique.ttf", "SpaceGrotesk.ttf", "OFL-SmileySans.txt", "OFL-SpaceGrotesk.txt"}
 files = sorted(
     p.relative_to(dist)
     for p in dist.rglob("*")
-    if p.is_file() and (p.suffix in {".js", ".css", ".html", ".svg", ".webp"} or p.name == "pmos_256.png")
+    if p.is_file() and (
+        p.suffix in {".js", ".css", ".html", ".svg", ".webp"} or p.name == "pmos_256.png" or p.name in fonts
+    )
 )
-assert {Path(name) for name in ("index.html", "porcelain.js", "pmos_256.png")} <= set(files)
+missing = {Path(name) for name in ("index.html", "porcelain.js", "pmos_256.png", *fonts)} - set(files)
+if missing:
+    raise RuntimeError("请重新构建前端，缺少离线资源 " + "、".join(sorted(map(str, missing))))
 qrc = dist / "porcelain.qrc"
 qrc.write_text(
     '<RCC><qresource prefix="/workbench">'

@@ -4,6 +4,7 @@ import { ArrowUpRight, Search, X } from "lucide-react";
 import { call, desk, jump, native, protect, requestLock, setSimple, useDelay, useDesk, useRead } from "./bridge";
 import { kindNames } from "./ui";
 import { pages } from "./navigation";
+import { terminalChoices } from "./terminal";
 
 type Choice = { label:string; group:string; hint?:string; action:()=>void; write?:boolean };
 function highlight(label:string, term:string):ReactNode {
@@ -44,6 +45,7 @@ export function Dial({quick=false}:{quick?:boolean}){
   else if(!term){
     choices.push(...recent.map(h=>({label:h.label,group:"最近打开",hint:kindNames[h.kind],action:()=>jump(h)})),...menus);
   } else if(!waiting){
+    choices.push(...terminalChoices(term));
     const matches=(item:Choice)=>[item.label,item.hint].some(v=>v?.toLocaleLowerCase().includes(term.toLocaleLowerCase()));
     choices.push(...menus.filter(matches).slice(0,5),...commands.filter(matches).slice(0,5));
     for(const kind of ["project","memory","asset","person","knowledge","source"]){

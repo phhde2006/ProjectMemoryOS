@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, useEffect, type PointerEven
 import { ChevronRight, MoveHorizontal } from "lucide-react";
 import { desk, time, useDesk } from "./bridge";
 import { fitField, leader, measureLabels, phaseAt, phaseDelta, placeNodes, projectStates } from "./orbit-layout";
-import { cpuDisc } from "./orbit-particles";
+import { cpuDisc, width as particleWidth } from "./orbit-particles";
 import { gpuDisc } from "./orbit-gpu";
 import sky from "./art/sky.webp";
 import far from "./art/far.webp";
@@ -57,7 +57,7 @@ export function Orrery({items,active,select,open,touched,related,loaded,pending=
     const ro=new ResizeObserver(update);
     ro.observe(el);if(footer.current)ro.observe(footer.current);
     const mo=new MutationObserver(update);
-    mo.observe(document.documentElement,{attributes:true,attributeFilter:["data-rounded"]});
+    mo.observe(document.documentElement,{attributes:true,attributeFilter:["data-rounded","data-display","data-grotesk"]});
     update();
     return ()=>{ro.disconnect();mo.disconnect()};
   },[populated]);
@@ -123,6 +123,8 @@ export function Orrery({items,active,select,open,touched,related,loaded,pending=
     // 内存紧张或驱动重置时，连二维画布也可能创建失败，保留原图与项目操作。
     try {
       paint.current=gpu?.draw??(mode==="cpu"?cpuDisc(canvas):null);
+      // 精简动效只画一次，再释放绘制缓冲区。二维画布也不可用时仍有离线底图。
+      if(mode==="paused")el.classList.toggle("still-grains",!!cpuDisc(canvas)?.(latest.current));
     } catch {
       paint.current=null;
     }
@@ -134,7 +136,7 @@ export function Orrery({items,active,select,open,touched,related,loaded,pending=
     return ()=>{
       gpu?.dispose();
       paint.current=null;
-      el.classList.remove("with-grains");
+      el.classList.remove("with-grains","still-grains");
     };
   },[visible,mode,preferGpu,gpuFailed]);
   // 星点、引线与环带共用同一帧的相位。静止时不重绘，画布不可用时保留完整的离线底图。
@@ -152,7 +154,7 @@ export function Orrery({items,active,select,open,touched,related,loaded,pending=
   const start=(e:PointerEvent<HTMLDivElement>)=>{
     if(simple||e.button!==0||held.current||(e.target as Element).closest("button"))return;
     const r=e.currentTarget.getBoundingClientRect();
-    const x=r.left+orbit.cx*field.scale,y=r.top+orbit.cy*field.scale;
+    const x=r.left+r.width/2,y=r.top+r.height/2;
     const dx=e.clientX-x,dy=e.clientY-y,dead=Math.max(12,22*field.scale);
     if(Math.hypot(dx,dy)<dead)return;
     held.current={id:e.pointerId,last:phaseAt(dx,dy),phase:angle,x,y,dead};
@@ -185,14 +187,20 @@ export function Orrery({items,active,select,open,touched,related,loaded,pending=
     if(layers.length===4&&layers.every(l=>l.complete))loaded(layers.every(l=>!!l.naturalWidth));
   }
   useEffect(()=>{layerReady()},[]);
-  const sizing={"--star-unit":field.unit+"px","--label-size":field.size+"px","--label-line":field.line+"px"} as CSSProperties;
+  // 旧底图的球心并不在图片中心。只平移底图以对准新投影，不拉伸行星和光晕。
+  const sizing={"--star-unit":field.unit+"px","--label-size":field.size+"px","--label-line":field.line+"px",
+    "--art-left":field.width/2-orbit.cx*field.scale+"px","--art-top":field.height/2-orbit.cy*field.scale+"px",
+    "--art-width":700*field.scale+"px","--art-height":784*field.scale+"px",
+    "--dust-width":particleWidth/2*field.scale+"px"} as CSSProperties;
   return <section className={"orrery"+(press?" dragging":"")+(simple?" static":"")+(awake?" awake":"")} ref={root} aria-label="项目星仪"
       data-angle={angle} data-running={running} style={sizing}>
     <div className="orbit-field" style={{width:field.width,height:field.height,top:field.top,left:field.left}}
         onPointerDown={start} onPointerMove={move} onPointerUp={end} onLostPointerCapture={end} onPointerCancel={end}>
       {textures.map((src,i)=><img key={src} alt="" aria-hidden="true" src={src} draggable={false}
           onLoad={layerReady} onError={layerReady} className={i===1||i===3?"orbit-dust":undefined}/>)}
-      {visible&&<canvas key={mode} ref={grains} className="orbit-grains" aria-hidden="true"/>}
+      {visible&&<div className="orbit-aperture" aria-hidden="true">
+        <canvas key={mode} ref={grains} className="orbit-grains"/>
+      </div>}
       <div ref={breath} className="orbit-breath" aria-hidden="true"/>
       {pending&&<div className="orbit-loading" aria-hidden><i/><i/><i/></div>}
       <svg className="leaders" aria-hidden="true">

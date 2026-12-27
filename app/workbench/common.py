@@ -138,12 +138,14 @@ class State:
         self.key = object()
         self.born = self.last = 0.0
         self.cache = {}
+        self.local_receipts = {}
         self.highwater = 0
 
     def revoke(self):
         with self.lock:
             self.born = self.last = 0.0
             self.cache.clear()
+            self.local_receipts.clear()
             self.cursors.clear()
 
     @property

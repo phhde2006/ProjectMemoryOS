@@ -10,6 +10,7 @@ import uuid
 from app.backup.optional_channels import notion_databases_ready
 from app.core.job_manager import JobType
 from app.core.logging_config import redact_text
+from app.security.private_identity import has_private_identity
 from app.mcp.permissions import CORE_READONLY_TOOLS, TOOL_REQUIRED_PERMISSION
 from .common import Fault, conflict, digest, flag, need, now, ticket, safe
 
@@ -313,6 +314,7 @@ def _drive_receipt(row, connection_id):
                 completed_at=row["completed_at"], progress=row["progress"],
                 size_bytes=result.get("size_bytes"), backup_id=result.get("backup_id"),
                 include_inbox=payload.get("include_inbox") is True, include_cas=payload.get("include_cas") is True,
+                include_private_identity=result.get("includes_private_identity") is True,
                 automatic=payload.get("automatic") is True, retry_of=payload.get("retry_of"),
                 recovered_at=row.get("recovered_at") if stage == "upload_failed" else None,
                 verified_existing=result.get("verified_existing") is True and stage == "uploaded",
@@ -436,6 +438,7 @@ def jobs(c):
         return dict(
             include_inbox=rt.backups.include_inbox,
             include_cas=bool(settings.include_cas_assets),
+            include_private_identity=has_private_identity(rt.config),
             rev=rev,
             secondary=bool(settings.secondary_backup_dir),
             offsite=bool(settings.offsite_encrypted_dir),

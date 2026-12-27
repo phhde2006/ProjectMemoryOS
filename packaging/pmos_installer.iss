@@ -1,14 +1,14 @@
 ﻿; Project Memory OS Windows 安装向导脚本（Inno Setup 6）
-; 编译方式：ISCC.exe /DMyAppVersion=3.0.0 /DSourceDistDir=..\dist\ProjectMemoryOS /DOutputDir=..\release\v3.0.0 packaging\pmos_installer.iss
+; 编译方式：ISCC.exe /DMyAppVersion=3.0.1 /DSourceDistDir=..\dist\ProjectMemoryOS /DOutputDir=..\release\v3.0.1 packaging\pmos_installer.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\ProjectMemoryOS"
 #endif
 #ifndef OutputDir
-  #define OutputDir "..\release\v3.0.0"
+  #define OutputDir "..\release\v3.0.1"
 #endif
 
 #define MyAppName "Project Memory OS"

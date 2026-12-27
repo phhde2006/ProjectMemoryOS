@@ -149,7 +149,7 @@ function ChannelPlan({ lane, suite, scope, blocked, ready, pick }) {
     </div>
     <div className="drive-setting-line">
       <div><h3>{backup ? "备份范围" : "同步范围"}</h3>
-        <small>{backup ? "数据库" + (scope.include_cas ? "、托管素材" : "") + (scope.include_inbox ? "、收件箱原稿" : "")
+        <small>{backup ? "数据库" + (scope.include_private_identity ? "、加密个人资料" : "") + (scope.include_cas ? "、托管素材" : "") + (scope.include_inbox ? "、收件箱原稿" : "")
           : lane.rule_id === vault ? "已登记的笔记及导出记录" : "获准共享的六类记录"}</small></div>
       <button className="text" onClick={() => pick("options")}>{backup ? "查看与调整" : "查看范围"}<ChevronRight size={15}/></button>
     </div>

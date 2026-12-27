@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle, ChevronDown, Copy, Database, Download, FolderOpen,
@@ -396,13 +396,30 @@ function ExportCard({ kind }: { kind: "diagnostics" | "settings" }) {
   </div>;
 }
 
+function fontStatus(){
+  const {display,grotesk,rounded}=document.documentElement.dataset;
+  const label=(flag:string|undefined,name:string)=>flag==null?"检测中":flag==="true"?name:"系统回退字体";
+  return [
+    ["标题字体",label(display,"得意黑")],
+    ["英文字体",label(grotesk,"Space Grotesk")],
+    ["中文界面",label(rounded,"Noto Sans SC")],
+  ];
+}
+
 function Diagnostics({ query, system }) {
-  const rounded = document.documentElement.dataset.rounded;
+  const {backend,adapter}=useDesk(s=>s.effects);
+  const [fonts,setFonts]=useState(fontStatus);
+  useEffect(()=>{
+    const watch=new MutationObserver(()=>setFonts(fontStatus()));
+    watch.observe(document.documentElement,{attributes:true,attributeFilter:["data-display","data-grotesk","data-rounded"]});
+    setFonts(fontStatus());
+    return ()=>watch.disconnect();
+  },[]);
   const checks = [
     ["工作台版本", system?.version || "未读取"],
     ["系统平台", system?.platform || "未读取"],
-    ["图形加速", "未检测 · 星仪使用离线静态图"],
-    ["Noto Sans SC 字体", rounded == null ? "无记录" : rounded === "true" ? "可用" : "使用系统回退字体"],
+    ["星环渲染", {pending:"待进入星仪检测",gpu:adapter || "GPU 加速",cpu:"CPU 低帧率",paused:"动效已暂停",static:"静态星环"}[backend]],
+    ...fonts,
   ];
   return <>
     <div className="console-between">

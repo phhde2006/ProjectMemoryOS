@@ -2,7 +2,7 @@
 .SYNOPSIS
     从干净的 Windows x64 构建环境生成安装程序、便携包和 SHA-256 校验文件。
 .EXAMPLE
-    .\scripts\build_release.ps1 -Version 3.0.0
+    .\scripts\build_release.ps1 -Version 3.0.1
 .EXAMPLE
     .\scripts\build_release.ps1 -SkipPyInstaller -BundlePath .\dist\ProjectMemoryOS -SkipInstaller
 #>

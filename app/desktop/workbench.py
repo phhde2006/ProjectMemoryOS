@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
 import time
 import sys
@@ -20,12 +21,14 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from app.desktop.icons import RESOURCES_DIR
 from app.desktop.drive_link import DriveLink
+from app.desktop.skill_drop import DRAG_EVENTS, handle_drag, show_selector
+from app.desktop.terminal_window import TERMINAL_ACTIONS, launch_terminal
 from app.desktop.workbench_tools import TITLES, ToolPanel
 from app.desktop.window_frame import WindowControls, apply_workbench_frame
 from app.workbench.api import Host, ROUTES, consent, events_after
 from app.desktop.night_preferences import RAIL_MAX, RAIL_MIN, read_preferences, set_preference
 from app.workbench.common import safe
-from app.desktop.night_dialog import NightMessageBox, night_confirm
+from app.desktop.night_dialog import NightMessageBox, night_confirm, register_workbench_fonts
 from app.desktop.night_actions import action_detail, channel_confirmation, drive_confirmation
 
 ENTRY = "qrc:///workbench/index.html"
@@ -71,6 +74,7 @@ class ClosedNetwork(QWebEngineUrlRequestInterceptor):
                 "/workbench/index.html", "/workbench/porcelain.js", "/qtwebchannel/qwebchannel.js",
                 "/workbench/sky.webp", "/workbench/far.webp", "/workbench/planet.webp",
                 "/workbench/near.webp", "/workbench/pmos_256.png",
+                "/workbench/SmileySans-Oblique.ttf", "/workbench/SpaceGrotesk.ttf",
             }
         )
         image = u.scheme() == "data" and u.toString().startswith(("data:image/webp", "data:image/svg+xml"))
@@ -101,11 +105,17 @@ class Channel(QObject):
         self.next_auto = time.monotonic() + 8
         self.closed = False
         self.has_draft = False
+        self.skill_drop_enabled = False
         self.pending = 0
         self.generation = 0
-        self.opened = False
+        # 更新已锁定的窗口时，允许启动器仅为本次启动保留锁定状态。
+        self.opened = os.environ.pop("PMOS_START_LOCKED", "") == "1"
         self.drive_link = DriveLink(self)
         self.finished.connect(self._done)
+
+    @Property(bool, constant=True)
+    def startLocked(self):
+        return self.opened and not self.host.state.valid
 
     @Property(int, constant=True)
     def windowControlsWidth(self):
@@ -408,6 +418,7 @@ class Channel(QObject):
             return
         if action in ("lock", "expired"):
             self.has_draft = False
+            self.skill_drop_enabled = False
             self.generation += 1
             self.pending = 0
             self.drive_link.cancel()
@@ -421,9 +432,16 @@ class Channel(QObject):
                 self.window.classic.hide()
         elif action == "tool-close":
             self.window.close_tool()
+        elif action in TERMINAL_ACTIONS:
+            launch_terminal(self, action)
         elif action in TITLES:
             if self.host.state.valid and not self.has_draft:
                 self.window.show_tool(action)
+        elif action in {"private-identity:view", "private-identity:edit", "private-identity:restore"}:
+            if self.host.state.valid and not self.has_draft:
+                from app.desktop.private_identity import handle_private_identity
+
+                handle_private_identity(self, action)
         elif action in {"credential:openai", "credential:gemini", "credential:github", "credential:local_api"}:
             if self.host.state.valid and not self.has_draft:
                 from app.desktop.api_credentials import configure_credential
@@ -436,10 +454,10 @@ class Channel(QObject):
                 handle_notion_setup(self, action)
         elif action in ("drive-install", "drive-connect", "drive-disconnect", "drive-cancel"):
             self.drive_link.handle(action)
+        elif action == "first-frame" and (self.host.state.valid or self.startLocked):
+            self.window.frame_status(1)
         elif self.host.state.valid:
-            if action == "first-frame":
-                self.window.frame_status(1)
-            elif action.startswith("project-opened:"):
+            if action.startswith("project-opened:"):
                 from app.workbench.recent_projects import record_open
 
                 try:
@@ -455,6 +473,10 @@ class Channel(QObject):
                 from app.desktop.asset_import import import_assets
 
                 import_assets(self)
+            elif action in ("skill-drop-on", "skill-drop-off"):
+                self.skill_drop_enabled = action == "skill-drop-on"
+            elif action == "skill-import":
+                show_selector(self)
             elif action == "recovery-guide":
                 from pathlib import Path
 
@@ -532,6 +554,9 @@ class Channel(QObject):
         if self.closed:
             return
         self.closed = True
+        self.skill_drop_enabled = False
+        if (dialog := getattr(self, "_skill_dialog", None)) is not None:
+            dialog.reject()
         self.drive_link.cancel()
         self.host.revoke()
         for pool in (self.pool_events, self.pool, self.images):
@@ -543,6 +568,7 @@ class WorkbenchWindow(QMainWindow):
         super().__init__()
         if not QResource.registerResource(str(BUNDLE)):
             raise RuntimeError("离线工作台资源未能载入")
+        register_workbench_fonts()
         self.runtime = runtime
         self.classic = None
         self.tool_panel = None
@@ -553,6 +579,7 @@ class WorkbenchWindow(QMainWindow):
         self.frame_state = 0
         self.retry_message = 0
         self.view = QWebEngineView(self)
+        self.view.setAcceptDrops(True)
         self.setCentralWidget(self.view)
         self.profile = QWebEngineProfile(self)
         self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
@@ -671,6 +698,8 @@ class WorkbenchWindow(QMainWindow):
             self.classic.show_visible_error("工作台未能载入，已切换到经典界面。")
 
     def eventFilter(self, obj, event):
+        if event.type() in DRAG_EVENTS and handle_drag(self, obj, event):
+            return True
         if obj is self and event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.WindowStateChange):
             if event.type() == QEvent.Type.WindowDeactivate or self.isMinimized():
                 self.pipe.changed.emit("hide-contact")

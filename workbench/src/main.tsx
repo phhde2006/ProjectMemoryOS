@@ -17,7 +17,9 @@ import { Signals, Operations, Sync } from "./console";
 import { LiveClock } from "./ui";
 import { pages, pageOf } from "./navigation";
 import { Dial } from "./commands";
+import { TerminalMenu } from "./terminal";
 import { RailResize } from "./rail-resize";
+import { useFirstFrame } from "./ready";
 import { useInteraction, useMotionPreference } from "./interaction";
 import brand from "../../app/desktop/resources/pmos_256.png?no-inline";
 
@@ -88,6 +90,7 @@ function Topbar(){
     <button className="command" aria-label="搜索，或输入命令" aria-keyshortcuts="Control+k" onClick={()=>modal("search")}>
       <Search size={17}/><span>搜索，或输入命令</span><kbd>Ctrl K</kbd>
     </button>
+    <TerminalMenu/>
     <button className="key quick-create" aria-label="新建" data-write onClick={()=>modal("quick")}><Plus size={17}/>新建</button>
     <LiveClock/>
   </header>
@@ -95,11 +98,12 @@ function Topbar(){
 function Workbench(){
   const {place, pop, search, msg,busy,locked, simple,leave,saveLeave,opening,expired,offline,lastRead,errors,undo}=useDesk();
   useInteraction();useMotionPreference();
+  useFirstFrame(locked&&!opening&&!msg&&!expired,false);
   const View=views[place.space]||Home;
   const panel=useDesk(s=>s.nativePanel);
   return <div className={"app"+(simple?" simple":"")+(offline?" offline":"")}>
     {locked ? <div className="locked">
-      {!opening&&<><img alt="" src={brand}/><h2>记忆工坊</h2>
+      {!opening&&<><img alt="" src={brand}/><h1>记忆工坊</h1>
         <p>{expired?"会话已过期，请重新解锁":msg||"工作台已锁定"}</p>
         <button className="key blue" autoFocus onClick={open}><LockKeyhole size={16}/>解锁工作台</button>
       </>}
@@ -134,13 +138,16 @@ function Workbench(){
     </div>}
   </div>
 }
-async function prepareFont(){
+// 字体来自工作台只读资源。加载完再切换字族，星环可同步重算标注宽度。
+async function prepareFont(role:"display"|"grotesk"|"rounded",name:string,source:string,weight:string){
   try{
-    const font=await new FontFace("PMOSRounded",'local("Noto Sans SC"), local("NotoSansSC-Thin")',{weight:"100 900"}).load();
+    const font=await new FontFace(name,source,{weight,display:"swap"}).load();
     document.fonts.add(font);
-    document.documentElement.dataset.rounded="true";
-  }catch{document.documentElement.dataset.rounded="false"}
+    document.documentElement.dataset[role]="true";
+  }catch{document.documentElement.dataset[role]="false"}
 }
-void prepareFont();
+void prepareFont("display","PMOS Display",'url("./SmileySans-Oblique.ttf") format("truetype")',"400");
+void prepareFont("grotesk","PMOS Grotesk",'url("./SpaceGrotesk.ttf") format("truetype")',"300 700");
+void prepareFont("rounded","PMOS Text",'local("Noto Sans SC"), local("NotoSansSC-Thin")',"100 900");
 createRoot(document.getElementById("root")!).render(<QueryClientProvider client={db}><Workbench/></QueryClientProvider>);
 connect();

@@ -17,32 +17,54 @@
 .people-empty { background: var(--bg-inset) }
 .people-footer { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; min-height: 40px }
 .people-footer .text { font-size: 14px; min-height: 40px }
-.people-map { position: relative; isolation: isolate; overflow: hidden; background: var(--bg-inset); user-select: none }
+.people-map { position: relative; isolation: isolate; overflow: hidden; background: #03060e; user-select: none }
 .people-map > :not(button) { pointer-events: none; position: absolute }
-.people-dust { inset: 0; width: 100%; height: 100%; color: var(--cyan); opacity: .16 }
-.people-guide, .people-count { top: 16px; left: 20px }
-.people-count { left: auto; right: 20px }
-.people-map > i, .people-origin {
-  top: 50%; left: 50%; transform: translate(-50%, -50%); aspect-ratio: 1; border-radius: 50%;
-  border: 1px solid rgba(111,224,210,.18)
+.people-sky,.people-orbits { inset: 0; width: 100%; height: 100%; object-fit: cover }
+.people-sky { opacity: .86 }
+.people-map::before { content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background: radial-gradient(ellipse at center, #5b9df718, transparent 67%),linear-gradient(#03060ead, transparent 15%, transparent 88%, #03060e70) }
+.people-glint { fill: #bcfaff; filter: drop-shadow(0 0 3px #71d2ff) }
+.people-guide,.people-count { top: 14px; left: 18px; z-index: 2; color: var(--text-2); text-shadow: 0 1px 4px #03060e }
+.people-map .people-unranked { position: absolute; z-index: 2; left: 12px; top: 5px; min-height: 30px; padding: 0 10px; color: var(--cyan); font-size: 13px }
+.people-unranked[aria-expanded=true] { background: var(--cyan-dim); border-color: var(--cyan) }
+.people-count { left: auto; right: 18px }
+.people-origin { top: 50%; left: 50%; transform: translate(-50%, -50%); aspect-ratio: 1; z-index: 2;
+  display: grid; place-items: center; border-radius: 50%; color: #f6fbff; text-shadow: 0 1px 5px #03060e;
+  box-shadow: 0 0 0 1px #91d5ff38,0 0 40px 5px #498be833 }
+.people-origin > img { position: absolute; width: 184.2105%; height: auto; max-width: none;
+  left: 50%; top: 50%; transform: translate(-48.57143%,-45.91837%); -webkit-user-drag: none }
+.people-origin > span { z-index: 1; font-size: 17px; font-weight: 550; text-shadow: 0 0 9px #5dbeff,0 1px 4px #03060e }
+.people-single .people-origin > span { font-size: 21px }
+.people-breath { position: absolute; inset: -2%; border-radius: inherit; opacity: .3;
+  box-shadow: 0 0 24px 5px #349eee91, 0 0 53px 12px #3659c363, 0 0 95px 32px #2365c04a }
+.people-node { --moon: 36px; position: absolute; left: 50%; top: 50%; width: 74px; height: 62px;
+  margin-left: -37px; margin-top: -21px; flex-direction: column; justify-content: flex-start;
+  gap: 3px; padding-top: 3px; z-index: 3; border-radius: 10px }
+.people-map[data-motion=running] .people-node { will-change: transform }
+.people-node b { flex: none; display: grid; place-items: center; width: var(--moon); height: var(--moon);
+  position: relative; border-radius: 50%; color: #f7fdff; text-shadow: 0 1px 4px #00162d;
+  font: 600 15px/1 var(--body); background:
+    radial-gradient(ellipse at 22% 13%, #ddfcffcf, #77f0ff36 19%, transparent 40%),
+    radial-gradient(circle at 68% 76%, #040c1a 1%, #092039 41%, #236b8a 69%, #a9fbff 88%);
+  box-shadow: inset 1px 1px 2px #e1ffffb3,inset -1px -1px 2px #5ff4e475,
+    0 0 0 1px #82d5ff44,0 0 17px #4dc8f64f }
+.people-stack b { font-family: var(--mono); font-size: 16px }
+.people-single .people-node { --moon: 62px; width: 106px; height: 96px; margin-left: -53px; margin-top: -34px; gap: 6px }
+.people-single .people-node b { font-size: 23px }
+.people-single .people-node b::after { content: ""; position: absolute; inset: -5px; border-radius: 50%;
+  border: 1px solid #6fe0d259; box-shadow: 0 0 24px #31d2c234 }
+.people-node span { background: #040a15dc; border-radius: 4px; font-size: 13px; line-height: 20px; padding: 0 3px;
+  color: var(--text-2); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis }
+.people-single .people-node span { color: #d2faff; font-weight: 550; font-size: 14px; line-height: 23px; padding: 0 7px }
+.people-node:is(:hover,:focus-visible,[aria-pressed=true]) b { outline: 2px solid var(--cyan); outline-offset: 2px;
+  filter: brightness(1.25) drop-shadow(0 0 9px #58dacf85) }
+.people-node:is(:hover,:focus-visible,[aria-pressed=true]) span { color: var(--cyan) }
+@media (max-width: 1099px) {
+  .people-single .people-node { --moon: 50px; height: 82px; margin-top: -28px }
+  .people-single .people-node b { font-size: 19px }
 }
-.people-map > i:nth-of-type(2n) { border-color: rgba(111,224,210,.13) }
-.people-origin { display: grid; place-items: center; width: 44px; font-size: 16px; color: var(--text);
-  border-color: rgba(111,224,210,.55); background: #113137; box-shadow: 0 0 0 5px rgba(111,224,210,.045) }
-.people-node { position: absolute; transform: translate(-50%,-22px); width: 74px; height: 64px;
-  flex-direction: column; gap: 0; justify-content: flex-start; border-radius: 8px }
-.people-node b { flex: none; display: grid; place-items: center; width: 36px; height: 36px; margin: 4px 0;
-  font-size: 15px; font-weight: 550; border: 1px solid #397771; background: #0c252e; color: var(--cyan);
-  border-radius: 50%; transition: background-color 120ms, border-color 120ms, color 120ms }
-.people-stack b { width: 44px; height: 44px; margin: 0; font: 600 15px/20px var(--mono) }
-.people-node span { background: var(--bg-inset); font-size: 13px; line-height: 20px; padding: 0 2px; color: var(--text-2);
-  white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis }
-.people-node:hover b, .people-node:focus-visible b { border-color: var(--cyan); background: #124046 }
-.people-node[aria-pressed=true] b { background: var(--cyan); color: #061c23; border-color: var(--cyan);
-  box-shadow: 0 0 0 3px var(--bg-inset), 0 0 0 4px rgba(111,224,210,.65), 0 0 22px rgba(111,224,210,.15) }
-.people-node[aria-pressed=true] span, .people-node:hover span { color: var(--text) }
 .people-members { padding-bottom: 14px; margin-bottom: 18px; border-bottom: 1px solid var(--line) }
-.people-members .actions { margin-top: 10px }
+.people-members .actions { margin-top: 10px; max-height: 144px; overflow: auto; padding: 3px }
 .people-members .key { max-width: 100%; white-space: normal; overflow-wrap: anywhere }
 .people-members [aria-pressed=true] { color: var(--cyan); background: var(--cyan-dim); border-color: #397771 }
 .people-person { display: grid; align-items: center; grid-template-columns: 48px 1fr 32px; gap: 14px }
@@ -59,6 +81,11 @@
 .people-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
 .people-actions .key { padding: 0 12px }
 .people-actions .people-reveal { margin-left: auto }
+.local-person figure { margin-bottom: 16px }
+.local-person figcaption { color: var(--text-2); font-size: 13px; margin-bottom: 4px }
+.local-person img { display: block; max-width: 100%; height: auto; border-radius: 5px; user-select: none; -webkit-user-drag: none }
+.local-person > small { display: block; margin-top: 16px }
+.local-person .people-meta dd { overflow-wrap: anywhere }
 .people-private:not([hidden]) { display: flex; width: 100%; padding: 10px 12px; gap: 12px; align-items: center;
   border: 1px solid var(--line); background: var(--bg-inset); border-radius: 6px }
 .contact-value { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere }

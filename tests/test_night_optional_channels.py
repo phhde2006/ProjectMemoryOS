@@ -137,6 +137,27 @@ def test_schedule_and_scope_require_distinct_approval(api):
     assert not s.call("jobs")["total"] and not s.fake.uploads
 
 
+def test_local_scope_checks_legacy_plan_and_queued_backup(api):
+    from app.security.private_identity import PrivateIdentity
+
+    api.add(LOCAL)
+    rev = api.call("backup_scope")["rev"]
+    api.write(LOCAL, "schedule", {"enabled": True, "backup_scope_rev": rev, "interval_minutes": 60})
+    api.rt.db.write_transaction(lambda conn: conn.execute(
+        "UPDATE automation_rules SET config_json=json_remove(config_json,'$.desktop_scope.include_private_identity') "
+        "WHERE rule_id=?", (LOCAL,)))
+    assert not api.lane(LOCAL)["scope_changed"]
+    pending = api.write(LOCAL, "run_channel", {"backup_scope_rev": rev}, 202)
+    path = PrivateIdentity(api.rt.config.data_dir).path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(exist_ok=False)
+    assert api.lane(LOCAL)["scope_changed"]
+    job = api.rt.jobs.run_job_now(pending["job_id"])
+    assert job.payload["include_private_identity"] is False
+    assert "个人资料备份范围已变化" in job.error_message
+    assert not api.rt.backups.list_backups()
+
+
 @pytest.mark.parametrize("rid", [LOCAL, VAULT])
 def test_manual_run_preserves_and_filters_receipts_after_remove(api, rid):
     s = api

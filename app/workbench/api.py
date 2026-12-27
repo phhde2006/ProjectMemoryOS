@@ -77,6 +77,12 @@ def session(c):
         state.revoke()
         return {"closed": True}
     if c.op == "receipt":
+        with state.lock:
+            local = state.local_receipts.get(c.ident)
+        if local is not None:
+            _, result = local
+            return dict(request_id=c.ident, state="committed", target_id=result["id"],
+                        result_rev=result["rev"], job_ids=[])
         row = c.one("SELECT * FROM operation_receipts WHERE id=?", c.ident)
         if not row:
             return dict(request_id=c.ident, state="unknown")
@@ -88,8 +94,7 @@ def session(c):
             job_ids=json.loads(row["job_ids"]),
         )
     if c.op == "open_session":
-        if state.valid:
-            state.revoke()
+        state.revoke()
         state.born = state.last = time.monotonic()
     end = min(state.born + 28800, state.last + 1800) - time.monotonic()
     return dict(
@@ -259,10 +264,18 @@ def create_workbench_app(rt, *, debug_errors=False):
                         raise Fault(400, "missing_request_id", "需要有效的操作编号")
                     request.state.rid = rid
                     signature = digest([op, params, body, rev])
+                    local_card = op in {"edit_person", "archive_person"} and str(ctx.ident).startswith("wx-")
 
                     def commit(conn):
                         if not state.valid:
                             raise Fault(401, "session_expired", "工作台已锁定")
+                        # 微信名片的操作编号、目标及修改摘要仅在当前会话保留，随锁定清除。
+                        with state.lock:
+                            local = state.local_receipts.get(rid)
+                        if local is not None:
+                            if local[0] != signature:
+                                raise Fault(409, "idempotency_conflict", "操作编号已使用")
+                            return local[1]
                         prev = ctx.one("SELECT digest FROM operation_receipts WHERE id=?", rid)
                         if prev:
                             if prev["digest"] != signature:
@@ -271,6 +284,15 @@ def create_workbench_app(rt, *, debug_errors=False):
                                 raise Fault(409, "already_committed", "操作已完成，请刷新查看")
                             ctx.status, value = state.responses[rid]
                             return value
+                        if local_card:
+                            with state.lock:
+                                if not state.valid:
+                                    raise Fault(401, "session_expired", "工作台已锁定")
+                                value = handle()
+                                state.local_receipts[rid] = (signature, value)
+                                if len(state.local_receipts) > 96:
+                                    state.local_receipts.pop(next(iter(state.local_receipts)))
+                                return value
                         value = handle()
                         jobs = [i["job_id"] for i in value.get("items", [value]) if i.get("job_id")]
                         conn.execute(
@@ -297,7 +319,7 @@ def create_workbench_app(rt, *, debug_errors=False):
                     ):
                         ctx.observed = system.vault_comparison(ctx)
                     result = rt.db.atomic(commit)
-                    if state.valid:
+                    if state.valid and not local_card:
                         state.responses[rid] = (ctx.status, result)
                         if len(state.responses) > 96:
                             state.responses.pop(next(iter(state.responses)))

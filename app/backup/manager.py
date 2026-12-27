@@ -30,6 +30,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.backup.crypto import BackupCryptoManager
+from app.backup.private_identity import ARCHIVE_NAME, pack_identity, read_checked
+from app.security.private_identity import PrivateIdentity
 from app.backup.inbox import INBOX_PREFIX, check_name, collect, restore_inbox
 from app.core.audit import AuditManager
 from app.core.config import AppConfig
@@ -69,6 +71,11 @@ class BackupRecord(BaseModel):
     created_at: str
     verified_at: str | None = None
 
+    @property
+    def includes_private_identity(self) -> bool:
+        # 仅使用该归档的实测校验项。历史回执不能根据当前本机资料推断。
+        return self.verification_status == "verified" and "identity=1" in self.verification_details.split(", ")
+
 
 class BackupVerificationReport(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -81,6 +88,7 @@ class BackupVerificationReport(BaseModel):
     db_integrity: str = ""
     files_verified: int = 0
     verified_inbox_files: int = 0
+    verified_private_identity: bool = False
     errors: list[str] = Field(default_factory=list)
 
 
@@ -118,6 +126,7 @@ class RestoreReport(BaseModel):
     restored_db_path: str
     restored_cas_files: int = 0
     restored_inbox_files: int = 0
+    restored_private_identity: bool = False
     restored_config_files: int = 0
     offline_recoverable_versions: int = 0
     external_only_versions: int = 0
@@ -273,6 +282,7 @@ class BackupManager:
         include_cas: bool | None = None,
         include_configs: bool | None = None,
         include_inbox: bool | None = None,
+        expected_private_identity: bool | None = None,
         secondary_dir: Path | str | None = None,
         offsite_dir: Path | str | None = None,
         key_bytes: bytes | None = None,
@@ -287,6 +297,12 @@ class BackupManager:
         do_inbox = self.include_inbox if include_inbox is None else include_inbox
         if not isinstance(do_inbox, bool) or (do_inbox and not use_encrypt):
             raise SecurityPolicyError("收件箱原稿仅可写入加密备份")
+        identity = PrivateIdentity(self._config.data_dir)
+        with_identity = identity.path.exists()
+        if expected_private_identity is not None and expected_private_identity is not with_identity:
+            raise SecurityPolicyError("个人资料备份范围已变化，请重新确认。")
+        if with_identity and not use_encrypt:
+            raise SecurityPolicyError("已设置私密个人资料，仅允许创建加密备份。")
         inbox_root = self._config.vault_dir / "00-Inbox"
         if do_inbox:
             for location in (
@@ -350,6 +366,15 @@ class BackupManager:
                     }
                 ]
 
+                if use_encrypt:
+                    active_key = key_bytes if key_bytes is not None else self._crypto.get_or_create_key()[0]
+                if with_identity:
+                    packed = stage_dir / "identity.v1.enc"
+                    packed.write_bytes(pack_identity(identity, active_key, backup_id))
+                    digest, size = compute_file_sha256(packed, chunk_size=chunk_size)
+                    manifest_files.append(dict(arcname=ARCHIVE_NAME, sha256=digest, size_bytes=size,
+                                               source_path=str(packed)))
+
                 if do_cas and self._config.cas_dir.is_dir():
                     for cas_file in sorted(self._config.cas_dir.rglob("*")):
                         if not cas_file.is_file():
@@ -385,7 +410,8 @@ class BackupManager:
                     "SELECT version FROM schema_migrations ORDER BY version ASC"
                 )
                 manifest_obj = {
-                    "schema_version": "1.1",
+                    "schema_version": "1.2" if with_identity else "1.1",
+                    "includes_private_identity": with_identity,
                     "includes_inbox": do_inbox,
                     "inbox_file_count": len(originals),
                     "inbox_skipped_count": skipped,
@@ -422,10 +448,6 @@ class BackupManager:
                 # 4. 加密并落盘 Primary 副本（密钥独立于归档存放）
                 key_fp = ""
                 if use_encrypt:
-                    if key_bytes is not None:
-                        active_key = key_bytes
-                    else:
-                        active_key, _ = self._crypto.get_or_create_key()
                     final_primary = primary_dir / f"pmos_backup_{stamp}.pmosbak.enc"
                     key_fp = self._crypto.encrypt_file(
                         staged_tar, final_primary, key_bytes=active_key
@@ -444,7 +466,8 @@ class BackupManager:
                     **manifest_obj,
                     # 原稿的文件名、摘要和大小只保留在密文内。
                     "files": [
-                        f for f in manifest_obj["files"] if not f["arcname"].startswith(INBOX_PREFIX)
+                        f for f in manifest_obj["files"]
+                        if not f["arcname"].startswith(INBOX_PREFIX) and f["arcname"] != ARCHIVE_NAME
                     ],
                     "archive_filename": final_primary.name,
                     "archive_sha256": archive_sha256,
@@ -492,6 +515,7 @@ class BackupManager:
                 verification_status = "verified" if vrep.valid else "failed"
                 verification_details = (
                     f"db={vrep.db_integrity}, files={vrep.files_verified}"
+                    + (", identity=1" if vrep.verified_private_identity else "")
                     if vrep.valid
                     else "; ".join(vrep.errors)
                 )
@@ -566,6 +590,7 @@ class BackupManager:
         db_integrity = ""
         files_verified = 0
         inbox_verified = 0
+        identity_verified = False
 
         try:
             with tempfile.TemporaryDirectory(prefix="pmos_bak_verify_") as tmp_dir_str:
@@ -622,6 +647,9 @@ class BackupManager:
                     inbox_verified += int(is_original)
                     files_verified += 1
 
+                identity_verified = read_checked(
+                    extract_dir, manifest, active_key if is_encrypted else None
+                ) is not None
                 extracted_db = extract_dir / "database" / "project_memory_os.db"
                 if not extracted_db.is_file():
                     errors.append("备份中缺少核心 SQLite 数据库文件")
@@ -642,6 +670,7 @@ class BackupManager:
             db_integrity=db_integrity,
             files_verified=files_verified,
             verified_inbox_files=inbox_verified,
+            verified_private_identity=identity_verified and not errors,
             errors=errors,
         )
 
@@ -650,6 +679,7 @@ class BackupManager:
             vstatus = "verified" if report.valid else "failed"
             vdetail = (
                 f"db={report.db_integrity}, files={report.files_verified}"
+                + (", identity=1" if report.verified_private_identity else "")
                 if report.valid
                 else "; ".join(report.errors)[:400]
             )
@@ -668,6 +698,25 @@ class BackupManager:
     # ------------------------------------------------------------------
     # 全量灾难恢复演练与执行
     # ------------------------------------------------------------------
+    def private_fields_for_restore(self, backup_path: Path) -> dict[str, str]:
+        """本机验证后单独读取个人资料，不覆盖项目或数据库，不经 Web 接口。"""
+        target = Path(backup_path).resolve()
+        report = self.verify_backup(target)
+        if not (report.valid and report.encrypted and report.verified_private_identity):
+            raise IntegrityError("请选择包含个人资料且可由本机密钥校验的备份。")
+        master = self._resolve_decryption_key(key_bytes=None, key_file=None)
+        with tempfile.TemporaryDirectory(prefix="pmos_local_profile_") as tmp:
+            archive = Path(tmp) / "archive.tar.gz"
+            self._crypto.decrypt_file(target, archive, key_bytes=master)
+            if compute_file_sha256(target)[0] != report.archive_sha256:
+                raise IntegrityError("备份文件已变化，未恢复个人资料。")
+            with tarfile.open(archive, "r:gz") as tar:
+                manifest = json.load(tar.extractfile("manifest.json"))
+                blob = tar.extractfile(ARCHIVE_NAME).read(16385)
+            from app.backup.private_identity import unpack_identity
+
+            return unpack_identity(blob, master, manifest["backup_id"])
+
     def restore_backup(
         self,
         backup_path: Path | str,
@@ -699,6 +748,9 @@ class BackupManager:
                 f"目标目录已存在数据库文件 ({dest_db})，为防止误覆盖，请指定空目录或显式授权 overwrite=True"
             )
 
+        restored_identity = PrivateIdentity(dest_data)
+        if verification.verified_private_identity and restored_identity.path.exists():
+            raise ValidationError("目标已有加密个人资料，请选择空目录，避免覆盖原资料。")
         restored_cas = 0
         restored_cfg = 0
 
@@ -717,6 +769,13 @@ class BackupManager:
 
             if compute_file_sha256(target_archive)[0] != verification.archive_sha256:
                 raise IntegrityError("校验后的归档发生了变化，请重新选择")
+            profile = read_checked(
+                extract_dir, json.loads((extract_dir / "manifest.json").read_text(encoding="utf-8")),
+                active_key if verification.encrypted else None,
+            )
+            if profile is not None:
+                # 先在临时目录确认本机可以重新加密，不向目标目录提前写入个人资料。
+                PrivateIdentity(tmp_dir).initialize(profile)
             restored_inbox = restore_inbox(
                 extract_dir, dest_data, self._config.vault_dir, verification.verified_inbox_files
             )
@@ -784,6 +843,10 @@ class BackupManager:
         finally:
             rconn.close()
 
+        if profile is not None:
+            # 收件箱、数据库与素材全部恢复并终验后才发布，不继承原设备的 AI 授权。
+            restored_identity.initialize(profile)
+
         self._audit.record(
             actor=actor,
             action="backup.restore",
@@ -793,6 +856,7 @@ class BackupManager:
                 "target_data_dir": str(dest_data),
                 "restored_cas_files": restored_cas,
                 "restored_inbox_files": restored_inbox,
+                "restored_private_identity": profile is not None,
                 "restored_config_files": restored_cfg,
                 "offline_recoverable_versions": offline_ok,
                 "external_only_versions": external_only,
@@ -806,6 +870,7 @@ class BackupManager:
             restored_db_path=str(dest_db),
             restored_cas_files=restored_cas,
             restored_inbox_files=restored_inbox,
+            restored_private_identity=profile is not None,
             restored_config_files=restored_cfg,
             offline_recoverable_versions=offline_ok,
             external_only_versions=external_only,

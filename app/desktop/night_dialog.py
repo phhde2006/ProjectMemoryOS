@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QTextBlockFormat, QTextCharFormat, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPen, QTextBlockFormat, QTextCharFormat, QTextOption
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QTextEdit,
     QToolButton, QVBoxLayout, QWidget,
@@ -57,13 +57,49 @@ QPushButton#confirm:focus, QPushButton#danger:focus { border-color: #f4f7ff; }
 """
 
 
+_BODY = ["Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Segoe UI Emoji"]
+_SONG = ["Noto Serif SC", "Source Han Serif SC", "STZhongsong", "SimSun", *_BODY]
+_FACES: dict[str, list[str]] = {}
+
+
+def register_workbench_fonts() -> None:
+    """只向当前进程注册随包字体。缺字体的独立工具窗口沿用系统字库。"""
+    for role, file_name in (("display", "SmileySans-Oblique.ttf"), ("latin", "SpaceGrotesk.ttf")):
+        if role not in _FACES:
+            handle = QFontDatabase.addApplicationFont(":/workbench/" + file_name)
+            if handle >= 0:
+                # 可变字体也会列出多个字重别名，只需主族，余下字形按中英文回退。
+                _FACES[role] = QFontDatabase.applicationFontFamilies(handle)[:1]
+
+
 def _font(pixels: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
     font = QFont()
-    font.setFamilies(["Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"])
+    font.setFamilies([*_FACES.get("latin", []), *_BODY])
     font.setPixelSize(pixels)
     font.setWeight(weight)
     # Windows 上的 Noto Sans SC 可能只安装了可变字体，显式指定字重轴以免回落到 Thin。
     font.setVariableAxis(QFont.Tag("wght"), 550 if weight == QFont.Weight.DemiBold else 420)
+    return font
+
+
+def _display_font(pixels: int) -> QFont:
+    """得意黑自带倾斜和字重，只在回退到宋体时加粗。"""
+    display = _FACES.get("display")
+    if display:
+        font = QFont()
+        font.setFamilies([*display, *_SONG])
+        font.setPixelSize(pixels + 1)
+    else:
+        font = _font(pixels, QFont.Weight.DemiBold)
+        font.setFamilies(_SONG)
+        font.setVariableAxis(QFont.Tag("wght"), 660)
+    font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, pixels * .035)
+    return font
+
+
+def _mono_font(pixels: int) -> QFont:
+    font = _font(pixels)
+    font.setFamilies(["Consolas", "Cascadia Mono", *_BODY])
     return font
 
 
@@ -211,7 +247,7 @@ class NightMessageBox(QMessageBox):
             else:
                 cursor.setBlockFormat(block)
             style = QTextCharFormat()
-            style.setFont(_font(15) if index else _font(21, QFont.Weight.DemiBold))
+            style.setFont(_font(15) if index else _display_font(21))
             style.setForeground(QColor("#b1c0d6" if index else "#f4f7ff"))
             cursor.insertText(text, style)
         body.verticalScrollBar().setValue(0)

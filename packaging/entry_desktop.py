@@ -10,6 +10,11 @@ from contextlib import ExitStack
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["--workshop-terminal"]:
+        from app.desktop.terminal_window import run_terminal
+
+        return run_terminal(sys.argv[1:])
+
     from app.cli import desktop_main
 
     args = sys.argv[1:]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.security.private_identity import has_private_identity
+
 
 def drive_confirmation(rt, op, fields):
     if op == "drive_backup" and fields.get("retry_of"):
@@ -9,6 +11,7 @@ def drive_confirmation(rt, op, fields):
 
         original, rec = flow.repair_source(rt, fields["retry_of"], flow.local_status(rt)["connection_id"])
         scope = "本机数据库" + ("、托管素材" if original.payload["include_cas"] else "")
+        scope += "、加密个人资料" if getattr(rec, "includes_private_identity", False) else ""
         scope += "、收件箱原稿" if rec.includes_inbox else "，不含收件箱原稿"
         detail = (f"原任务 {original.id[:8]}  ·  {rec.total_size_bytes / 1024:,.1f} KiB  ·  {scope}。\n"
                   "先核对同一 Google 云端硬盘中的同名文件。仅在文件缺失时上传一次原密文，"
@@ -27,6 +30,8 @@ def drive_confirmation(rt, op, fields):
         frequency = "只运行这一次，不改变定时设置。"
     inbox = fields.get("include_inbox_once", rt.backups.include_inbox)
     scope = ["工作台数据库"]
+    if has_private_identity(rt.config):
+        scope.append("加密个人资料（密钥和 AI 授权仅保留在本机）")
     if rt.config.settings.backup.include_cas_assets:
         scope.append("托管素材")
     if inbox:
@@ -54,6 +59,7 @@ def channel_confirmation(rt, op, fields, paths):
     if local:
         inbox = fields.get("include_inbox_once", rt.backups.include_inbox)
         scope = "本机数据库" + ("、托管素材" if rt.config.settings.backup.include_cas_assets else "")
+        scope += "、加密个人资料" if has_private_identity(rt.config) else ""
         scope += "、收件箱原稿" if inbox else "，不含收件箱原稿"
         detail = f"在本机备份目录生成加密归档并校验。范围包括{scope}。不含配置或密钥，不向网盘上传。"
     elif rid == "rule-vault-sync":

@@ -9,13 +9,12 @@ layout(location=1) in vec2 energy;
 uniform vec2 spin;
 uniform vec2 tilt;
 uniform vec2 size;
-uniform vec2 center;
 uniform vec2 disc;
 flat out vec3 kernel;
 void main() {
   float u=source.x*spin.x-source.y*spin.y;
   float v=(source.x*spin.y+source.y*spin.x)*disc.x+source.z;
-  vec2 pixel=center+2.0*vec2(tilt.x*u-tilt.y*v,tilt.y*u+tilt.x*v);
+  vec2 pixel=size*0.5+2.0*vec2(tilt.x*u-tilt.y*v,tilt.y*u+tilt.x*v);
   if((v<0.0 && u*u+v*v<disc.y) || any(lessThan(pixel,vec2(4.0))) ||
      any(greaterThanEqual(pixel,size-4.0))) {
     gl_Position=vec4(2.0,2.0,0.0,1.0);
@@ -24,8 +23,7 @@ void main() {
     return;
   }
   float dir=u*energy.x;
-  float edge=min(1.0,min((pixel.x-3.0)/60.0,(size.x-pixel.x-3.0)/68.0));
-  float intensity=energy.y*(0.68+0.53*dir*dir)*(v<0.0?0.81:1.0)*edge;
+  float intensity=energy.y*(0.68+0.53*dir*dir)*(v<0.0?0.81:1.0);
   bool bright=energy.y>5.5;
   float sigma=bright?1.27:0.65;
   float diameter=bright?7.0:3.0;
@@ -142,7 +140,6 @@ export function gpuDisc(canvas:HTMLCanvasElement,onLoss:()=>void):GpuDisc|null {
     g.useProgram(ice);
     const spin=g.getUniformLocation(ice,"spin"),tilt=orbit.tilt*Math.PI/180;
     g.uniform2f(g.getUniformLocation(ice,"tilt"),Math.cos(tilt),Math.sin(tilt));
-    g.uniform2f(g.getUniformLocation(ice,"center"),2*orbit.cx,2*(orbit.cy-96));
     g.uniform2f(g.getUniformLocation(ice,"size"),width,height);
     g.uniform2f(g.getUniformLocation(ice,"disc"),orbit.ry/orbit.rx,(orbit.planetRadius+1)**2);
     g.viewport(0,0,width,height);

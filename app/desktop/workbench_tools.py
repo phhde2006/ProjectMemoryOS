@@ -1,12 +1,13 @@
 """把需要本机文件、凭据和高级筛选的工具嵌进工作台内容区。"""
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
 )
 
-from app.desktop.night_dialog import _font
+from app.desktop.icons import icon_path_for_qss
+from app.desktop.night_dialog import _display_font, _font
 
 
 TITLES = {
@@ -40,7 +41,31 @@ QAbstractItemView, QGraphicsView {
     background:#070d19; alternate-background-color:#0a1220; border:1px solid #1b2c47;
     border-radius:6px; padding:5px 8px; gridline-color:#1b2c47; color:#e6effd;}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {min-height:24px;}
-QComboBox QAbstractItemView {background:#0e1829; selection-background-color:#1e3c5f; padding:5px;}
+QComboBox {padding-right:32px;}
+QComboBox:enabled:hover {border-color:#456990;}
+QComboBox:focus, QComboBox:on {border-color:#78baff;}
+QComboBox:disabled {color:#8194ae; background:#0b1422;}
+QComboBox::drop-down {subcontrol-origin:padding; subcontrol-position:center right;
+    width:30px; border:0; background:transparent;}
+QComboBox::down-arrow {image:url("__chevron_ice__"); width:16px; height:16px;}
+QComboBox QAbstractItemView {background:#0e1829; selection-background-color:#1e3c5f;
+    border:1px solid #2a4566; border-radius:7px; padding:5px; outline:0;}
+QComboBox QAbstractItemView::item {padding:7px 10px; border-radius:5px; min-height:20px;}
+QComboBox QAbstractItemView::item:selected {background:#1e3c5f; color:#f4f7ff;}
+QComboBox QAbstractItemView::item:disabled {color:#8091ab;}
+QCheckBox {background:transparent; color:#c7d7ec; spacing:9px; min-height:22px;}
+QCheckBox:enabled:hover {color:#f4f7ff;}
+QCheckBox:disabled {color:#8094af;}
+QCheckBox:disabled:checked {color:#b6cce7;}
+QCheckBox::indicator {
+    width:16px; height:16px; border:1px solid #526d90; border-radius:5px; background:#081222;}
+QCheckBox::indicator:checked {
+    border-color:#70b8fe; background:#173a5e; image:url("__check_ice__");}
+QCheckBox::indicator:enabled:hover {background:#193d63; border-color:#9bcfff;}
+QCheckBox::indicator:enabled:pressed {background:#0b2540;}
+QCheckBox::indicator:focus {width:14px; height:14px; border:2px solid #b7e5ff;}
+QCheckBox::indicator:disabled {border-color:#2c435f; background:#0b1525;}
+QCheckBox::indicator:disabled:checked {border-color:#446788; background:#18304b;}
 QAbstractItemView::item:selected {background:#183451; color:#f4f7ff;}
 QHeaderView, QHeaderView::section, QTableCornerButton::section {
     background:#101c30; color:#9fb2ce; padding:6px; border:none; border-bottom:1px solid #2a4166;}
@@ -58,7 +83,8 @@ QScrollBar::add-line, QScrollBar::sub-line {height:0; width:0;}
 QScrollBar::add-page, QScrollBar::sub-page {background:transparent;}
 QSplitter::handle {background:#1b2c47;}
 QToolTip {color:#e6effd; background:#101c30; border:1px solid #2a4166; padding:5px;}
-"""
+""".replace("__check_ice__", icon_path_for_qss("check_ice.svg")).replace(
+    "__chevron_ice__", icon_path_for_qss("chevron_ice.svg"))
 
 
 def style_tool_dialog(dialog):
@@ -81,7 +107,7 @@ class ToolPanel(QFrame):
         self.bridge = DesktopServiceBridge(window.runtime)
         self.title = QLabel(TITLES[area])
         self.title.setObjectName("ToolTitle")
-        self.title.setFont(_font(26, QFont.Weight.DemiBold))
+        self.title.setFont(_display_font(26))
         self.exit_button = QPushButton("返回")
         self.exit_button.setToolTip("返回当前页面  ·  Esc")
         self.exit_button.clicked.connect(self.leave)

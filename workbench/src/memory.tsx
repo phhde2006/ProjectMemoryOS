@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { ArrowRight, Check, ChevronRight, CircleCheck, FileText, Filter as FilterIcon, FolderArchive, NotebookPen, Search, X } from "lucide-react";
+import { ArrowRight, Check, ChevronRight, CircleCheck, Eye, FileText, Filter as FilterIcon, FolderArchive, History as Recover, NotebookPen, Pencil, Search, ShieldCheck, X } from "lucide-react";
 import { change, desk, db, useRead, usePages, useDesk, useDelay, jump, native, date, time, protect, remember, say, offerUndo, type Row } from "./bridge";
 import { Add, Head, Form, More, Result, Detail, Filter, Hits, categories, statuses, grades, Source } from "./ui";
 import { History } from "./history";
@@ -297,6 +297,19 @@ export function Memories(){
         <option value="recent">最近更新</option><option value="earliest">最早更新</option><option value="title">名称顺序</option><option value="confidence">置信度</option>
       </select>
     </div>
+    {!scope && category==="identity" && <section className="private-identity" aria-label="加密个人资料">
+      <ShieldCheck size={23} aria-hidden="true"/>
+      <div>
+        <h3>加密个人资料</h3>
+        <p>姓名、班级、学号、GitHub 用户名和匿名提交邮箱</p>
+        <small>查看、修改和恢复时需验证 Windows 账户密码。已授权的 AI 可按需读取。</small>
+      </div>
+      <div className="actions">
+        <button className="key small" title="从本机加密备份单独恢复个人资料" onClick={()=>protect(()=>native("private-identity:restore"))}><Recover size={15}/>从备份恢复</button>
+        <button className="key small" onClick={()=>protect(()=>native("private-identity:edit"))}><Pencil size={15}/>修改</button>
+        <button className="key blue small" onClick={()=>protect(()=>native("private-identity:view"))}><Eye size={15}/>查看</button>
+      </div>
+    </section>}
     {queues()}
     <div className="memory-grid">
       <section className="memory-list" data-scroll role="region" aria-label={review?"修改审批队列":verify?"待核实队列":"记忆列表"}>

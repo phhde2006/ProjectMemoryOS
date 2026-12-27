@@ -30,7 +30,7 @@
 }
 .wb-console .console-panel :is(h2, h3, h4, strong, b) { color: var(--con-fg); }
 .wb-console .console-panel h2 {
-  font: var(--weight) 24px/32px var(--rounded);
+  font: var(--weight) 24px/32px var(--body);
   margin: 0;
 }
 .wb-console .console-panel h3 {
@@ -210,7 +210,7 @@
   gap: 4px;
 }
 .wb-console :is(.signal-name, .signal-state) { justify-content: space-between; }
-.wb-console .signal-name strong { color: var(--con-fg); font: 700 16px/24px var(--mono); }
+.wb-console .signal-name strong { color: var(--con-fg); font: 650 17px/24px var(--body); }
 .wb-console .signal-state { color: var(--con-muted); font-size: 12px; line-height: 18px; }
 .wb-console .signal-scope { color: var(--con-link); }
 .wb-console .signal-card .signal-scope { background: var(--con-tint); border-radius: 4px; padding: 1px 6px; }

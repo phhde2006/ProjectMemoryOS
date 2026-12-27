@@ -54,12 +54,14 @@ def scope(rt) -> dict:
 
 
 def scope_changed(rt, rule) -> bool:
+    from app.backup.drive_workflow import matches_scope
+
     if rule.rule_id != LOCAL or next_due(rule) is None:
         return False
     approved = rule.config.get("desktop_scope")
     if not isinstance(approved, dict) or rt is None:
         return True
-    return any(type(approved.get(k)) is not type(v) or approved[k] != v for k, v in scope(rt).items())
+    return not matches_scope(approved, scope(rt))
 
 
 def notion_databases_ready(rt) -> bool:
@@ -81,6 +83,9 @@ def scheduled_payload(rule, actor: str) -> dict:
         payload.update(encrypt=True, verify_after_create=True, primary_only=True, include_configs=False,
                        include_cas=approved["include_cas"], include_inbox=approved["include_inbox"],
                        backup_scope_rev=approved["backup_scope_rev"])
+        # 旧计划沿用原任务摘要；新计划明确记录授权范围。
+        if "include_private_identity" in approved:
+            payload["include_private_identity"] = approved["include_private_identity"]
     return payload
 
 

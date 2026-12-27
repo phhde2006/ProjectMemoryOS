@@ -265,13 +265,25 @@ export function connect() {
       if (s === "recent-projects") return void db.resetQueries({queryKey:["orrery"]});
       if (s === "recent-projects-failed") return say("本次打开记录未能保存在本机",true);
       if (s === "copy-failed") return say("记录已变化，请刷新后再复制",true);
+      if (s === "terminal-cancelled") return say("未获得管理员权限，终端未启动");
       if (s === "report-copied") return say("已复制报告摘要");
       if (s === "log-copied") return say("已复制脱敏日志");
       if (s === "hide-contact") return void window.dispatchEvent(new Event("pmos-hide-contact"));
+      if (s === "skill-drag-start" || s === "skill-drag-end") return void window.dispatchEvent(new Event(s));
       if (s === "request-close") return protect(()=>native("close-window"));
       if (s === "request-search") return desk().modal("search");
       if(!s.startsWith("[")&&!s.startsWith("{"))return;
       const notice=JSON.parse(s);
+      if (typeof notice.skill_installed==="string") {
+        void db.invalidateQueries({predicate:q=>["assets","asset","asset_source","find","orrery"].includes(String(q.queryKey[0]))});
+        if(desk().place.space==="asset"){
+          desk().go("asset",notice.skill_installed,"",[]);
+          remember({state:{scope:"all",facet:"skill_code",skillScope:"skills"},selected:notice.skill_installed,at:0});
+        }
+        const n=Number(notice.skill_count);
+        const scope=n>0 && n<=3 ? ` ${n} 个适用工具` : "适用工具";
+        return say(notice.skill_created?`已部署到${scope}，并在灯箱中打开`:"所有适用工具已是同版，已在灯箱中打开");
+      }
       if(typeof notice.native_panel==="string"){
         useDesk.setState(notice.native_panel?{nativePanel:notice.native_panel,search:false,pop:""}:{nativePanel:""});
         if(!notice.native_panel)void db.invalidateQueries();
@@ -318,7 +330,8 @@ export function connect() {
             ].includes(String(q.queryKey[0]))),
       });
     });
-    void open();
+    if(channel.startLocked)useDesk.setState({opening:false});
+    else void open();
   });
 }
 export function requestNumber(): string {

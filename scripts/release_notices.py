@@ -54,6 +54,8 @@ The application runs its own local WebEngine page with navigation restricted.
 """
     for name in ("LGPL-3.0-only.txt", "GPL-3.0-only.txt"):
         yield (ROOT / "packaging/licenses" / name).read_text("utf-8")
+    for face, file_name in (("Smiley Sans", "OFL-SmileySans.txt"), ("Space Grotesk", "OFL-SpaceGrotesk.txt")):
+        yield face + " (desktop and workbench)\n" + (ROOT / "workbench/public" / file_name).read_text("utf-8")
     yield f"Python {sys.version.split()[0]}\n" + (Path(sys.base_prefix) / "LICENSE.txt").read_text("utf-8")
     for dist in sorted(runtime_distributions(), key=lambda d: d.name.casefold()):
         yield f"{dist.name} {dist.version} · https://pypi.org/project/{dist.name}/{dist.version}/"

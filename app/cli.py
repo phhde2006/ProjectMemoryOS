@@ -192,7 +192,11 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
     """`pmos-mcp`：启动受控 MCP Server（stdio 模式下严禁污染 stdout）。"""
     from app.api.auth import validate_bind_host
     from app.mcp.server import create_mcp_server
+    from app.mcp.private_identity import attach_reader
+    from app.security.private_identity import GRANT_ENV
 
+    # 仅本次 stdio 进程使用，不把加密授权继续传播给子进程。
+    profile_grant = os.environ.pop(GRANT_ENV, "")
     parser = argparse.ArgumentParser(description="启动 Project Memory OS MCP Server")
     parser.add_argument(
         "--transport",
@@ -232,6 +236,10 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
             client_name=args.client_name,
             host=args.host,
             port=args.port,
+        )
+        attach_reader(
+            mcp_server, runtime, client=args.client_name, grant=profile_grant,
+            transport=args.transport, profile=args.profile, permission=args.permission_level,
         )
         mcp_server.run(transport=args.transport)
     finally:

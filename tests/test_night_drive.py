@@ -11,6 +11,7 @@ import app.backup
 from app.backup import drive_workflow
 from app.core.exceptions import ValidationError
 from app.core.job_manager import JobType
+from app.security.private_identity import PrivateIdentity
 from app.workbench.api import Host
 
 
@@ -81,6 +82,88 @@ def make_due(runtime):
     runtime.db.write_transaction(lambda conn: conn.execute(
         """UPDATE automation_rules SET config_json=json_set(config_json,'$.approved_at',?),last_run_at=NULL
         WHERE rule_id=?""", (stamp, drive_workflow.RULE)))
+
+
+def add_test_profile(runtime, monkeypatch):
+    # 只模拟本机资料的读入，走正常的加密、校验及模拟传输流程。
+    store = PrivateIdentity(runtime.config.data_dir)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.touch(exist_ok=False)
+    monkeypatch.setattr(PrivateIdentity, "backup_fields", lambda self: dict(
+        name="测试用户", class_name="测试班", student_id="test-12", github_login="test-user",
+        github_noreply="123+test-user@users.noreply.github.com",
+    ))
+
+
+def test_private_profile_requires_new_scope_for_legacy_plan_and_pending_job(runtime, drive, request_drive, monkeypatch):
+    enable(request_drive)
+    runtime.db.write_transaction(lambda conn: conn.execute(
+        "UPDATE automation_rules SET config_json=json_remove(config_json,'$.include_private_identity') WHERE rule_id=?",
+        (drive_workflow.RULE,)))
+    assert not request_drive()["scope_changed"]
+    pending = run(request_drive)["job_id"]
+    add_test_profile(runtime, monkeypatch)
+    assert request_drive()["scope_changed"] and request_drive()["include_private_identity"]
+    assert runtime.jobs.run_job_now(pending).status.value == "failed"
+    make_due(runtime)
+    assert not runtime.automation.poll_due_sync_and_backup().executed_rules
+    assert not drive.uploads and not runtime.backups.list_backups()
+    assert not enable(request_drive)["scope_changed"]
+    make_due(runtime)
+    job = runtime.jobs.run_job_now(drive_workflow.submit_due(runtime, actor="desktop_auto").id)
+    assert job.status.value == "completed" and job.payload["include_private_identity"]
+    assert request_drive()["latest"]["include_private_identity"] and len(drive.uploads) == 1
+
+
+def test_repair_keeps_original_scope_after_profile_added(runtime, drive, request_drive, monkeypatch):
+    from app.backup.google_drive import DriveError
+
+    drive.fail = True
+    previous = runtime.jobs.run_job_now(run(request_drive)["job_id"])
+    original = runtime.backups.get_backup(previous.result["backup_id"])
+    contents = Path(original.backup_path).read_bytes()
+    add_test_profile(runtime, monkeypatch)
+    drive.fail = False
+
+    def missing(*args, **kwargs):
+        raise DriveError("模拟远端没有文件", code="not_found")
+
+    monkeypatch.setattr(drive, "verify_remote", missing, raising=False)
+    retry = runtime.jobs.run_job_now(run(request_drive, retry_of=previous.id)["job_id"])
+    assert retry.status.value == "completed" and not retry.payload["include_private_identity"]
+    assert not retry.result["includes_private_identity"] and drive.uploads == [original.id, original.id]
+    assert len(runtime.backups.list_backups()) == 1 and Path(original.backup_path).read_bytes() == contents
+
+
+def test_verified_scope_must_match_approval(runtime, drive, request_drive, monkeypatch):
+    original = runtime.backups.create_backup
+
+    def different_scope(**params):
+        assert params["expected_private_identity"] is False
+        rec = original(**params)
+        return rec.model_copy(update={"verification_details": "identity=1"})
+
+    monkeypatch.setattr(runtime.backups, "create_backup", different_scope)
+    job = runtime.jobs.run_job_now(run(request_drive)["job_id"])
+    assert job.status.value == "failed" and job.result["stage"] == "verify_failed"
+    assert not drive.uploads
+
+
+def test_private_manual_repair_uses_checked_record_not_current_profile(runtime, drive, request_drive, monkeypatch):
+    add_test_profile(runtime, monkeypatch)
+    drive.fail = True
+    previous = runtime.jobs.run_job_now(run(request_drive)["job_id"])
+    assert previous.payload["include_private_identity"] and previous.result["includes_private_identity"]
+    original = runtime.backups.get_backup(previous.result["backup_id"])
+    monkeypatch.setattr(drive_workflow, "has_private_identity", lambda _: False)
+    drive.fail = False
+    monkeypatch.setattr(drive, "verify_remote", lambda *a, **k: {
+        "remote_id": "already-present", "size_bytes": original.total_size_bytes,
+    }, raising=False)
+    retry = runtime.jobs.run_job_now(run(request_drive, retry_of=previous.id)["job_id"])
+    assert retry.status.value == "completed" and retry.payload["include_private_identity"]
+    assert retry.result["verified_existing"] and retry.result["includes_private_identity"]
+    assert drive.uploads == [original.id] and len(runtime.backups.list_backups()) == 1
 
 
 def test_unconnected_and_unconfirmed_requests_never_queue(runtime, drive, request_drive):

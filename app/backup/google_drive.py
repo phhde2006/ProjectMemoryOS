@@ -237,7 +237,13 @@ def authorize(rt, open_browser, cancelled: threading.Event, timeout=300) -> None
 def _classify_failure(returncode: int, stderr: bytes) -> DriveError:
     # 输出可能带有对象名、路径或账户信息，只在内存做分类。优先看具体原因，
     # 避免将 Google 返回的配额错误误报为通用 403 或后续的目录未找到。
-    text = stderr.decode("utf-8", errors="replace").lower()
+    # rclone 每次用共享客户端都会单独提示如何提高配额，其中也有 rate limit。
+    # 只去掉这条文档提示，保留同一轮真正的 403、429 和对象不存在等诊断。
+    text = "\n".join(
+        line.replace("rate limit", "client advice")
+        if "notice:" in line and "client_id" in line and "rclone.org/drive/#" in line else line
+        for line in stderr.decode("utf-8", errors="replace").lower().splitlines()
+    )
     if any(t in text for t in ("storagequotaexceeded", "storage quota", "insufficient storage",
                                "storage full", "out of storage space")):
         return _failure("storage_full")

@@ -15,7 +15,7 @@
 .home .work-copy h1{display:block;overflow:visible;line-height:1.26}
 .home .work-copy h1 .title-part{display:inline-block;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
 .home .work-copy h1 .title-part:not(:only-child){font-size:min(1em,8.5cqw)}
-:root[data-rounded=false] .home h1{letter-spacing:.04em}
+:root[data-display=true] .home h1{letter-spacing:.035em;padding-inline-end:.08em}
 .work-meta{display:flex;align-items:center;gap:9px;font-size:13px;line-height:20px;color:var(--text-3);padding-bottom:16px;border-bottom:1px solid var(--line);white-space:nowrap}
 .work-meta i{font-style:normal}
 .work-meta button{color:var(--accent);font-size:13px;line-height:20px;flex:none}
@@ -32,8 +32,8 @@
 .work-actions .key{height:44px;min-width:120px;font-size:15px}
 .work-actions .continue{width:168px;justify-content:space-between;padding:0 20px}
 .pending{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(117px,1.15fr);border-block:1px solid var(--line);min-height:48px;align-items:center}
-.pending button{min-height:38px;position:relative;font-size:13px;gap:8px;white-space:nowrap;color:var(--text-2);line-height:18px}
-.pending button:hover{background:var(--bg-hover);color:var(--text)}
+.pending button{min-height:38px;position:relative;font-size:13px;gap:8px;white-space:nowrap;color:var(--text-2);line-height:18px;border-radius:7px}
+.pending button:is(:hover,:focus-visible){background:var(--bg-hover);color:var(--text)}
 .pending button+button::before{content:"";position:absolute;background:var(--line);height:20px;left:0}
 .pending b{font:400 18px/24px var(--mono)}
 .pending .sync-label{font:500 12px/18px var(--body)}
@@ -42,9 +42,12 @@
 .recent-heading .text{color:var(--text-3)}
 .recent-heading .text:hover{color:var(--accent)}
 .summary>.recent-list{min-height:min(var(--home-row),42px);flex:0 1 auto;overflow:auto;overscroll-behavior:contain}
-.recent-row{min-height:var(--home-row);display:flex;align-items:stretch;gap:12px;border-bottom:1px solid var(--line-soft);padding:0 12px}
-.recent-row:hover{background:var(--bg-hover)}
-.recent-row.selected{background:var(--accent-dim);box-shadow:inset 2px 0 var(--accent)}
+.recent-row{position:relative;min-height:var(--home-row);display:flex;align-items:stretch;gap:12px;padding:0 12px;border-radius:8px}
+.recent-row:not(:hover,:focus-within,.selected)::after{content:"";position:absolute;bottom:0;left:0;right:0;height:1px;background:var(--line-soft);pointer-events:none}
+.recent-row:is(:hover,:focus-within){background:var(--bg-hover)}
+.recent-row.selected{background:var(--accent-dim)}
+.recent-row.selected::before{content:"";position:absolute;inset:8px auto 8px 0;width:2px;border-radius:2px;background:var(--accent);pointer-events:none}
+.recent-row button{border-radius:6px}
 .recent-pick{flex:1;justify-content:flex-start;gap:12px}
 .recent-pick .num{font-size:12px;color:var(--text-3);flex:none}
 .recent-pick .project-label{font-size:15px;line-height:1.32;white-space:normal;overflow-wrap:anywhere;text-align:left;color:var(--text);text-wrap:pretty;padding-block:3px}
@@ -66,10 +69,13 @@
 .orbit-field{position:absolute;cursor:grab;touch-action:none;overflow:visible}
 .orrery.dragging .orbit-field{cursor:grabbing}
 .orrery.static .orbit-field{cursor:default}
-.orbit-field>img,.leaders,.nodes,.orbit-loading{position:absolute;display:block;inset:0;width:100%;height:100%;pointer-events:none;transform-origin:48.5714285714% 45.9183673469%;user-select:none}
+.leaders,.nodes,.orbit-loading{position:absolute;display:block;inset:0;width:100%;height:100%;pointer-events:none;user-select:none}
+.orbit-field>img,.orbit-breath,.orbit-field::before{position:absolute;display:block;left:var(--art-left);top:var(--art-top);
+  width:var(--art-width);height:var(--art-height);pointer-events:none;user-select:none}
+.orbit-field::before{content:"";left:0;width:100%;pointer-events:auto}
 .orbit-field>img{-webkit-user-drag:none}
 /* 只改变近景冰尘的散射光与选中星点光晕。行星、星点中心和标签均不缩放。 */
-.orbit-breath{position:absolute;inset:0;pointer-events:none;opacity:0;
+.orbit-breath{opacity:0;
   background:radial-gradient(ellipse 21% 16% at 22% 61%,#6db7ffab,transparent 100%),
              radial-gradient(ellipse 19% 17% at 79% 33%,#8cd1ff90,transparent 100%),
              radial-gradient(ellipse 17% 14% at 32% 27%,#52b5ff76,transparent 100%)}
@@ -78,8 +84,12 @@
 .orrery.awake .orbit-breath{will-change:opacity}
 .orrery.awake .star-node[aria-selected=true] .node-ring::after{opacity:var(--beacon,.15);will-change:opacity}
 .orrery:not(.awake) .orbit-breath{opacity:0!important}
-.with-grains .orbit-dust{opacity:.45}
-.orbit-grains{display:block;position:absolute;pointer-events:none;left:0;top:12.2448979592%;width:100%;height:67.3469387755%}
+:is(.with-grains,.still-grains) .orbit-dust{opacity:.45}
+/* 以可见宽度为准做柔和过渡，两种渲染器共用同一遮罩，不随窗口改变粒子的纵横比。 */
+.orbit-aperture{position:absolute;pointer-events:none;overflow:hidden;inset:0;margin-inline:auto;
+  width:min(100%,var(--dust-width));
+  mask-image:linear-gradient(90deg,transparent,#0002 2%,#0009 5%,#000f 9%,#000f 91%,#0009 95%,#0002 98%,transparent)}
+.orbit-grains{display:block;position:absolute;left:50%;transform:translateX(-50%);width:var(--dust-width);height:100%}
 .orrery.dragging *{transition:none!important}
 .leaders{overflow:visible}
 .leaders line{stroke:rgba(180,209,247,.6);stroke-width:1}
@@ -112,7 +122,7 @@
 .legend span{display:inline-flex;align-items:center;gap:6px}
 .legend .node-core{width:7px;height:7px}
 .legend{flex-wrap:wrap;row-gap:4px}
-.orbit-loading{display:flex;justify-content:center;gap:48px;padding-top:60%;visibility:hidden;animation:appear 0s .4s forwards}
+.orbit-loading{display:flex;align-items:center;justify-content:center;gap:48px;visibility:hidden;animation:appear 0s .4s forwards}
 .orbit-loading i{width:10px;height:10px;border-radius:50%;background:#3a4e6e}
 /* 根据可用宽高同时调整字号与间距，宽屏仍按正文、星仪两列布局。 */
 @media(min-width:1441px){

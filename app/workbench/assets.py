@@ -27,6 +27,7 @@ from app.workbench.models import AssetType, ValidationStatus
 
 _DECODERS = threading.BoundedSemaphore(2)
 _TILE = f"""SELECT a.id,a.name,a.asset_type,a.project_id,a.source_location,a.updated_at,a.validation_status,
+ CASE WHEN a.asset_type='agent_workflow' THEN a.description END AS _intro_source,
  a.user_rating,a.user_attitude_note,p.name project_name,
  v.id version_id,v.version_number, coalesce(ev.rev,1) rev
  FROM assets a JOIN asset_versions v ON a.id=v.asset_id AND v.version_number=a.current_version
@@ -39,9 +40,42 @@ _LEGACY_FACET_MAP: dict[str, set[str]] = {
     "other": {AssetFacet.DATA_DOC.value, AssetFacet.DESIGN_PACK.value, AssetFacet.VIDEO.value},
 }
 _VALID_FACET_KEYS: set[str] = {f.value for f in AssetFacet} | set(_LEGACY_FACET_MAP.keys())
+_HARNESSES = {"codex": "Codex", "claude_code": "Claude Code", "antigravity": "Antigravity"}
+_SKILL_FILTERS = {"skills", "universal", "other", *_HARNESSES, *(k + "_only" for k in _HARNESSES)}
 
 
-def preview_kind(r):
+def _skill_info(row, tag_rows):
+    """仅用登记时的普通标签判定适用范围，避免从文件名、描述或项目标签猜测。"""
+    if row["asset_type"] != AssetType.AGENT_WORKFLOW:
+        return None, {"other"}
+    tags = {t["tag"].strip().casefold() for t in tag_rows if t["category"] == "general"}
+    if "skill" not in tags:
+        return None, {"other"}
+    exclusive = [k for k, name in _HARNESSES.items() if name.casefold() + " 专用" in tags]
+    shared = [k for k, name in _HARNESSES.items() if name.casefold() in tags]
+    if "通用" in tags and not exclusive:
+        return "通用", {"skills", "universal", *_HARNESSES}
+    if len(exclusive) == 1 and "通用" not in tags and not set(shared) - set(exclusive):
+        key = exclusive[0]
+        return _HARNESSES[key] + " 专用", {"skills", key, key + "_only"}
+    if shared and not exclusive:
+        return "、".join(_HARNESSES[k] for k in shared), {"skills", *shared}
+    return "适用范围待确认", {"skills"}
+
+
+def preview_kind(r, version=None):
+    # 原件改名、换版本或移除标签后，历史版本仍按自身的来源判断。
+    from urllib.parse import unquote, urlsplit
+
+    uri = (version or {}).get("storage_uri") or ""
+    try:
+        source_name = Path(unquote(urlsplit(uri).path)).name.casefold()
+    except (ValueError, UnicodeError, TypeError, AttributeError):
+        # 来源格式不明时保持元数据可用，不产生可能泄露正文的预览。
+        return "none"
+    if (r.get("skill_scope") or Path(r.get("source_location") or "").name.casefold() == "skill.md"
+            or source_name == "skill.md"):
+        return "none"
     facet = r["facet"]
     if facet in (AssetFacet.IMAGE.value, AssetFacet.PAPER_CHART.value, AssetFacet.SVG.value, AssetFacet.MODEL_3D.value, AssetFacet.SLIDES.value, "model"):
         return "raster"
@@ -51,7 +85,7 @@ def preview_kind(r):
 
 
 def _attach_unified_facet(c, r: dict) -> dict:
-    tag_rows = c.all("SELECT tag FROM asset_tags WHERE asset_id=?", r["id"])
+    tag_rows = c.all("SELECT tag, category FROM asset_tags WHERE asset_id=?", r["id"])
     tags = [tr["tag"] for tr in tag_rows]
     facet = classify_asset_facet(
         r["asset_type"],
@@ -62,13 +96,21 @@ def _attach_unified_facet(c, r: dict) -> dict:
     is_bulk = is_bulk_archive_asset(r.get("project_name"), tags)
     enriched = dict(r)
     enriched["facet"] = facet
+    enriched["skill_scope"], _ = _skill_info(r, tag_rows)
     enriched["_is_bulk"] = is_bulk
     return enriched
 
 
-def tile(r):
-    clean = {k: v for k, v in r.items() if k not in ("source_location", "project_name", "_is_bulk")}
-    return dict(clean, preview=preview_kind(clean))
+def tile(rt, r):
+    clean = {k: v for k, v in r.items() if not k.startswith("_") and k not in ("source_location", "project_name")}
+    intro = None
+    if r.get("skill_scope"):
+        # 先检查完整说明再取首句，避免截短后漏过敏感字段。目录不读取技能原件。
+        description = r.get("_intro_source") or ""
+        if description.strip() and safe(rt, description) == description:
+            first = re.split(r"[\r\n。！？；]|(?<=[.!?])\s", description.strip(), maxsplit=1)[0].strip()
+            intro = (first[:63].rstrip() + "…" if len(first) > 64 else first) or None
+    return dict(clean, skill_intro=intro, preview=preview_kind(r))
 
 
 def assets(c):
@@ -95,6 +137,9 @@ def assets(c):
             else:
                 requested_facets.add(v)
 
+    skill_scope = c.q.get("skill_scope")
+    if skill_scope is not None and skill_scope not in _SKILL_FILTERS:
+        raise Fault()
     raw_scope = c.q.get("scope")
     default_scope = AssetScope.ALL if "project_id" in c.q else AssetScope.CURATED
     try:
@@ -129,14 +174,15 @@ def assets(c):
 
     # 统一采用 facets.py 口径过滤作用域与 9 大业务分类，确保与经典端/MCP 零偏差
     all_rows = c.all(sql + " ORDER BY a.updated_at DESC,a.id DESC", *args)
-    tag_rows_all = c.all("SELECT asset_id, tag FROM asset_tags")
-    tags_by_asset: dict[str, list[str]] = {}
+    tag_rows_all = c.all("SELECT asset_id, tag, category FROM asset_tags")
+    tags_by_asset: dict[str, list[dict]] = {}
     for tr in tag_rows_all:
-        tags_by_asset.setdefault(tr["asset_id"], []).append(tr["tag"])
+        tags_by_asset.setdefault(tr["asset_id"], []).append(tr)
 
     matched: list[dict] = []
     for row in all_rows:
-        atags = tags_by_asset.get(row["id"], [])
+        tag_rows = tags_by_asset.get(row["id"], [])
+        atags = [tr["tag"] for tr in tag_rows]
         is_bulk = is_bulk_archive_asset(row.get("project_name"), atags)
         row_scope = AssetScope.PPT_LIBRARY if is_bulk else AssetScope.CURATED
         if target_scope != AssetScope.ALL and row_scope != target_scope:
@@ -149,8 +195,12 @@ def assets(c):
         ).value
         if requested_facets is not None and facet_val not in requested_facets:
             continue
+        label, scopes = _skill_info(row, tag_rows)
+        if skill_scope and (facet_val != AssetFacet.SKILL_CODE or skill_scope not in scopes):
+            continue
         enriched = dict(row)
         enriched["facet"] = facet_val
+        enriched["skill_scope"] = label
         matched.append(enriched)
 
     if total is None:
@@ -169,7 +219,7 @@ def assets(c):
             if len(pool) >= 512:
                 pool.pop(next(iter(pool)))
             pool[nxt] = (time.monotonic(), key, watermark, (total, last["updated_at"], last["id"]), stamp)
-    return dict(items=[tile(x) for x in page], total=total, next_cursor=nxt, as_of=stamp)
+    return dict(items=[tile(c.rt, x) for x in page], total=total, next_cursor=nxt, as_of=stamp)
 
 
 def item(c):
@@ -298,7 +348,7 @@ def asset(c):
     outdated = [row["version_number"] for row in refs
                 if row["version_id"] and row["version_id"] != r["version_id"]]
     return dict(
-        **tile(r),
+        **tile(c.rt, r),
         project_name=r["project_name"],
         protected_fields=protected,
         citation_count=len(refs),
@@ -331,6 +381,7 @@ def versions(c):
     )
 
     def version(v):
+        kind = preview_kind(asset, v)
         return dict(
             id=v["id"],
             version_number=v["version_number"],
@@ -340,8 +391,8 @@ def versions(c):
             validation_status=c.rt.validations.get_version_status(v["id"]),
             evidence_count=v["evidence_count"],
             archived_copy=c.rt.cas.exists(v["content_hash"]),
-            preview=preview_kind(asset),
-            views=3 if asset["facet"] in ("model", AssetFacet.MODEL_3D.value) else int(preview_kind(asset) == "raster"),
+            preview=kind,
+            views=3 if asset["facet"] in ("model", AssetFacet.MODEL_3D.value) else int(kind == "raster"),
         )
 
     return c.page(rows, version)
@@ -551,7 +602,7 @@ def preview(c):
         3 if r["facet"] in ("model", AssetFacet.MODEL_3D.value) else 1
     ):
         raise Fault()
-    kind = preview_kind(r)
+    kind = preview_kind(r, v)
     if kind == "none" or (kind == "excerpt" and small):
         raise Fault(415, "unsupported_preview", "这种文件暂时没有安全预览")
     raw = get_verified(c.rt, v)

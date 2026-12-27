@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import __version__
 from app.api.auth import LocalAPIAuthManager, validate_bind_host
 from app.api.server import create_app
 from app.backup.manager import BackupManager
@@ -591,7 +592,7 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
     rc1 = init_main([])
     assert rc1 == 0
     out1 = json.loads(capsys.readouterr().out)
-    assert out1["version"] == "3.0.0"
+    assert out1["version"] == __version__
     assert [m["version"] for m in out1["applied_migrations"]] == [
         "001",
         "002",
@@ -647,4 +648,4 @@ def test_fresh_install_migration_idempotency_and_cli_tools(
     assert len(doc["first_run_checklist"]) == 12
     assert diag_out.is_file()
     exported_payload = json.loads(diag_out.read_text(encoding="utf-8"))
-    assert exported_payload["health_report"]["version"] == "3.0.0"
+    assert exported_payload["health_report"]["version"] == __version__

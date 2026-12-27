@@ -63,6 +63,8 @@ def seed():
 
 
 seed()
+if "--locked-start" in sys.argv:
+    os.environ["PMOS_START_LOCKED"] = "1"
 w = WorkbenchWindow(rt)
 w.resize(1440, 900)
 w.show()
@@ -166,12 +168,136 @@ def compact(width, height):
     eventually("""(() => {
       const rects = q => Array.from(document.querySelectorAll(q), n => n.getBoundingClientRect());
       const tags = rects('.node-label'), dots = rects('.star-node .node-ring');
+      const [scene] = rects('.orrery'), [summary] = rects('.summary'), [view] = rects('.orbit-aperture');
+      const [planet] = rects('.orbit-field>img:nth-child(3)'), [dust] = rects('.orbit-grains');
+      // 两侧可见冰尘应超出旧底图，球面仍等比，位于同一个水平和垂直投影中心。
+      const aligned = view && dust && planet && view.width > planet.width && view.left > summary.right
+        && view.right <= scene.right+1 && Math.abs(planet.width/700-planet.height/784)<.001
+        && Math.abs(planet.left+planet.width*340/700-(dust.left+dust.width/2))<1
+        && Math.abs(planet.top+planet.height*360/784-(dust.top+dust.height/2))<1;
       const overlaps = (a,b) => a.left<b.right && a.right>b.left && a.top<b.bottom && a.bottom>b.top;
-      return tags.length && tags.every((t,i) => !tags.slice(i+1).some(o=>overlaps(t,o))
+      return aligned && tags.length && tags.every((t,i) => t.left >= scene.left && t.right <= scene.right
+        && !tags.slice(i+1).some(o=>overlaps(t,o))
         && !dots.some(o=>overlaps(t,o))) &&
         rects('.pending button, .continue, .all-projects').every(r=>r.top>=0 && r.bottom<=innerHeight+1)
         && document.querySelector('.viewport').scrollWidth<=document.querySelector('.viewport').clientWidth+1;
     })()""")
+
+
+def test_locked_start():
+    """更新时若原工作台已锁定，恢复窗口不应提前读取项目或跳过确认。"""
+    from unittest.mock import patch
+
+    find("解锁工作台")
+    eventually("document.documentElement.dataset.display==='true'")
+    assert not w.pipe.host.state.valid and w.pipe.startLocked
+    assert "PMOS_START_LOCKED" not in os.environ and not js("!!document.querySelector('nav')")
+    grab("start-locked")
+    assert w.frame_state == 1
+    with patch("app.desktop.workbench.night_confirm", side_effect=[False, True]) as confirm:
+        btn("解锁工作台")
+        find("工作台仍然锁定")
+        assert not w.pipe.host.state.valid and not js("!!document.querySelector('nav')")
+        btn("解锁工作台")
+        find("春季印刷实验")
+        assert w.pipe.host.state.valid and confirm.call_count == 2
+
+
+def test_typefaces():
+    """离线字库应已加载并实际作用于标题和英文。放大后仍可读到完整标题。"""
+    from PySide6.QtCore import QFile
+
+    for file_name in ("SmileySans-Oblique.ttf", "SpaceGrotesk.ttf", "OFL-SmileySans.txt", "OFL-SpaceGrotesk.txt"):
+        assert QFile.exists(":/workbench/" + file_name)
+    eventually("""(() => {
+      const {display,grotesk} = document.documentElement.dataset;
+      const ready = [...document.fonts].filter(f=>f.status==='loaded').map(f=>f.family);
+      return display==='true' && grotesk==='true' && ready.includes('PMOS Display') && ready.includes('PMOS Grotesk')
+        && getComputedStyle(document.querySelector('h1')).fontFamily.includes('PMOS Display')
+        && getComputedStyle(document.body).fontFamily.includes('PMOS Grotesk');
+    })()""")
+    w.view.setZoomFactor(2)
+    try:
+        eventually("""innerWidth <= 730 && document.querySelector('h1')?.textContent==='春季印刷实验'
+          && document.querySelector('.viewport').scrollWidth<=document.querySelector('.viewport').clientWidth+1""")
+    finally:
+        w.view.setZoomFactor(1)
+    eventually("innerWidth > 730")
+    js("document.documentElement.dataset.display='false'")
+    try:
+        eventually("""[...document.querySelectorAll('.brand b,.work-copy h1,.work-copy .title-part')]
+          .every(e=>!e.clientWidth || (e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1))""")
+    finally:
+        js("document.documentElement.dataset.display='true'")
+
+
+def test_home_actions():
+    eventually("""[...document.querySelectorAll('.pending button,.recent-row')].length>4 &&
+      [...document.querySelectorAll('.pending button,.recent-row')].every(node =>
+        parseFloat(getComputedStyle(node).borderTopLeftRadius)>=5) &&
+      parseFloat(getComputedStyle(document.querySelector('.recent-row.selected'),'::before').borderRadius)>0""")
+    click(".terminal-trigger")
+    eventually("document.querySelectorAll('.terminal-pop [data-shell]').length === 2")
+    click(".terminal-pop .privilege")
+    eventually("!!document.querySelector('.terminal-pop .privilege[aria-checked=true]')")
+    # 只检查菜单，绝不在自动验收中启动管理员进程。
+    js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+    eventually("!document.querySelector('.terminal-pop')")
+    click(".terminal-trigger")
+    eventually("!!document.querySelector('.terminal-pop .privilege[aria-checked=false]')")
+    click(".terminal-trigger")
+
+
+def test_skill_drop():
+    """模拟资源管理器投递目录，写入位置全部限制在当前合成库内。"""
+    from unittest.mock import patch
+    from PySide6.QtCore import QMimeData, QPointF, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from app.workbench.skill_deploy import ROOTS
+
+    home = d / "harnesses"
+    home.mkdir()
+    source = d / "demo-indexer"
+    source.mkdir()
+    doc = source / "SKILL.md"
+    doc.write_text("---\nname: demo-indexer\ndescription: 整理文件索引并检查格式\n---\n输出索引。", encoding="utf8")
+    assert w.pipe.skill_drop_enabled
+    assert js("getComputedStyle(document.querySelector('.lb-categories')).boxShadow==='none'")
+    with patch.object(Path, "home", classmethod(lambda cls: home)):
+        destinations = [Path.home() / path / source.name / "SKILL.md" for path in ROOTS.values()]
+        assert len(destinations) == 3 and all(p.resolve().is_relative_to(d) for p in destinations)
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(source))])
+        args = Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+        target = w.view.focusProxy() or w.view
+        enter = QDragEnterEvent(QPointF(400, 360), *args)
+        QApplication.sendEvent(target, enter)
+        assert enter.isAccepted()
+        eventually("!!document.querySelector('.lb-drop')")
+        grab("drag-overlay")
+        drop = QDropEvent(QPointF(400, 360), *args)
+        QApplication.sendEvent(target, drop)
+        assert drop.isAccepted()
+        for _ in range(150):
+            dialog = getattr(w.pipe, "_skill_dialog", None)
+            if dialog and dialog.install.isEnabled():
+                break
+            QTest.qWait(65)
+        assert dialog and dialog.install.isEnabled(), dialog.status.text() if dialog else "未打开预览"
+        assert dialog.agent.currentData() == "local" and dialog._selected() == tuple(ROOTS)
+        assert not list(home.iterdir())
+        assert dialog.grab().save(str(out / "deploy-preview.png"))
+        dialog.install.click()
+        for _ in range(230):
+            if not w.pipe._skill_dialog:
+                break
+            QTest.qWait(70)
+        assert not w.pipe._skill_dialog, dialog.status.text()
+        assert all(p.read_bytes() == doc.read_bytes() for p in destinations)
+        eventually("document.querySelector('.lb-info h2')?.textContent.includes('demo-indexer')")
+        assert js("!document.querySelector('.lb-drop') && !document.body.innerText.includes('harnesses')")
+        assert rt.db.query_one("SELECT count(*) FROM assets WHERE name='demo-indexer'")[0] == 1
+        grab("deployed-skill")
 
 
 def test_writing():
@@ -395,8 +521,12 @@ def test_drive():
 
 try:
     print("Synthetic screens:", d, flush=True)
+    if "--locked-start" in sys.argv:
+        test_locked_start()
     find("春季印刷实验")
     assert w.profile.isOffTheRecord()
+    test_typefaces()
+    test_home_actions()
     grab("home")
     compact(1024, 680)
     grab("compact")
@@ -434,8 +564,15 @@ try:
     assert js("document.querySelectorAll('.plate img').length") == 6
     click(".tile")
     find("复制引用")
+    eventually("""(() => {
+        const details = document.querySelector('.lb-workspace > .lb-info:first-child');
+        const preview = document.querySelector('.lb-workspace > .lb-plate');
+        return details && preview && details.offsetWidth>preview.offsetWidth &&
+            details.getBoundingClientRect().right<preview.getBoundingClientRect().left;
+    })()""")
     grab("read-asset")
     click(".topbar .back")
+    test_skill_drop()
     go("人脉")
     eventually("!!document.querySelector('.compass button')")
     click(".compass button")
@@ -474,7 +611,8 @@ try:
         "PASS: 940/1024/1440, rapid search, draft, delta, receipts, knowledge history, "
         "48/48 people, separate queues, single approval, embedded picker, MCP/API visibility, "
         "recent projects, GPU preference, CPU fallback, motion pause, Google Drive only, "
-        "backup scope, 6/6 thumbnails, command lock",
+        "backup scope, 6/6 thumbnails, local fonts, 200% zoom, terminal menu, "
+        "local Skill drop, 3 targets / 1 card, command lock",
         flush=True,
     )
 finally:

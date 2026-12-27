@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-memory-os"
-version = "3.0.0"
+version = "3.0.1"
 description = "Personal Memory & Cognitive OS — cross-project AI asset, Obsidian LLM Wiki, and unified personal memory infrastructure (Windows 11 / Python)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,7 +23,7 @@ dependencies = [
     "httpx>=0.27,<1.0",
     "fastapi>=0.115,<1.0",
     "uvicorn>=0.30,<1.0",
-    "mcp>=1.6,<2.0",
+    "mcp>=1.20,<2.0",
     "PySide6-Essentials>=6.7,<7.0",
     "cryptography>=42.0",
 ]
@@ -35,6 +35,9 @@ workbench = [
     "pillow>=12,<14",
     "defusedxml>=0.7.1",
     "resvg-py==0.5.0",
+    "pywinpty>=3.1.2,<4; sys_platform == 'win32'",
+    "pyte>=0.8.2,<0.9",
+    "wcwidth>=0.2.13,<1",
 ]
 dev = [
     "pytest>=8.0",

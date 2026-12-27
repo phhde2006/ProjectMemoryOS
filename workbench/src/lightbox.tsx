@@ -3,16 +3,17 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Layers3, Box, Image, FileText, Presentation, PenTool, Copy, ScanEye, Film, Braces,
   Check, FolderOpen, Pencil, Plus, Star, X, RotateCcw, TriangleAlert, FileSearch,
-  Maximize2, ArrowLeftRight, ChevronRight, ChevronDown, ShieldCheck,
+  Maximize2, ArrowLeftRight, ChevronRight, ChevronDown, ShieldCheck, PackagePlus,
 } from "lucide-react";
 import {
   useRead, usePages, useDesk, desk, db, useDelay, remember, rememberEntity, call, change, protect,
-  say, native, date, type Row,
+  say, native, date, snapshot, type Row,
 } from "./bridge";
 import { Head, Result, More, Tabs, Filter, InlineEdit, Form, Hits, facets, statuses } from "./ui";
 import "./lightbox.css";
 
-const categories = Object.fromEntries(["svg","image","model_3d","design_pack","slides","data_doc","video","skill_code","paper_chart"].map(k => [k,facets[k]]));
+const categories = Object.fromEntries(["skill_code","svg","image","model_3d","design_pack","slides","data_doc","video","paper_chart"].map(k => [k,facets[k]]));
+const harnesses = {codex:"Codex",claude_code:"Claude Code",antigravity:"Antigravity"};
 const proofNames = {
   rendered_image:"成图", python_test_result:"Python 测试", runtime_log:"运行记录",
   build_log:"构建记录", video_output:"视频", mcp_tool_call_result:"工具调用",
@@ -46,6 +47,21 @@ function KindIcon({facet, size=38}) {
   return <Icon size={size} strokeWidth={1.35} aria-hidden="true"/>;
 }
 
+function skillIntro(item:Row) {
+  return item.skill_intro || "点开查看技能用途";
+}
+
+function skillDescription(item:Row) {
+  const text=item.description || "";
+  return item.skill_intro && text.startsWith(item.skill_intro+"\n")
+    ? text.slice(item.skill_intro.length+1).trim() : text;
+}
+
+function tileName(item:Row) {
+  const [tool, skill, ...rest] = item.name.split(":");
+  return item.skill_scope && skill?.toLowerCase() === tool.toLowerCase() && !rest.length ? skill : item.name;
+}
+
 function Thumbnail({item, changed}) {
   const el=useRef<HTMLDivElement>(null);
   const [visible,show]=useState(false), [ratio,setRatio]=useState("");
@@ -60,9 +76,11 @@ function Thumbnail({item, changed}) {
   },[]);
   const thumb=useRead("thumbnail",{asset_id:item.id},{version_id:item.version_id,size:256},visible && item.preview==="raster");
   const drift=changed ?? (thumb.error as any)?.code==="source_drift";
-  return <div className={"plate "+item.facet} ref={el}>
+  return <div className={"plate "+item.facet+(item.skill_scope?" lb-skill-card":"")} ref={el}>
     {thumb.data?.url ? <img src={thumb.data.url} alt="" decoding="async"
       onLoad={e=>setRatio(aspect(e.currentTarget.naturalWidth,e.currentTarget.naturalHeight))}/> :
+      item.skill_scope ? <><span className="lb-skill-intro">{skillIntro(item)}</span>
+        <span className="lb-skill-label">{item.skill_scope}</span></> :
       <><KindIcon facet={item.facet}/><span className="lb-kind">{facets[item.facet]}</span></>}
     {ratio && item.facet!=="model_3d" && <span className="lb-ratio">{ratio}</span>}
     {drift && <span role="img" aria-label="文件内容在导入后有变化" title="文件内容在导入后有变化" className="lb-drift"/>}
@@ -108,9 +126,10 @@ function Strip({res,id,choose,changes}) {
     <div className="lb-film" style={{width:Math.max(0,virtual.getTotalSize()-10)}}>
       {cards.map(card=>{
         const item=res.items[card.index];
+        const label=item.skill_scope ? skillIntro(item)+" · "+item.skill_scope : facets[item.facet];
         return <button className="tile" key={item.id} style={{width,left:card.start}}
-          title={item.name+" · "+facets[item.facet]+" · "+statuses[item.validation_status]+(item.user_rating?" · "+item.user_rating+" 星":"")}
-          data-focus-key={"tile-"+item.id} aria-pressed={id===item.id} aria-label={item.name+"，预览 v"+item.version_number}
+          title={item.name+" · "+label+" · "+statuses[item.validation_status]+(item.user_rating?" · "+item.user_rating+" 星":"")}
+          data-focus-key={"tile-"+item.id} aria-pressed={id===item.id} aria-label={item.name+"，"+label+"，预览 v"+item.version_number}
           onClick={()=>choose(item.id)}
           onKeyDown={e=>{
             if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
@@ -123,7 +142,7 @@ function Strip({res,id,choose,changes}) {
             requestAnimationFrame(()=>tray.current?.querySelector<HTMLButtonElement>('[data-focus-key="tile-'+CSS.escape(nextId)+'"]')?.focus({preventScroll:true}));
           }}>
           <Thumbnail key={item.version_id} item={item} changed={changes[item.version_id]}/>
-          <b>{item.name}</b>
+          <b>{tileName(item)}</b>
         </button>;
       })}
     </div>
@@ -156,7 +175,18 @@ function FilePlate({item,version,other,source,act,refresh}) {
   const comparing=compare && other && raster && !failed && display;
   return <section className="lb-plate" aria-label="素材预览">
     <Result res={source}>
-      {failed ? <div className="lb-placeholder">
+      {item.skill_scope ? <div className="lb-skill">
+        <span className="lb-skill-label"><Braces size={16}/>技能 · {item.skill_scope}</span>
+        <h3>{item.name}</h3>
+        <p>{skillDescription(item) || item.usage_instructions || "尚未填写用途说明。"}</p>
+        {unreadable && <small role="status">{reason}</small>}
+        <div className="actions">
+          <FolderButton src={src} act={act}/>
+          {src.can_locate && <button className="key small" data-write onClick={()=>act("locate")}>
+            <FileSearch size={15}/>重新定位原件</button>}
+          {unreadable && <button className="text" disabled={source.isFetching} onClick={refresh}>重新校验</button>}
+        </div>
+      </div> : failed ? <div className="lb-placeholder">
         <KindIcon facet={item.facet} size={52}/>
         <h3>{unreadable ? "无法读取原件":item.name}</h3>
         <p>{unreadable ? reason : (img.error as Error)?.message || "格式暂不支持预览"}</p>
@@ -376,7 +406,7 @@ function Inspector({item,version,list,select,source,refresh,act}) {
   },[item.id,item.rev]);
   const first=links.items[0];
   const protectedName=item.protected_fields?.includes("name") || item.name==="内容已隐藏";
-  return <aside className="lb-info" aria-label="素材信息">
+  return <section className="lb-info" aria-label="素材信息">
     <div className="lb-fields" data-scroll>
       {!current && <div className="lb-notice lb-history">
         <span>正在查看历史版本 v{version.version_number} · 当前 v{item.version_number}</span>
@@ -410,6 +440,8 @@ function Inspector({item,version,list,select,source,refresh,act}) {
           title={status==="unverified"?"尚未校验文件内容":"本版本的验证状态"}>{statuses[status]||status}</span>
         <small>{sizeLabel(version.file_size)}</small>
       </div>
+      <div className="lb-sections">
+      <div className="lb-organize">
       <div className="lb-field"><span>版本</span>
         <div>
           <select aria-label="版本" value={version.id} data-focus-key="lb-version" onChange={e=>select(e.target.value)}>
@@ -440,6 +472,8 @@ function Inspector({item,version,list,select,source,refresh,act}) {
       </div>
       {showLinks && !mismatch && !!item.citation_count && <CitationList item={item} links={links}/>}
       <CopyField item={item} version={version} src={src}/>
+      </div>
+      <div className="lb-support">
       <section className="lb-extra">
         <div className="row"><h3>版本信息</h3><button className="text" disabled={source.isFetching} onClick={refresh}>
           <RotateCcw size={14}/>{source.isFetching?"核对中…":"重新校验"}</button></div>
@@ -455,7 +489,7 @@ function Inspector({item,version,list,select,source,refresh,act}) {
       <section className="lb-extra">
         <h3>说明与用途</h3>
         {item.description || item.usage_instructions ? <>
-          {item.description && <p>{item.description}</p>}
+          {item.description && <p className="lb-description">{item.description}</p>}
           {item.usage_instructions && <p>{item.usage_instructions}</p>}</> : <small>尚未填写说明或使用方式。</small>}
         <InlineEdit label="整理标本" fields={[["name","名称"],["description","说明","area"],
           ["usage_instructions","使用方式","area"],["user_attitude_note","态度与评语（首行可填写喜欢、中性或不用）","area"]]}
@@ -463,6 +497,8 @@ function Inspector({item,version,list,select,source,refresh,act}) {
       </section>
       <ProofList key={version.id} item={item} version={version}/>
       {!!item.related?.length && <section className="lb-extra"><h3>关联素材</h3><Hits items={item.related}/></section>}
+      </div>
+      </div>
       <small className="lb-safe-hint">原件只以安全图像方式打开。当前未提供可撤销删除，素材与原件均保留。</small>
     </div>
     <div className="lb-footer">
@@ -472,7 +508,7 @@ function Inspector({item,version,list,select,source,refresh,act}) {
         onClick={()=>act("version")}>替换版本</button>
       <button className="key danger" disabled title="当前没有可撤销的删除操作" aria-label="删除，当前不可用">删除</button>
     </div>
-  </aside>;
+  </section>;
 }
 
 function Editions({item,requested,select,markChange}) {
@@ -521,14 +557,28 @@ function Editions({item,requested,select,markChange}) {
         list.hasNextPage?<><FileSearch/>正在查找指定版本…</>:<><TriangleAlert/>指定版本已失效或不属于这件素材。
           <button className="key" onClick={()=>select(item.version_id)}>查看当前版本 v{item.version_number}</button></>}
     </div>:<div className="lb-workspace">
-      <FilePlate key={"preview-"+vid} item={item} version={version} other={other} source={source} refresh={refresh} act={act}/>
       <Inspector key={"info-"+vid} item={item} version={version} list={list} select={select} source={source} refresh={refresh} act={act}/>
+      <FilePlate key={"preview-"+vid} item={item} version={version} other={other} source={source} refresh={refresh} act={act}/>
     </div>}
   </Result>;
 }
 
 export function Lightbox() {
   const place=useDesk(s=>s.place);
+  const allowDrop=useDesk(s=>!s.locked && !s.offline && !s.nativePanel && !s.pop && !s.search && !s.leave);
+  const [dragging, showDrop]=useState(false);
+  useEffect(()=>{
+    if(!allowDrop){showDrop(false);return}
+    const start=()=>showDrop(true), end=()=>showDrop(false);
+    window.addEventListener("skill-drag-start",start);
+    window.addEventListener("skill-drag-end",end);
+    native("skill-drop-on");
+    return ()=>{
+      native("skill-drop-off");
+      window.removeEventListener("skill-drag-start",start);
+      window.removeEventListener("skill-drag-end",end);
+    };
+  },[allowDrop]);
   const {id,filters,tab}=place;
   const project=tab==="project"?filters?.[0]:undefined;
   // 星仪分组携带分类；从笔记进入时，带素材 ID 的第一项只代表指定的版本。
@@ -536,22 +586,26 @@ export function Lightbox() {
   const query=place.state?.query??"";
   const facet=place.state?.facet??group;
   const scope=place.state?.scope??(project?"all":"curated");
+  const skillCategory=facet==="skill_code" || facet==="skill";
+  const skillScope=skillCategory ? place.state?.skillScope || "" : "";
   const requested=place.state?.version??(id && !project?filters?.[0]:undefined);
   const q=useDelay(query);
-  const res=usePages("assets",{q:q||undefined,scope,facet:facet?facet.split(","):undefined,project_id:project});
+  const res=usePages("assets",{q:q||undefined,scope,facet:facet?facet.split(","):undefined,project_id:project,skill_scope:skillScope||undefined});
   const focus=id || res.items[0]?.id;
   const read=useRead("asset",{asset_id:focus},{},!!focus);
   const [changes,showChanges]=useState<Record<string,boolean>>({});
   const markChange=useCallback((vid:string,changed:boolean)=>showChanges(prev=>prev[vid]===changed?prev:{...prev,[vid]:changed}),[]);
-  const context={query,facet,scope};
+  const context={query,facet,scope,skillScope};
   function update(values:Row){
-    remember({id:undefined,filters:project?[project]:[],state:{...context,...values},selected:undefined});
+    // 退出选卡状态时让全局焦点恢复落在当前筛选控件，避免中断连续输入。
+    remember({id:undefined,filters:project?[project]:[],state:{...context,...values},selected:undefined,
+      focus:undefined,index:id?snapshot(place).index:undefined});
   }
   function choose(next:string){
     protect(()=>{
       if(next===focus)void db.invalidateQueries({queryKey:["asset_source",{asset_id:next}]});
       if(!id)desk().go("asset",next,tab,project?[project]:[]);
-      remember({id:next,filters:project?[project]:[],state:context,selected:next});
+      remember({id:next,filters:project?[project]:[],state:context,selected:next,focus:"tile-"+next,index:undefined});
     });
   }
   function select(next:string){
@@ -563,20 +617,43 @@ export function Lightbox() {
   const tabs={"":"全部",...categories};
   if(facet && !(facet in tabs)) tabs[facet]="当前分组";
   return <main className="lightbox">
+    {dragging && <div className="lb-drop" role="status">
+      <PackagePlus size={32}/><strong>松开以预览技能</strong>
+      <span>选择执行 Agent，核对适用范围后一次部署</span>
+    </div>}
     <Head title="灯箱" kicker={"04 / "+(res.total??"—")+" 件标本"}>
       <Filter value={query} set={value=>protect(()=>update({query:value}))} placeholder="名称、标签或用途"/>
       <button className="key" onClick={()=>protect(()=>native("github"))}>来源<ChevronRight size={15}/></button>
+      <button className="key lb-install" data-write title="可直接拖入 GitHub、skills.sh 链接或本地 Skill 文件夹"
+        onClick={()=>protect(()=>native("skill-import"))}><PackagePlus size={17}/>安装技能</button>
       <button className="key blue" data-write onClick={()=>protect(()=>native("import-asset"))}><Plus size={18}/>上传素材</button>
     </Head>
     <div className="lb-categories">
-      <Tabs items={tabs} value={facet} set={value=>update({facet:value})}/>
+      <Tabs items={tabs} value={facet} set={value=>update({facet:value,skillScope:""})}/>
       <select aria-label="素材范围" value={scope} onChange={e=>{const value=e.target.value;protect(()=>update({scope:value}))}}>
         <option value="curated">精选</option><option value="all">全库</option><option value="ppt_library">演示文稿库</option>
       </select>
     </div>
+    {skillCategory && <div className="lb-skill-filter">
+      <label>适用范围
+        <select value={skillScope} onChange={e=>{const value=e.target.value;protect(()=>update({skillScope:value}))}}>
+          <option value="">全部技能与脚本</option>
+          <option value="skills">全部技能</option>
+          <option value="universal">通用技能</option>
+          <optgroup label="按工具筛选">
+            {Object.entries(harnesses).map(([key,name])=><option key={key} value={key}>{name} 可用</option>)}
+          </optgroup>
+          <optgroup label="仅限单个工具">
+            {Object.entries(harnesses).map(([key,name])=><option key={key} value={key+"_only"}>{name} 专用</option>)}
+          </optgroup>
+          <option value="other">脚本及其他</option>
+        </select>
+      </label>
+      <small>拖入 GitHub、skills.sh 链接或本地 Skill 文件夹，通用技能可一次部署到所有适用工具。</small>
+    </div>}
     {project && <div className="lb-context"><span>当前项目的素材</span><button className="text"
       onClick={()=>protect(()=>remember({id:undefined,filters:[],tab:undefined,state:{...context,scope:"all"}}))}>查看全部项目</button></div>}
-    <Result res={res} allowEmpty={!!id} hint={scope==="all"
+    <Result res={res} allowEmpty={!!id} hint={skillScope ? "没有匹配的素材。试试切换适用范围或修改搜索词。" : scope==="all"
       ?"全库中没有匹配的素材。试试切换分类、修改搜索词或上传素材。"
       :"没有匹配的素材。试试切换分类、选择全库或上传素材。"}>
       {res.items.length>0 && <Strip res={res} id={focus} choose={choose} changes={changes}/>}

@@ -3,6 +3,11 @@ import { ArrowRight, ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, Plus, 
 import { call, change, desk, protect, remember, rememberEntity, say, snapshot, useDelay, useDesk, usePages, useRead, type Row } from "./bridge";
 import { Add, Filter, Form, Head, More, Result, Tabs, relationships, type Field } from "./ui";
 import "./people.css";
+import { orbitField, useOrbitMotion } from "./people-orbit";
+import sky from "./art/sky.webp";
+import planet from "./art/planet.webp";
+import far from "./art/far.webp";
+import near from "./art/near.webp";
 
 const personFields: Field[] = [
   ["name", "姓名", "text", true],
@@ -28,7 +33,9 @@ const meeting: Field[] = [
   ["follow_up", "下次别忘了"],
 ];
 const views = { ring: "按亲密度", group: "按圈子", list: "名册与归档" };
-const relation = (p: Row) => relationships[p.relationship_type] || relationships.other;
+const circles = { ...relationships, wechat:"微信联系人" };
+const local = (p?: Row) => p?.relationship_type === "wechat";
+const relation = (p: Row) => circles[p.relationship_type] || relationships.other;
 const label = (p: Row) => p.name && p.name !== p.display_name ? p.display_name + "（" + p.name + "）" : p.display_name;
 const initial = (p: Row) => Array.from(String(p.display_name))[0];
 function shortName(p: Row) {
@@ -36,61 +43,51 @@ function shortName(p: Row) {
   return chars.length > 4 ? chars.slice(0, 4).join("") + "…" : p.display_name;
 }
 
-type Pin = { key: string; title: string; x: number; y: number; members: Row[]; level: number };
-type Point = Pick<Pin, "x" | "y">;
-const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+type Pin = { key: string; title: string; phase: number; scale: number; members: Row[] };
 const fullTurn = 2 * Math.PI;
 
-// 图中包含名字的整个点击区域都要避让，不能只检查头像圆的圆心。
 function layout(items: Row[], grouped: boolean, width: number, height: number) {
-  const outer = Math.max(125, Math.min(width / 2 - 44, height / 2 - 52));
-  const inner = Math.min(72, outer * .51);
-  const radius = (level: number) => inner + (5 - level) * (outer - inner) / 4;
-  const rings = [4, 3, 2, 1].map(radius);
-  const pins: Pin[] = [];
-  const point = (r: number, angle: number) => ({ x: Math.cos(angle) * r, y: Math.sin(angle) * r });
+  const groups = grouped ? Object.entries(circles)
+    .map(([key, title]) => ({ key, title, members: items.filter(p => p.relationship_type === key) }))
+    .filter(g => g.members.length) : [];
+  const single = groups.length === 1;
+  const field = orbitField(width, height, single, grouped);
   if (grouped) {
-    const groups = Object.entries(relationships)
-      .map(([key, title]) => ({ key, title, members: items.filter(p => p.relationship_type === key) }))
-      .filter(group => group.members.length);
-    groups.forEach((group, i) => pins.push({
-      ...group, level: 0, ...point(radius(2), fullTurn * i / groups.length - Math.PI / 2),
-    }));
-    return { pins, rings };
+    const pins = groups.map((g,i) => ({...g, phase: -.36 + fullTurn * i / groups.length, scale: 1}));
+    return { field, pins, rings: single ? [.74, 1, 1.13] : [.64, 1], single };
   }
-  for (let level = 5; level > 0; level--) {
-    const ring = items.filter(p => p.closeness === level);
-    const r = radius(level);
-    const start = -1.03 + (5 - level) * 2.4;
-    for (const [i, p] of ring.entries()) {
-      const angle = start + i * fullTurn / ring.length;
-      const origin = point(r, angle);
-      const available = (at: Point) =>
-        (Math.abs(at.x) > 63 || at.y > 49 || at.y < -69) &&
-        !pins.some(pin => Math.abs(pin.x - at.x) < 78 && Math.abs(pin.y - at.y) < 67);
-      // 先沿圆周每次向两侧各让出 12px。同圈空间耗尽后在最近的节点上叠放。
-      let at = origin;
-      for (let step = 1; !available(at) && step <= Math.ceil(fullTurn * r / 12); step++) {
-        at = point(r, angle + (step % 2 ? 1 : -1) * Math.ceil(step / 2) * 12 / r);
-      }
-      if (available(at)) {
-        pins.push({ ...at, level, key: p.id, title: label(p), members: [p] });
-        continue;
-      }
-      const same = pins.filter(pin => pin.level === level);
-      const nearest = (same.length ? same : pins).reduce((a, b) => distance(origin, a) <= distance(origin, b) ? a : b);
-      nearest.members.push(p);
-      nearest.title = nearest.members.every(m => m.closeness === nearest.level) ? "亲密度 " + nearest.level : "附近的名片";
+  const pins: Pin[] = [];
+  const rings = [5,4,3,2,1].map(level => {
+    const inner = Math.min(.8, 84 / field.ry);
+    return inner + (5 - level) * (1 - inner) / 4;
+  });
+  const rows = rings.map((scale,i) => ({ scale, members: items.filter(p => p.closeness === 5 - i) }))
+    .filter(r => r.members.length);
+  // 每个实际亲密度至少保留一颗卫星。按短轴上的最小间距分配额外位置，
+  // 让标签在完整公转周期内始终可以点选，拥挤时只合并同一亲密度的名片。
+  rows.forEach(({scale},i) => pins.push({
+    key:"",title:"",scale,phase:-.45 + i * fullTurn / rows.length,members:[],
+  }));
+  rows.forEach(({scale,members},i) => {
+    const own = [pins[i]];
+    for(let n=1; n<72 && own.length<members.length; n++){
+      const phase=pins[i].phase+n*fullTurn/72;
+      if(pins.some(p=>field.ry*Math.hypot(
+        scale*Math.cos(phase)-p.scale*Math.cos(p.phase),
+        scale*Math.sin(phase)-p.scale*Math.sin(p.phase))<94)) continue;
+      const satellite:Pin={key:"",title:"",scale,phase,members:[]};
+      own.push(satellite);
+      pins.push(satellite);
     }
-  }
-  return { pins, rings };
+    members.forEach((person,j)=>own[j%own.length].members.push(person));
+    own.forEach(pin=>{
+      const p=pin.members[0];
+      pin.key=p.id;
+      pin.title=pin.members.length===1 ? label(p) : "亲密度 "+p.closeness;
+    });
+  });
+  return { field, pins, rings, single };
 }
-
-// 静态点云不参与鼠标命中，精简动效和普通模式都不需要逐帧绘制。
-const dust = Array.from({ length: 240 }, (_, i) => {
-  const a = i * 2.39996, r = 38 + Math.sqrt(i / 240) * 310;
-  return "M" + (340 + r * Math.cos(a)).toFixed(1) + " " + (270 + r * Math.sin(a) * .8).toFixed(1) + "h.25";
-}).join(" ");
 
 function Compass({ items, total, grouped, selected, group, onOpen, onClear }: {
   items: Row[]; total: number; grouped: boolean; selected?: string; group?: string;
@@ -106,34 +103,60 @@ function Compass({ items, total, grouped, selected, group, onOpen, onClear }: {
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
-  const { pins, rings } = useMemo(() => layout(items, grouped, size[0], size[1]), [items, grouped, size]);
+  // 只有尚未标注关系的名片时，用来源分组，避免把它们放进任何亲密度刻度。
+  const onlyLocal=items.length>0 && items.every(local);
+  const byCircle=grouped || onlyLocal;
+  const { pins, rings, field, single } = useMemo(() => layout(items, byCircle, size[0], size[1]), [items, byCircle, size]);
+  useOrbitMotion(ref, field, pins);
+  const unranked = byCircle ? [] : items.filter(local);
   function navigate(key: string, current: Pin) {
     const [dx, dy] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[key]!;
-    const others = pins.filter(pin => pin !== current);
+    const positions = Array.from(ref.current!.querySelectorAll<HTMLButtonElement>(".people-node"), button => {
+      const rect=button.getBoundingClientRect();
+      return { button, x:rect.left+rect.width/2, y:rect.top+rect.height/2 };
+    });
+    const origin=positions[pins.indexOf(current)];
+    const others = positions.filter(p => p !== origin);
     if (!others.length) return;
-    const forward = (p: Pin) => (p.x - current.x) * dx + (p.y - current.y) * dy;
-    const cost = (p: Pin) => distance(current, p) + Math.abs((p.x - current.x) * dy - (p.y - current.y) * dx);
+    const forward = (p: typeof origin) => (p.x - origin.x) * dx + (p.y - origin.y) * dy;
+    const cost = (p: typeof origin) => Math.hypot(p.x - origin.x,p.y - origin.y) + Math.abs((p.x - origin.x) * dy - (p.y - origin.y) * dx);
     const next = others.filter(p => forward(p) > 1).sort((a, b) => cost(a) - cost(b))[0] ||
       others.sort((a, b) => forward(a) - forward(b))[0];
-    ref.current?.querySelectorAll<HTMLButtonElement>(".people-node")[pins.indexOf(next)]?.focus();
+    next?.button.focus();
   }
-  return <div className="people-map compass" ref={ref} role="group" aria-label={(grouped ? "关系圈" : "亲疏图") + "，共 " + total + " 人"}
+  return <div className={"people-map compass"+(single?" people-single":"")} ref={ref} role="group" aria-label={(grouped ? "关系圈" : "亲疏图") + "，共 " + total + " 人"}
     onClick={e => { if (e.target === e.currentTarget) onClear(); }}>
-    <svg className="people-dust" aria-hidden="true" viewBox="0 0 680 540" preserveAspectRatio="xMidYMid slice">
-      <path d={dust} fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="1.4" />
+    <img className="people-sky" src={sky} alt="" draggable={false}/>
+    <svg className="people-orbits" aria-hidden="true" width="100%" height="100%">
+      <defs>
+        <linearGradient id="people-track" x1="0" x2=".1" y1="0" y2="1">
+          <stop stopColor="#5199de" stopOpacity=".33"/><stop offset=".5" stopColor="#8abfff" stopOpacity=".5"/>
+          <stop offset="1" stopColor="#78dfed" stopOpacity=".9"/>
+        </linearGradient>
+      </defs>
+      <g transform={"translate("+size[0]/2+" "+size[1]/2+") rotate("+field.tilt+")"}>
+        {rings.map(r=><ellipse key={r} rx={field.rx*r} ry={field.ry*r} fill="none" stroke="url(#people-track)"
+          opacity={single && r===1 ? .95 : .35} strokeDasharray={single && r>1 ? "2 6" : undefined}/>)}
+        {rings.map((r,i)=><circle key={r} r={i%2?1.6:1.2} className="people-glint" data-scale={r}/>)}
+      </g>
     </svg>
-    <small className="people-guide">{grouped ? "点圈子查看名片" : "越靠近我，关系越亲密"}</small>
+    {unranked.length ? <button className="key small people-unranked" aria-expanded={group==="wechat"}
+      onClick={e=>onOpen({key:"wechat",title:"微信联系人",members:unranked,scale:1,phase:0},e.detail===0)}>
+      微信联系人 · 未标亲密度（{unranked.length}）</button> :
+      <small className="people-guide">{onlyLocal ? "未标亲密度 · 点微信联系人查看名片" : grouped ? "点圈子查看名片" : "越靠近我，关系越亲密"}</small>}
     <small className="people-count">{items.length === total ? "共 " : "已载入 " + items.length + " / "}{total} 人</small>
-    {rings.map((r, i) => <i aria-hidden="true" key={i} style={{ width: r * 2 }} />)}
-    <strong className="people-origin">我</strong>
+    <strong className="people-origin" style={{width:field.diameter}}>
+      <i className="people-breath" aria-hidden="true"/>
+      {[far,planet,near].map(src=><img key={src} src={src} alt="" draggable={false}/>)}
+      <span>我</span>
+    </strong>
     {pins.map(pin => {
-      const p = pin.members[0], count = pin.members.length, stack = grouped || count > 1;
-      const title = grouped ? pin.title + "，" + count + " 人" : stack ? label(p) + " 等 " + count + " 人" : pin.title;
+      const p = pin.members[0], count = pin.members.length, stack = byCircle || count > 1;
+      const title = byCircle ? pin.title + "，" + count + " 人" : stack ? label(p) + " 等 " + count + " 人" : pin.title;
       return <button key={pin.key} data-focus-key={"pin-" + pin.key} data-members={count}
         className={"people-node" + (stack ? " people-stack stack" : "")} title={title} aria-label={title}
         aria-expanded={stack ? group === pin.key : undefined}
         aria-pressed={group ? group === pin.key : pin.members.some(m => m.id === selected)}
-        style={{ left: "calc(50% + " + pin.x + "px)", top: "calc(50% + " + pin.y + "px)" }}
         onClick={e => onOpen(pin, e.detail === 0)}
         onKeyDown={e => {
           if (!e.altKey && !e.ctrlKey && !e.nativeEvent.isComposing && ["ArrowLeft", "ArrowRight", "ArrowDown", "ArrowUp"].includes(e.key)) {
@@ -141,8 +164,8 @@ function Compass({ items, total, grouped, selected, group, onOpen, onClear }: {
             navigate(e.key, pin);
           }
         }}>
-        <b>{grouped ? count : stack ? "+" + (count - 1) : initial(p)}</b>
-        <span>{grouped ? pin.title : shortName(p)}</span>
+        <b>{byCircle ? count : stack ? "+" + (count - 1) : initial(p)}</b>
+        <span>{byCircle ? pin.title : shortName(p)}</span>
       </button>;
     })}
   </div>;
@@ -293,7 +316,67 @@ function Timeline({ person }: { person: Row }) {
   </div>;
 }
 
-function Card({ id, onClose, onArchive }: { id: string; onClose: () => void; onArchive: () => void }) {
+type CardProps = { id: string; onClose: () => void; onArchive: () => void };
+
+function LocalCard({id,onClose,onArchive}:CardProps) {
+  // 校对图仅留在当前名片中，关闭或切换后不进入查询缓存及最近访问记录。
+  const [card,show]=useState<Row>();
+  const [failed,fail]=useState(false);
+  const [editing,edit]=useState(false);
+  const [reload,refresh]=useState(0);
+  const path={person_id:id};
+  useEffect(()=>{
+    let active=true;
+    fail(false);
+    call("person",{path:{person_id:id}}).then(result=>{
+      if(active && !desk().locked) show(result);
+    }).catch(()=>{if(active)fail(true)});
+    return ()=>{active=false};
+  },[id,reload]);
+  if(failed) return <div className="empty">暂时无法读取本机名片。
+    <button className="key" onClick={()=>refresh(n=>n+1)}>重试</button>
+    <button className="text" onClick={onClose}>关闭详情</button></div>;
+  if(!card) return <div className="empty" role="status">正在读取本机名片…</div>;
+  const archive=card.status==="active";
+  const profile=card.profile;
+  async function save(body:Row,key?:string){
+    const result=await change("edit_person",body,path,card!.rev,"已更新本机名片",key);
+    if(result) refresh(n=>n+1);
+    return result;
+  }
+  return <article className="people-card rolodex local-person" aria-label="本机微信名片">
+    <div className="people-person">
+      <div className="people-avatar" aria-hidden="true">{initial(card)}</div>
+      <div><h2>{card.display_name}</h2>
+        <span className="people-relation">微信通讯录 · {card.needs_review?"待核实":"已核实"}{!archive && " · 已归档"}</span>
+      </div>
+      <button aria-label="关闭详情" className="icon" onClick={onClose}><X size={17}/></button>
+    </div>
+    <dl className="people-meta">
+      <dt>微信昵称</dt><dd>{profile.nickname || "未记录"}</dd>
+      <dt>关系</dt><dd>未标注</dd>
+    </dl>
+    {profile.image && profile.image!=="内容已隐藏" && <figure>
+      <figcaption>导入时的名片 · 左侧为昵称，右侧为备注</figcaption>
+      <img src={"data:image/png;base64,"+profile.image} alt="这位联系人的昵称与备注，供核对" draggable={false}/>
+    </figure>}
+    {editing ? <Form fields={[["name","称呼","text",true],["nickname","微信昵称"]]} initial={profile} edit
+      onSave={save} cancel={()=>edit(false)} afterSave={()=>edit(false)}/> :
+      <div className="people-actions">
+        <button className="key" data-write onClick={()=>protect(()=>edit(true))}>更正称呼与昵称</button>
+        <button className="key" data-write onClick={()=>protect(()=>void save({needs_review:!card.needs_review}))}>
+          {card.needs_review?"标为已核实":"标为待核实"}</button>
+        <button className="key" data-write onClick={()=>protect(async()=>{
+          if(await change("archive_person",{archived:archive},path,card.rev,archive?"本机名片已归档":"本机名片已恢复")){
+            refresh(n=>n+1);onArchive();
+          }
+        })}>{archive?"归档":"恢复"}</button>
+      </div>}
+    <small>仅在本机加密保存。修改不会写回微信，也不会自动同步。</small>
+  </article>;
+}
+
+function Card({ id, onClose, onArchive }: CardProps) {
   const path = { person_id: id };
   const res = useRead("person", path);
   const p = res.data;
@@ -344,15 +427,15 @@ function Roster({ items, selected, choose, page, size, total, turn, loading }: {
   const pages = Math.max(1, Math.ceil(total / size));
   return <section className="people-roster" aria-label="完整名单">
     <div className="people-columns" aria-hidden="true">
-      <span>姓名</span><span>关系</span><span>单位与角色</span><span>最近联系</span>
+      <span>姓名</span><span>关系</span><span>{items.some(local)?"单位或来源":"单位与角色"}</span><span>最近联系</span>
     </div>
     <div data-scroll className="people-rows" key={page}>
       {items.map(p => <button key={p.id} data-row data-focus-key={"person-" + p.id}
         className="people-columns" aria-pressed={selected === p.id} onClick={e => choose(p, e.detail === 0)}>
         <b>{label(p)}{p.status === "archived" && <small>已归档</small>}</b>
-        <span>{relation(p)} · {p.closeness} / 5</span>
-        <span>{[p.organization, p.role].filter(Boolean).join(" · ") || "—"}</span>
-        <time>{p.last_contact_date || "还没有记过"}</time>
+        <span>{local(p) ? "未标注" : relation(p)+" · "+p.closeness+" / 5"}</span>
+        <span>{local(p) ? "微信 · "+(p.needs_review?"待核实":"已核实") : [p.organization, p.role].filter(Boolean).join(" · ") || "—"}</span>
+        <time>{local(p) ? "—" : p.last_contact_date || "还没有记过"}</time>
       </button>)}
     </div>
     <div className="row people-pager">
@@ -396,8 +479,9 @@ export function People() {
     const pages = res.data?.pages;
     return list ? pages?.[page]?.items ?? [] : pages?.flatMap(p => p.items) ?? [];
   }, [res.data, list, page]);
-  const selected: string | undefined = place.selected ?? place.id ?? rows[0]?.id;
-  const members = group && selected ? rows.filter(p => group.members.some(m => m.id === p.id)) : [];
+  const selected: string | undefined = place.selected ?? place.id ?? (local(rows[0]) ? undefined : rows[0]?.id);
+  const members = group ? rows.filter(p => group.members.some(m => m.id === p.id)) : [];
+  const DetailCard = selected?.startsWith("wx-") ? LocalCard : Card;
   const add = () => desk().modal("person");
   function reset(tab: string, filters = types, text = term, page = 0) {
     expand(undefined);
@@ -416,14 +500,16 @@ export function People() {
   }
   function select(p: Row, keyboard: boolean) {
     // 首次打开详情时记住来源行，连续浏览名片只替换当前详情，不让返回键逐张倒退。
-    if (!place.id) {
+    // 微信名片只在本页选中，避免顶栏读取详情或把称呼加入全局最近列表。
+    const id=local(p)?undefined:p.id;
+    if (!place.id && !place.state?.localDetail) {
       const previous = snapshot(place);
       useDesk.setState(s => ({
         trail: [...s.trail.slice(-31), { ...previous, selected: "" }],
-        place: { ...place, id: p.id, selected: p.id, state: { ...place.state, localDetail: true } },
+        place: { ...place, id, selected: p.id, state: { ...place.state, localDetail: true } },
       }));
-    } else remember({ selected: p.id, id: p.id });
-    rememberEntity("person", p.id, p.display_name);
+    } else remember({ selected: p.id, id });
+    if(!local(p))rememberEntity("person", p.id, p.display_name);
     panel.current?.scrollTo(0, 0);
     if (keyboard || narrow) requestAnimationFrame(() => {
       panel.current?.focus({ preventScroll: true });
@@ -432,9 +518,18 @@ export function People() {
   }
   function open(pin: Pin, keyboard: boolean) {
     protect(() => {
-      const stack = mode === "group" || pin.members.length > 1;
+      const stack = mode === "group" || pin.members.length > 1 || pin.key==="wechat";
       if (stack && members.length && group?.key === pin.key) return expand(undefined);
       expand(stack ? pin : undefined);
+      if(pin.key==="wechat"){
+        remember({selected:"",id:undefined});
+        panel.current?.scrollTo(0,0);
+        if(keyboard || narrow) requestAnimationFrame(()=>{
+          panel.current?.focus({preventScroll:true});
+          panel.current?.scrollIntoView({block:"nearest"});
+        });
+        return;
+      }
       select(pin.members[0], keyboard);
     });
   }
@@ -442,7 +537,7 @@ export function People() {
   return <main className="people-page">
     <Head title="人脉" kicker="06 / 朋友与合作伙伴">
       <Add onClick={add}>新建名片</Add>
-      <Filter value={term} set={v => protect(() => reset(mode, types, v))} placeholder="称呼、单位或角色" />
+      <Filter value={term} set={v => protect(() => reset(mode, types, v))} placeholder="称呼、昵称、单位或角色" />
     </Head>
     <div className="row people-tabs">
       <Tabs items={views} value={mode} set={tab => reset(tab)} />
@@ -453,17 +548,18 @@ export function People() {
         }}>
         <option value="">所有关系</option>
         {types && types.length > 1 && <option value="selection" disabled>所选关系</option>}
-        {Object.entries(relationships).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
+        {Object.entries(circles).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
       </select>
     </div>
     <Result res={res} allowEmpty>
-      {!res.total && !place.id ? <div className="empty people-empty">
+      {!res.total && !selected ? <div className="empty people-empty">
         <UsersRound aria-hidden="true" /><strong>{filtered ? "没有找到匹配的名片" : "还没有联系人"}</strong>
         {filtered ? <button className="key" onClick={() => reset(mode, [], "")}>清除筛选</button> :
           !list && <button className="text" onClick={() => reset("list")}>查看名册与归档 <ArrowRight size={15} /></button>}
       </div> : <>
         <div className="people-panes">
-          {list ? <Roster items={rows} selected={selected} page={page} size={size} total={res.total}
+          {!res.total ? <div className="empty people-empty">这张名片已不符合当前筛选条件。</div> :
+          list ? <Roster items={rows} selected={selected} page={page} size={size} total={res.total}
             choose={(p, keyboard) => protect(() => select(p, keyboard))}
             loading={res.isFetchingNextPage} turn={to => protect(() => reset(mode, types, term, to))} />
           : <Compass items={rows} total={res.total} grouped={mode === "group"} selected={selected}
@@ -478,9 +574,16 @@ export function People() {
                   onClick={() => protect(() => select(p, false))}>{label(p)}</button>)}
               </div>
             </div>}
-            {selected ? <Card key={selected} id={selected} onClose={clear}
+            {selected ? <DetailCard key={selected} id={selected} onClose={clear}
               onArchive={() => { if (!list && desk().place === place) clear(); }} /> :
-              <div className="empty"><UsersRound /><strong>选择一张名片</strong><small>查看圈子与最近的互动</small></div>}
+              <div className="empty"><UsersRound /><strong>选择一张名片</strong>
+                {rows.length > 0 && rows.every(local) ? <>
+                  <small>微信名片仅在本机保存。选中后可核对昵称和备注。</small>
+                  {!list && <button className="key" onClick={() => protect(() => reset("list"))}>
+                    查看名册（{res.total} 人）<ArrowRight size={15} />
+                  </button>}
+                </> : <small>查看圈子与最近的互动</small>}
+              </div>}
           </aside>
         </div>
         {!list && <div className="people-footer">

@@ -13,7 +13,7 @@ import tomllib
 
 from PyInstaller.utils.win32 import versioninfo as vi
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
 ICON_PATH = ROOT / "app" / "desktop" / "resources" / "pmos.ico"
@@ -59,6 +59,7 @@ if icons_dir.is_dir():
 
 # 收集 HTTPS 根证书等必需数据
 common_datas += collect_data_files("certifi")
+terminal_binaries = collect_dynamic_libs("winpty", search_patterns=["*.dll", "OpenConsole.exe"])
 
 common_hiddenimports: list[str] = sorted(
     set(
@@ -123,7 +124,7 @@ common_excludes: list[str] = [
 a_desktop = Analysis(
     [str(ROOT / "packaging" / "entry_desktop.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=terminal_binaries,
     datas=common_datas,
     hiddenimports=common_hiddenimports,
     hookspath=[],

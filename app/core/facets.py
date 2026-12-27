@@ -624,11 +624,17 @@ def compact_search_item(item: SearchResultItem) -> dict[str, Any]:
     facet = classify_asset_facet(item.asset_type, item.asset_name, item.source_location, item.tags)
     is_bulk = is_bulk_archive_asset(proj_name, item.tags)
     filtered_tags = [t for t in item.tags if t.lower() not in _NOISE_TAGS]
-    display_tags = (filtered_tags or item.tags)[:6]
     filtered_cat_tags = [
         ct for ct in item.categorized_tags
         if ct.split(":", 1)[-1].strip().lower() not in _NOISE_TAGS
     ]
+    # 先保留技能和适用端，避免第七个标签以后被紧凑检索截掉。
+    if item.asset_type == AssetType.AGENT_WORKFLOW and any(t.casefold() == "skill" for t in item.tags):
+        scope_tags = {"skill", "通用", "codex", "claude code", "antigravity",
+                      "codex 专用", "claude code 专用", "antigravity 专用"}
+        for tags in (filtered_tags, filtered_cat_tags):
+            tags.sort(key=lambda label: label.casefold() not in scope_tags)
+    display_tags = (filtered_tags or item.tags)[:6]
     display_cat_tags = (filtered_cat_tags or item.categorized_tags)[:6]
     ext = extract_ext(item.asset_name, item.source_location)
 

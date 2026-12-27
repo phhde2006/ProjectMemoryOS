@@ -250,7 +250,7 @@ function DriveReceipts({expanded,select,state,pick,repair,blocked}) {
               <span>完成时间　<time>{timestamp(row.completed_at)}</time></span>
               <span>任务编号　<code>{row.job_id.slice(0,8)}</code></span>
             </div>
-            <p>范围包括本机数据库{row.include_cas?"、托管素材":""}{row.include_inbox?"、收件箱原稿":""}。</p>
+            <p>范围包括本机数据库{row.include_private_identity?"、加密个人资料":""}{row.include_cas?"、托管素材":""}{row.include_inbox?"、收件箱原稿":""}。</p>
             {row.retry_of && <p>原任务　<code>{row.retry_of.slice(0,8)}</code>　沿用原密文，没有重新打包。</p>}
             {row.stage==="uploaded" && <p>{row.verified_existing?"云端已有相同归档，未重复上传。":""}云端文件大小和 SHA-256 均与本机归档一致。</p>}
             {row.stage==="upload_failed" && (row.recovered_at ?
@@ -308,7 +308,7 @@ function DriveSettings({state,blocked,pick}) {
         onClick={()=>void setPlan(true)}>{waiting?"重新确认计划":"保存频率"}</button>}
     </div>
     <div className="drive-setting-line">
-      <div><h3>备份范围</h3><small>数据库{state.include_cas?"、托管素材":""}{state.include_inbox?"、收件箱原稿":""}</small></div>
+      <div><h3>备份范围</h3><small>数据库{state.include_private_identity?"、加密个人资料":""}{state.include_cas?"、托管素材":""}{state.include_inbox?"、收件箱原稿":""}</small></div>
       <button className="text" onClick={()=>pick("options")}>查看与调整</button>
     </div>
   </>;
@@ -317,6 +317,7 @@ function DriveSettings({state,blocked,pick}) {
 export function DriveScope({state,blocked,local=false,shared=false}) {
   const rows=[
     ["本机数据库","项目、记忆、知识、人物及相关记录。",true],
+    ["加密个人资料","「关于我」的五项资料单独加密，解密密钥和 AI 读取授权仅保存在本机。",state.include_private_identity],
     ["托管素材","仅包含已保存在本机归档库中的副本，不读取只读引用的外部文件。",state.include_cas],
     ["配置与密钥","归档不包含设置文件、凭据库、解密密钥和独立清单。",false],
   ];

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import sys
+import tomllib
 from pathlib import Path
+from xml.etree import ElementTree
+
+import yaml
 
 from app import __version__
 from app.cli import resolve_project_root, unified_main
@@ -15,6 +19,29 @@ from app.core.config import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_release_versions_match_runtime():
+    """发现桌面、默认配置或安装包中遗漏的版本更新。"""
+    def source(name: str) -> str:
+        return (PROJECT_ROOT / name).read_text(encoding="utf-8-sig")
+
+    assert tomllib.loads(source("pyproject.toml"))["project"]["version"] == __version__
+    assert yaml.safe_load(source("config/settings.yaml"))["version"] == __version__
+    launcher = source("tools/windows-launcher/Launcher.cs")
+    windows_version = __version__ + ".0"
+    for name in ("AssemblyVersion", "AssemblyFileVersion"):
+        assert f'{name}("{windows_version}")' in launcher
+    assert f'AssemblyInformationalVersion("{__version__}")' in launcher
+    manifest = ElementTree.fromstring(source("tools/windows-launcher/launcher.manifest"))
+    assert manifest.find("{*}assemblyIdentity").get("version") == windows_version
+    resource = source("tools/windows-launcher/DesktopHost.rc")
+    for name in ("FileVersion", "ProductVersion"):
+        assert f'{name.upper()} {windows_version.replace(".", ",")}' in resource
+        assert f'VALUE "{name}", "{windows_version}\\0"' in resource
+    assert f'#define MyAppVersion "{__version__}"' in source("packaging/pmos_installer.iss")
+    for ext in ("setup.exe", "portable.zip"):
+        assert f"/download/v{__version__}/ProjectMemoryOS-v{__version__}-win64-{ext}" in source("README.md")
 
 
 def test_frozen_portable_mode_resolves_to_exe_dir_and_seeds_configs(tmp_path: Path, monkeypatch) -> None:
@@ -77,10 +104,10 @@ def test_existing_user_settings_do_not_pin_runtime_version(tmp_path):
     """升级保留已有配置，同时桌面、诊断与 API 读到当前程序版本。"""
     settings = tmp_path / "config/settings.yaml"
     settings.parent.mkdir()
-    old = 'version: "2.1.0"\napi:\n  port: 18765\n'
+    old = 'version: "3.0.0"\napi:\n  port: 18765\n'
     settings.write_text(old, encoding="utf8")
     cfg = ConfigManager.load(project_root=tmp_path, env={})
-    assert cfg.settings.version == __version__ == "3.0.0"
+    assert cfg.settings.version == __version__
     assert cfg.settings.api.port == 18765
     assert settings.read_text("utf8") == old
 

@@ -18,12 +18,15 @@ def articles(c):
         return dict(
             **result, rev=r["current_revision"], updated_at=r["updated_at"],
             validation_status=r["validation_status"], citation_count=r["citations"],
+            source_project_id=r["source_project_id"] if r["source_project_name"] else None,
+            source_project_name=safe(c.rt, r["source_project_name"]) if r["source_project_name"] else None,
             lead=safe(c.rt, r["lead"]).split("\n", 1)[0][:160],
         )
 
     return c.page(
         c.all(
             """SELECT id,title,knowledge_type,updated_at,current_revision,validation_status,
+               source_project_id,(SELECT p.name FROM projects p WHERE p.id=knowledge.source_project_id) AS source_project_name,
                CASE WHEN json_valid(source_citations) THEN json_array_length(source_citations) ELSE 0 END
                    AS citations,CASE WHEN knowledge_type='draft' THEN content ELSE '' END AS lead
                FROM knowledge WHERE """

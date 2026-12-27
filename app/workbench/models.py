@@ -422,6 +422,8 @@ class Tile(Item):
     name: str
     asset_type: AssetType
     facet: Facet
+    skill_scope: str | None = None
+    skill_intro: str | None = None
     project_id: Id | None
     version_id: Id
     version_number: Rev
@@ -598,7 +600,14 @@ def partial_model(source: type[Data]) -> type[Data]:
     )
 
 
-ProfileFieldsPatch = partial_model(ProfileFields)
+class ProfileFieldsPatch(partial_model(ProfileFields)):
+    needs_review: bool | None = Field(None, strict=True)
+
+
+class LocalContactFields(Data):
+    name: Name
+    nickname: str
+    image: str
 
 
 class Person(Item):
@@ -606,15 +615,16 @@ class Person(Item):
     display_name: str
     role: str
     organization: str
-    relationship_type: RelationshipType
-    closeness: Closeness
+    relationship_type: RelationshipType | Literal["wechat"]
+    closeness: Closeness | None
+    needs_review: bool | None = None
     last_contact_date: str
     status: Literal["active", "archived"]
     updated_at: Time
 
 
 class Back(Person):
-    profile: ProfileFields
+    profile: ProfileFields | LocalContactFields
     contact_hidden: bool
     mirror: Mirror
 
@@ -672,6 +682,8 @@ class EditWriting(partial_model(Writing)):
 
 
 class ArticleHit(Hit):
+    source_project_id: Id | None = None
+    source_project_name: str | None = None
     updated_at: Time
     rev: Rev
     citation_count: Count
@@ -858,6 +870,7 @@ class DriveBackup(Data):
 
 
 class DriveReceipt(Data):
+    include_private_identity: bool = False
     job_id: Id
     status: JobStatus
     created_at: Time
@@ -879,6 +892,7 @@ class DriveReceipt(Data):
 
 
 class DriveView(Data):
+    include_private_identity: bool = False
     connected: bool
     available: bool
     reason: str
@@ -1037,6 +1051,7 @@ class BackupOption(Data):
 
 
 class BackupScope(BackupOption):
+    include_private_identity: bool = False
     rev: Rev
     include_cas: bool
     secondary: bool

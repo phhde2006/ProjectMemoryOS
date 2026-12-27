@@ -1,9 +1,10 @@
-"""Personal records. All mutations run under DatabaseManager.atomic."""
+"""个人记录。普通名片写入数据库，微信名册只写本机独立密文。"""
 
 from datetime import datetime, date
 import json
 from app.memory.models import VERIFICATION_GRADE_MAP
 from app.memory.people_manager import RelationshipType
+from app.security.local_contacts import ContactConflict, LocalContacts, LocalContactsError
 from app.workbench.common import (
     Fault,
     conflict,
@@ -287,29 +288,78 @@ def approvals(c):
     )
 
 
+def _local_label(row):
+    # 微信只代表来源，不据此推断关系或亲密度。列表不返回昵称、原图或其他个人资料。
+    return dict(
+        id=row["id"], rev=row["rev"], display_name=row["name"], relationship_type="wechat",
+        organization="", role="", closeness=None, last_contact_date="", needs_review=row["needs_review"],
+        status=row["status"], updated_at=row["updated_at"],
+    )
+
+
+def _local_person(c):
+    store = LocalContacts(c.rt.config.data_dir)
+    try:
+        if c.op not in ("person", "edit_person", "archive_person"):
+            raise Fault(404, "not_found", "本机名片不提供该操作。")
+        row = need(store.get(c.ident))
+        if c.op == "person":
+            return dict(
+                **_local_label(row), contact_hidden=False, mirror="off",
+                profile={k: row[k] for k in ("name", "nickname", "image")},
+            )
+        c.check(row["rev"])
+        if c.op == "archive_person":
+            changes = {"status": "archived" if c.body["archived"] else "active"}
+        else:
+            changes = c.body
+            if set(changes) - {"name", "nickname", "needs_review"} or len(changes.get("nickname", "")) > 200:
+                raise Fault()
+        return _local_label(store.update(c.ident, row["rev"], **changes))
+    except ContactConflict:
+        raise Fault(412, "stale_revision", "名片已变化，请刷新后重试。") from None
+    except LocalContactsError:
+        raise Fault(409, "local_contacts_unavailable", "本机微信名册暂时不可用，请核对后重试。") from None
+
+
 def people(c):
     q = c.q
     args = [number(q.get("min_closeness", 1), 1, 5)]
     filters = ["closeness>=?"]
-    if not flag(q, "include_archived"):
+    archived = flag(q, "include_archived")
+    if not archived:
         filters.append("status='active'")
+    requested = q.get("relationship_type", [])
+    kinds = [RelationshipType(x) for x in requested if x != "wechat"]
     if "relationship_type" in q:
-        kinds = [RelationshipType(x) for x in q["relationship_type"]]
-        filters.append("relationship_type IN (" + ",".join("?" * len(kinds)) + ")")
+        filters.append("relationship_type IN (" + ",".join("?" * len(kinds)) + ")" if kinds else "0")
         args += kinds
     if "q" in q:
         filters.append("instr(lower(name||nickname||organization||tags||role||relationship),?)")
         args.append(q["q"].lower())
-    return c.page(
-        c.all(
-            """SELECT p.id,p.name,coalesce(nullif(nickname,''),name) display_name,organization,role,
+    rows = c.all(
+        """SELECT p.id,p.name,coalesce(nullif(nickname,''),name) display_name,organization,role,
         relationship_type,closeness,last_contact_date,status,updated_at,v.rev FROM people_entities p
         JOIN entity_versions v ON v.kind='person' AND v.id=p.id WHERE """
-            + " AND ".join(filters)
-            + " ORDER BY closeness DESC,last_contact_date DESC,p.id DESC",
-            *args,
-        )
+        + " AND ".join(filters)
+        + " ORDER BY closeness DESC,last_contact_date DESC,p.id DESC",
+        *args,
     )
+    if "min_closeness" not in q and (not requested or "wechat" in requested):
+        term = q.get("q", "").casefold()
+        try:
+            contacts = LocalContacts(c.rt.config.data_dir).summaries()
+        except LocalContactsError:
+            if "wechat" in requested:
+                raise Fault(409, "local_contacts_unavailable", "当前账户无法打开本机微信名册。") from None
+            # 单独名册不可用时，普通人物的分页、检索和编辑仍能继续。
+            contacts = []
+        rows.extend(
+            _local_label(r) for r in contacts
+            if (archived or r["status"] == "active")
+            and (not term or term in r["name"].casefold() or term in r["nickname"].casefold())
+        )
+    return c.page(rows)
 
 
 def person_label(c, p):
@@ -343,6 +393,10 @@ def person(c):
     pm = c.rt.people
     b = c.body
     pid = c.ident
+    if pid and pid.startswith("wx-"):
+        return _local_person(c)
+    if "needs_review" in b:
+        raise Fault()
     for k in ("first_met_date", "last_contact_date", "birthday"):
         if b.get(k):
             d = b[k]

@@ -9,13 +9,13 @@ from pathlib import Path
 import threading
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 
 from app.desktop.asset_import import ImportReceipt, import_one
+from app.desktop.night_dialog import _display_font, _font, _mono_font
 from app.workbench.common import safe
 
 _STYLE = """
@@ -86,9 +86,7 @@ class AssetImportDialog(QDialog):
         self.resize(760, 504)
         self.setMinimumSize(530, 350)
         # 与夜间工作台的正文字族一致；缺少首选字形时由本机 Qt 回退。
-        body = self.font()
-        body.setFamilies(["Noto Sans SC", "Microsoft YaHei UI", body.family()])
-        self.setFont(body)
+        self.setFont(_font(14))
         self.setStyleSheet(_STYLE)
         self.channel = channel
         self.generation = channel.generation
@@ -102,7 +100,9 @@ class AssetImportDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(12)
-        layout.addWidget(_label("上传素材", "heading"))
+        heading = _label("上传素材", "heading")
+        heading.setFont(_display_font(23))
+        layout.addWidget(heading)
         layout.addWidget(_label("选择一个或多个本机文件。只在本机登记引用和校验值，不复制、不执行、不修改原件。", "hint"))
         pick_bar = QHBoxLayout()
         self.pick = _button("选择本机文件…", "choose", self.choose)
@@ -176,9 +176,7 @@ class AssetImportDialog(QDialog):
         line.setContentsMargins(2, 10, 2, 10)
         line.setSpacing(8)
         name = _label("", "name")
-        mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-        mono.setFamilies(["Cascadia Mono", "Consolas", "Noto Sans SC", mono.family()])
-        name.setFont(mono)
+        name.setFont(_mono_font(13))
         name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         status = _label("", "status")
         status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)

@@ -515,6 +515,7 @@ class MemoryOSRuntime:
                     include_cas=payload.get("include_cas"),
                     include_configs=False if primary else payload.get("include_configs"),
                     include_inbox=payload.get("include_inbox"),
+                    expected_private_identity=payload.get("include_private_identity", False) if local else None,
                     secondary_dir=None if primary else payload.get("secondary_dir"),
                     offsite_dir=None if primary else payload.get("offsite_dir"),
                     primary_only=primary,

@@ -44,11 +44,12 @@ export function phaseDelta(next:number,last:number){
   return (next-last+540)%360-180;
 }
 
-// 700px 画面两侧再给引线和标签留出横向空间，按照星球中心对齐容器。
+// 只用短边约束主星的等比缩放。星环、星点和标签共用右栏全宽的投影平面。
+export const discHeight=528;
 export function fitField(w:number,h:number,footer:number):Field{
   const scale=Math.max(.1,Math.min(w/790,(h-Math.max(54,footer+6))/692));
-  const width=700*scale,height=784*scale;
-  const left=w/2-orbit.cx*scale,top=(h-footer)/2-orbit.cy*scale;
+  const width=w,height=discHeight*scale;
+  const left=0,top=(h-footer-height)/2;
   const unit=clamp(scale,1,1.8);
   const size=Math.round(clamp(13*scale,12,24));
   const edge=Math.ceil(6*unit);
@@ -136,7 +137,7 @@ export function measureLabels(items:Row[],field:Field,family:string):Caption[]{
     }catch{canvas=null}
     return estimatedWidth(v,field.size);
   };
-  const center=orbit.cx*field.scale;
+  const center=field.width/2;
   const side=Math.min(center-field.xmin,field.xmax-center);
   // 给球面、星点和引线留出贯通左右的通道。只在尺寸改变时换行，旋转途中不改变文字排版。
   const reserve=sideClearance(field.scale,field.unit);
@@ -183,7 +184,7 @@ export function placeNodes(items:Row[],labels:Caption[],field:Field,angle:number
   if(!items.length)return [];
   const {scale,unit}=field,interval=perimeter/items.length;
   const side=36*unit;
-  const cx=orbit.cx*scale,cy=orbit.cy*scale;
+  const cx=field.width/2,cy=field.height/2;
   const halo=orbit.planetRadius*scale+Math.max(12,19*scale);
   const reach=side/2+20*unit;
   // 计算文字矩形的最近边缘。只比较标签中心会让长名称的边角压在大气层上。
@@ -194,7 +195,7 @@ export function placeNodes(items:Row[],labels:Caption[],field:Field,angle:number
   const dots=items.map((item,i)=>{
     const t=pointAt(first-interval*i)+angle*rad;
     const u=orbit.rx*Math.cos(t),v=orbit.ry*Math.sin(t);
-    const x=(orbit.cx+c*u-s*v)*scale,y=(orbit.cy+s*u+c*v)*scale;
+    const x=cx+(c*u-s*v)*scale,y=cy+(s*u+c*v)*scale;
     const du=-orbit.rx*Math.sin(t),dv=orbit.ry*Math.cos(t);
     const len=Math.hypot(du,dv);
     return {x,y,t,w:side,h:side,item,caption:labels[i],tx:(c*du-s*dv)/len,ty:(s*du+c*dv)/len,

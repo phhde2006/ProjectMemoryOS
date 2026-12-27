@@ -81,6 +81,10 @@ def _commands(local):
     (1, "dial tcp: i/o timeout", "network"),
     (1, "x509: certificate has expired", "network"),
     (1, "googleapi: Error 404: File not found", "not_found"),
+    (3, "NOTICE: client_id rate limit https://rclone.org/drive/#client-id\nDirectory not found", "not_found"),
+    (1, "NOTICE: client_id rate limit https://rclone.org/drive/#client-id\n403 userRateLimitExceeded", "rate_limit"),
+    (1, "NOTICE: client_id rate limit https://rclone.org/drive/#client-id\n403 forbidden", "access_denied"),
+    (1, "NOTICE: client_id rate limit https://rclone.org/drive/#client-id", "transfer"),
     (3, "", "not_found"), (4, "", "not_found"),
     (1, "corrupted on transfer", "checksum"), (1, "unknown", "transfer"),
 ])
